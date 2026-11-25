@@ -653,6 +653,7 @@ def test_gate5_pure_synchronous_non_suspending_m2_kernel() -> None:
 _RUNTIME_CORE_FILES: tuple[str, ...] = (
     "spec.py",
     "sandbox.py",
+    "store.py",
     "runtime.py",
     "aspects.py",
     "settlement.py",
@@ -703,6 +704,7 @@ _RUNTIME_WHITELIST_MODULES: frozenset[str] = frozenset(
         "open_ontology",
         "open_ontology.spec",
         "open_ontology.sandbox",
+        "open_ontology.store",
         "open_ontology.runtime",
         "open_ontology.aspects",
         "open_ontology.settlement",

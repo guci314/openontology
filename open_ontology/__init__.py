@@ -32,6 +32,13 @@ from .osdk import (
 )
 from .query import AggregationResult, AggregationRow, ObjectSet
 from .runtime import OntologyRuntime, SimulationResult
+from .store import (
+    MASKED_FIELD_INDEX_FORBIDDEN,
+    ObjectIndexPlan,
+    OntologyStore,
+    SQLiteOntologyStore,
+    plan_spec_indexes,
+)
 from .sandbox import (
     EditBatch,
     InvariantView,
@@ -99,6 +106,11 @@ __all__ = [
     "InvariantDef",
     "TransitionInvariantDef",
     "OntologyRuntime",
+    "OntologyStore",
+    "SQLiteOntologyStore",
+    "ObjectIndexPlan",
+    "plan_spec_indexes",
+    "MASKED_FIELD_INDEX_FORBIDDEN",
     "SimulationResult",
     "EditBatch",
     "InvariantView",

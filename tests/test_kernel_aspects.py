@@ -590,7 +590,7 @@ def test_runtime_line_budget():
 # ---------------------------------------------------------------------------
 # 8. 微内核隐喻：四类模块的物理边界
 # ---------------------------------------------------------------------------
-MICROKERNEL_MODULES = ("spec.py", "sandbox.py", "runtime.py", "query.py")
+MICROKERNEL_MODULES = ("spec.py", "sandbox.py", "store.py", "runtime.py", "query.py")
 ASPECT_MODULES = ("aspects.py", "settlement.py")
 DRIVER_MODULES = ("ingestion.py",)
 

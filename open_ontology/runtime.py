@@ -59,20 +59,23 @@ from .spec import (
     OntologySpec,
     PermissionDeniedError,
 )
-
-__all__ = ["OntologyRuntime", "SimulationResult", "SCHEMA_PATH", "WorldMode", "SourceBridge"]
-
-SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-_CORE_SCHEMA_TABLES = frozenset(
-    {
-        "ontology_write_gate",
-        "ontology_registry",
-        "ontology_objects",
-        "ontology_links",
-        "ontology_action_runs",
-        "ontology_overlay",
-    }
+from .store import (
+    CORE_SCHEMA_TABLES as _CORE_SCHEMA_TABLES,
+    OntologyStore,
+    SCHEMA_PATH,
+    SQLiteOntologyStore,
+    safe_pushdown_filters,
 )
+
+__all__ = [
+    "OntologyRuntime",
+    "SimulationResult",
+    "SCHEMA_PATH",
+    "WorldMode",
+    "SourceBridge",
+    "OntologyStore",
+    "SQLiteOntologyStore",
+]
 
 _COMMITTED = "COMMITTED"
 
@@ -120,7 +123,7 @@ class SimulationResult:
 # Runtime
 # ---------------------------------------------------------------------------
 class OntologyRuntime:
-    """SQLite-backed ontology runtime (single connection, explicit tx)."""
+    """Storage-agnostic ontology runtime backed by an :class:`OntologyStore` SPI."""
 
     def __init__(
         self,
@@ -130,6 +133,7 @@ class OntologyRuntime:
         world_mode: WorldMode | None = None,
         source_bridge: SourceBridge | None = None,
         connection: Any | None = None,
+        store: OntologyStore | None = None,
     ) -> None:
         self.spec = spec
         self.db_path = str(db_path)
@@ -139,7 +143,7 @@ class OntologyRuntime:
         if resolved_mode not in VALID_WORLD_MODES:
             raise ValueError(f"unsupported world_mode {resolved_mode!r}; expected one of {VALID_WORLD_MODES}")
         if resolved_mode == "counterfactual":
-            if self.db_path != ":memory:" or connection is not None:
+            if self.db_path != ":memory:" or connection is not None or store is not None:
                 raise ValueError("counterfactual world_mode requires db_path=':memory:'")
             if source_bridge is not None:
                 raise GovernanceViolationError("counterfactual world cannot bind a SourceBridge")
@@ -147,15 +151,11 @@ class OntologyRuntime:
         self._source_bridge: SourceBridge | None = source_bridge
         self._inflight_lock = threading.Lock()
         self._inflight_runs: set[str] = set()
-        if connection is not None:
-            self._conn = connection
+        if store is not None:
+            self._store: OntologyStore = store
         else:
-            self._conn = sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-        if not getattr(self._conn, "is_initialized", False):
-            rows = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            if not _CORE_SCHEMA_TABLES <= {str(row[0]) for row in rows}:
-                self._conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            self._store = SQLiteOntologyStore(self.db_path, connection=connection)
+        self._conn = self._store.connection
         self._closed = False
         # Automation de-duplication ledger: (name, object_id, version) -> record.
         self._automation_fires: dict[tuple[str, str, int], dict[str, Any]] = {}
@@ -163,6 +163,7 @@ class OntologyRuntime:
         self._run_event_hooks: list[Callable[[Actor, dict[str, Any]], None]] = []
         # 数据摄入设备驱动：外部快照解析 / 多源列拼接 / overlay 重放。
         self.ingestion = SnapshotIngestionDriver(self)
+        self._store.ensure_spec_storage(self.spec)
         self._sync_registry()
 
     # -- lifecycle ---------------------------------------------------------
@@ -176,18 +177,23 @@ class OntologyRuntime:
         return _utcnow()
 
     @property
+    def store(self) -> OntologyStore:
+        """Storage Provider Interface (SPI) backing this runtime."""
+        return self._store
+
+    @property
     def connection(self) -> sqlite3.Connection:
         """Raw handle. Writes are still rejected by the physical gate."""
-        return self._conn
+        return self._store.connection
 
     @property
     def is_open(self) -> bool:
         """连接是否仍然可用（关闭后的 runtime 不能再被查询）。"""
-        return not self._closed
+        return not self._closed and self._store.is_open
 
     def close(self) -> None:
         if not self._closed:
-            self._conn.close()
+            self._store.close()
             self._closed = True
 
     def __enter__(self) -> "OntologyRuntime":
@@ -202,8 +208,7 @@ class OntologyRuntime:
         fork = OntologyRuntime(
             self.spec, db_path=":memory:", world_mode="counterfactual", source_bridge=None
         )
-        copy_fn = getattr(self._conn, "copy_to_sqlite", None)
-        (copy_fn if callable(copy_fn) else self._conn.backup)(fork._conn)
+        self._store.copy_to_sqlite(fork._conn)
         return fork
 
     @property
@@ -235,13 +240,7 @@ class OntologyRuntime:
 
     def state_fingerprint(self) -> dict[str, Any]:
         """结构化世界状态指纹，用于验证沙盘推演前后主库零污染。"""
-        rows = self._conn.execute(
-            "SELECT object_type, object_id, version FROM ontology_objects"
-        ).fetchall()
-        versions = {
-            f"{row['object_type']}:{row['object_id']}": int(row["version"])
-            for row in rows
-        }
+        versions = self._store.list_object_versions()
         counts = {
             "objects": len(versions),
             "links": self._scalar_count("ontology_links"),
@@ -251,8 +250,7 @@ class OntologyRuntime:
         return {"versions": versions, **counts}
 
     def _scalar_count(self, table: str) -> int:
-        row = self._conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
-        return int(row["n"])
+        return self._store.scalar_count(table)
 
     # -- transactions ------------------------------------------------------
     @contextmanager
@@ -262,19 +260,8 @@ class OntologyRuntime:
         If anything raises, the transaction (including the gate flip) rolls
         back, so the gate can never be left open.
         """
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._conn.execute(
-                "UPDATE ontology_write_gate SET is_open = 1 WHERE id = 1"
-            )
-            yield self._conn
-            self._conn.execute(
-                "UPDATE ontology_write_gate SET is_open = 0 WHERE id = 1"
-            )
-            self._conn.execute("COMMIT")
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
+        with self._store.write_gate() as conn:
+            yield conn
 
     # -- registry bootstrapping -------------------------------------------
     def _sync_registry(self) -> None:
@@ -315,71 +302,31 @@ class OntologyRuntime:
             )
 
         now = _utcnow()
+        serialized = [(kind, name, _dumps(spec), now) for kind, name, spec in rows]
         with self._write_gate() as conn:
-            for kind, name, spec in rows:
-                conn.execute(
-                    """
-                    INSERT INTO ontology_registry (kind, name, spec_json, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(kind, name) DO UPDATE SET
-                        spec_json = excluded.spec_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (kind, name, _dumps(spec), now),
-                )
+            self._store.upsert_registry_rows(conn, serialized)
 
     # -- batch loader contract (used by EditBatch) -------------------------
     def load_object(self, object_type: str, object_id: str) -> LoadedObject | None:
-        row = self._conn.execute(
-            """
-            SELECT object_type, object_id, title, properties_json, version,
-                   security_tags_json
-            FROM ontology_objects
-            WHERE object_type = ? AND object_id = ?
-            """,
-            (object_type, str(object_id)),
-        ).fetchone()
-        return self._row_to_loaded(row) if row else None
+        return self._store.load_object(object_type, str(object_id))
 
-    def load_all(self, object_type: str) -> list[LoadedObject]:
-        rows = self._conn.execute(
-            """
-            SELECT object_type, object_id, title, properties_json, version,
-                   security_tags_json
-            FROM ontology_objects
-            WHERE object_type = ?
-            ORDER BY object_id
-            """,
-            (object_type,),
-        ).fetchall()
-        return [self._row_to_loaded(row) for row in rows]
+    def load_all(
+        self,
+        object_type: str,
+        *,
+        where_eq: dict[str, Any] | None = None,
+    ) -> list[LoadedObject]:
+        return self._store.load_all(object_type, where_eq=where_eq)
 
     def load_link_targets(
         self, link_type: str, source_type: str, source_id: str, target_type: str
     ) -> list[str]:
-        rows = self._conn.execute(
-            """
-            SELECT target_id FROM ontology_links
-            WHERE link_type = ? AND source_type = ? AND source_id = ?
-              AND target_type = ?
-            ORDER BY target_id
-            """,
-            (link_type, source_type, str(source_id), target_type),
-        ).fetchall()
-        return [str(row["target_id"]) for row in rows]
+        return self._store.load_link_targets(link_type, source_type, str(source_id), target_type)
 
     def load_link_sources(
         self, link_type: str, target_type: str, target_id: str
     ) -> list[tuple[str, str]]:
-        rows = self._conn.execute(
-            """
-            SELECT source_type, source_id FROM ontology_links
-            WHERE link_type = ? AND target_type = ? AND target_id = ?
-            ORDER BY source_type, source_id
-            """,
-            (link_type, target_type, str(target_id)),
-        ).fetchall()
-        return [(str(r["source_type"]), str(r["source_id"])) for r in rows]
+        return self._store.load_link_sources(link_type, target_type, str(target_id))
 
     def link_exists(
         self,
@@ -389,26 +336,13 @@ class OntologyRuntime:
         target_type: str,
         target_id: str,
     ) -> bool:
-        row = self._conn.execute(
-            """
-            SELECT 1 FROM ontology_links
-            WHERE link_type = ? AND source_type = ? AND source_id = ?
-              AND target_type = ? AND target_id = ?
-            """,
-            (link_type, source_type, str(source_id), target_type, str(target_id)),
-        ).fetchone()
-        return row is not None
+        return self._store.link_exists(
+            link_type, source_type, str(source_id), target_type, str(target_id)
+        )
 
     @staticmethod
     def _row_to_loaded(row: sqlite3.Row) -> LoadedObject:
-        return LoadedObject(
-            object_type=row["object_type"],
-            object_id=row["object_id"],
-            data=json.loads(row["properties_json"]),
-            version=int(row["version"]),
-            title=row["title"],
-            security_tags=list(json.loads(row["security_tags_json"])),
-        )
+        return SQLiteOntologyStore._row_to_loaded(row)
 
     # -- object state placement -------------------------------------------
     def put_object(
@@ -433,67 +367,47 @@ class OntologyRuntime:
         title = obj.title_value()
         now = _utcnow()
 
-        existing = self._conn.execute(
-            """
-            SELECT version, content_hash FROM ontology_objects
-            WHERE object_type = ? AND object_id = ?
-            """,
-            (object_type, object_id),
-        ).fetchone()
+        existing = self._store.get_object_version_and_hash(object_type, object_id)
 
-        if existing is not None and existing["content_hash"] == content_hash:
+        if existing is not None and existing[1] == content_hash:
             if auto_trigger:
                 self.evaluate_automations(actor)
             return {
                 "status": "SKIPPED",
                 "object_type": object_type,
                 "object_id": object_id,
-                "version": int(existing["version"]),
+                "version": int(existing[0]),
                 "content_hash": content_hash,
             }
 
         with self._write_gate() as conn:
             if existing is None:
-                conn.execute(
-                    """
-                    INSERT INTO ontology_objects (
-                        object_type, object_id, title, properties_json, version,
-                        security_tags_json, content_hash, updated_at
-                    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
-                    """,
-                    (
-                        object_type,
-                        object_id,
-                        title,
-                        _dumps(properties),
-                        _dumps(security_tags),
-                        content_hash,
-                        now,
-                    ),
+                self._store.insert_object(
+                    conn,
+                    object_type=object_type,
+                    object_id=object_id,
+                    title=title,
+                    properties=properties,
+                    security_tags=security_tags,
+                    content_hash=content_hash,
+                    updated_at=now,
                 )
                 status = "CREATED"
                 version = 1
             else:
-                old_version = int(existing["version"])
-                cursor = conn.execute(
-                    """
-                    UPDATE ontology_objects
-                    SET title = ?, properties_json = ?, version = version + 1,
-                        security_tags_json = ?, content_hash = ?, updated_at = ?
-                    WHERE object_type = ? AND object_id = ? AND version = ?
-                    """,
-                    (
-                        title,
-                        _dumps(properties),
-                        _dumps(security_tags),
-                        content_hash,
-                        now,
-                        object_type,
-                        object_id,
-                        old_version,
-                    ),
+                old_version = int(existing[0])
+                rowcount = self._store.update_object_occ(
+                    conn,
+                    object_type=object_type,
+                    object_id=object_id,
+                    expected_version=old_version,
+                    title=title,
+                    properties=properties,
+                    security_tags=security_tags,
+                    content_hash=content_hash,
+                    updated_at=now,
                 )
-                if cursor.rowcount != 1:
+                if rowcount != 1:
                     raise ConcurrencyConflictError(
                         f"concurrent update while putting {object_type}:{object_id}"
                     )
@@ -513,8 +427,8 @@ class OntologyRuntime:
             "content_hash": content_hash,
         }
 
-    @staticmethod
     def _sync_object_property_links(
+        self,
         conn: sqlite3.Connection,
         cls: type[ObjectType],
         object_id: str,
@@ -525,17 +439,10 @@ class OntologyRuntime:
             return
         source_type = cls.__name__
         for field_name, decl in prop_map.items():
-            conn.execute(
-                "DELETE FROM ontology_links WHERE link_type = ? AND source_type = ? AND source_id = ?",
-                (decl.name, source_type, str(object_id)),
+            targets = list(EditBatch._extract_field_targets(properties.get(field_name)))
+            self._store.replace_object_property_links(
+                conn, decl.name, source_type, str(object_id), decl.range, targets
             )
-            for target_id in EditBatch._extract_field_targets(properties.get(field_name)):
-                conn.execute(
-                    "INSERT OR IGNORE INTO ontology_links "
-                    "(link_type, source_type, source_id, target_type, target_id) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (decl.name, source_type, str(object_id), decl.range, target_id),
-                )
 
     def ingest_object(self, obj: ObjectType) -> dict[str, Any]:
         """Backward-compatible alias for :meth:`put_object`（由摄入驱动转发）。"""
@@ -685,8 +592,13 @@ class OntologyRuntime:
     ) -> list[ObjectType]:
         object_type = self.spec.get_object_type(cls).__name__
         model_cls = self.spec.get_object_type(object_type)
+        pushdown_eq = (
+            safe_pushdown_filters(model_cls, filters)
+            if isinstance(filters, dict)
+            else None
+        )
         results: list[ObjectType] = []
-        for row in self.load_all(object_type):
+        for row in self.load_all(object_type, where_eq=pushdown_eq):
             if not actor.has_access(row.security_tags):
                 continue
             obj = model_cls(**row.data)
@@ -983,19 +895,13 @@ class OntologyRuntime:
                 f"got {source_type}->{target_type}"
             )
         with self._write_gate() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO ontology_links (
-                    link_type, source_type, source_id, target_type, target_id
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    decl.name,
-                    source_type,
-                    source_obj.primary_key_value(),
-                    target_type,
-                    target_obj.primary_key_value(),
-                ),
+            self._store.put_link(
+                conn,
+                decl.name,
+                source_type,
+                source_obj.primary_key_value(),
+                target_type,
+                target_obj.primary_key_value(),
             )
 
     def unlink_objects(
@@ -1008,19 +914,13 @@ class OntologyRuntime:
         source_type = type(source_obj).__name__
         decl = self.spec.get_object_property(link, domain=source_type)
         with self._write_gate() as conn:
-            conn.execute(
-                """
-                DELETE FROM ontology_links
-                WHERE link_type = ? AND source_type = ? AND source_id = ?
-                  AND target_type = ? AND target_id = ?
-                """,
-                (
-                    decl.name,
-                    source_type,
-                    source_obj.primary_key_value(),
-                    type(target_obj).__name__,
-                    target_obj.primary_key_value(),
-                ),
+            self._store.delete_link(
+                conn,
+                decl.name,
+                source_type,
+                source_obj.primary_key_value(),
+                type(target_obj).__name__,
+                target_obj.primary_key_value(),
             )
 
     # -- functions ---------------------------------------------------------
@@ -1247,77 +1147,21 @@ class OntologyRuntime:
 
     # -- pure-business audit readers --------------------------------------
     def get_action_run(self, run_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM ontology_action_runs WHERE run_id = ?", (run_id,)
-        ).fetchone()
-        return self._row_to_run(row) if row else None
+        return self._store.get_action_run(run_id)
 
     def list_action_runs(self, status: str | None = None) -> list[dict[str, Any]]:
-        if status is None:
-            rows = self._conn.execute(
-                "SELECT * FROM ontology_action_runs ORDER BY executed_at, run_id"
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM ontology_action_runs WHERE status = ? "
-                "ORDER BY executed_at, run_id",
-                (status,),
-            ).fetchall()
-        return [self._row_to_run(row) for row in rows]
+        return self._store.list_action_runs(status=status)
 
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> dict[str, Any]:
-        return {
-            "run_id": row["run_id"],
-            "action_type": row["action_type"],
-            "actor_id": row["actor_id"],
-            "actor_role": row["actor_role"],
-            "params": json.loads(row["params_json"]),
-            "status": row["status"],
-            "read_versions": json.loads(row["read_versions_json"]),
-            "object_diff": json.loads(row["object_diff_json"]),
-            "approved_by": row["approved_by"],
-            "reverted_by_run_id": row["reverted_by_run_id"],
-            "executed_at": row["executed_at"],
-            "error_code": row["error_code"],
-            "error_message": row["error_message"],
-        }
+        return SQLiteOntologyStore._row_to_run(row)
 
     # -- observability -----------------------------------------------------
     def count_objects(self, object_type: str | None = None) -> int:
-        if object_type is None:
-            row = self._conn.execute("SELECT COUNT(*) AS n FROM ontology_objects").fetchone()
-        else:
-            row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM ontology_objects WHERE object_type = ?",
-                (object_type,),
-            ).fetchone()
-        return int(row["n"])
+        return self._store.count_objects(object_type=object_type)
 
     def list_objects(self, object_type: str | None = None) -> list[dict[str, Any]]:
-        if object_type is None:
-            rows = self._conn.execute(
-                "SELECT * FROM ontology_objects ORDER BY object_type, object_id"
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM ontology_objects WHERE object_type = ? "
-                "ORDER BY object_id",
-                (object_type,),
-            ).fetchall()
-        return [
-            {
-                "object_type": row["object_type"],
-                "object_id": row["object_id"],
-                "title": row["title"],
-                "properties": json.loads(row["properties_json"]),
-                "version": int(row["version"]),
-                "security_tags": json.loads(row["security_tags_json"]),
-                "content_hash": row["content_hash"],
-                "updated_at": row["updated_at"],
-            }
-            for row in rows
-        ]
+        return self._store.list_objects(object_type=object_type)
 
     def inspect_storage_planes(
         self, actor: Actor, object_type: str | None = None

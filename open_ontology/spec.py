@@ -215,6 +215,8 @@ class ObjectType(BaseModel):
     __masked_fields__: ClassVar[dict[str, tuple[str, ...]]] = {}
     #: 可选的显式掩码值：``{字段名: 掩码值}``。
     __mask_defaults__: ClassVar[dict[str, Any]] = {}
+    #: 显式声明的高频查询表达式索引字段（受 ``masked_fields ⊥ indexed_fields`` 防侧信道门禁约束）。
+    __indexed_fields__: ClassVar[tuple[str, ...]] = ()
     #: 是否为聚合根：纯声明式导航元数据，由模型作者显式声明，
     #: 不从图拓扑 / 归属 / 主键 / 类型名 / 连边情况推断。
     __aggregate_root__: ClassVar[bool] = False
@@ -693,6 +695,14 @@ def _merge_inherited_object_metadata(cls: type[ObjectType]) -> None:
     if merged_defaults:
         cls.__mask_defaults__ = merged_defaults
 
+    merged_indexed: list[str] = []
+    for base in ancestors:
+        for fname in base.__dict__.get("__indexed_fields__", ()) or ():
+            if fname not in merged_indexed:
+                merged_indexed.append(fname)
+    if merged_indexed:
+        cls.__indexed_fields__ = tuple(merged_indexed)
+
     own_local = cls.__dict__.get("__owned__", _UNSET)
     if isinstance(own_local, bool):
         return
@@ -840,6 +850,19 @@ class OntologySpec:
                 allowed or (),
                 context=f"object type {cls.__name__} masked field {field_name!r}",
             )
+        indexed = tuple(getattr(cls, "__indexed_fields__", ()) or ())
+        for field_name in indexed:
+            if field_name not in cls.model_fields:
+                raise InvariantError(
+                    f"object type {cls.__name__} declares unknown __indexed_fields__ entry {field_name!r}",
+                    code="UNKNOWN_INDEXED_FIELD",
+                )
+            if field_name in masked:
+                raise InvariantError(
+                    f"object type {cls.__name__}.{field_name!r} is masked and cannot be indexed "
+                    "(masked_fields ⊥ indexed_fields side-channel gate)",
+                    code="MASKED_FIELD_INDEX_FORBIDDEN",
+                )
         if cls.is_abstract():
             self.abstract_types[cls.__name__] = cls
             return cls

@@ -13,6 +13,10 @@ PostgreSQL requires ``psycopg[binary] >= 3.1``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -30,12 +34,21 @@ else:
     _PSYCOPG_IMPORT_ERROR = None
 
 from .runtime import OntologyRuntime, _CORE_SCHEMA_TABLES
+from .sandbox import LoadedObject
 from .settlement import SourceBridge, WorldMode
 from .spec import (
     Actor,
     ConcurrencyConflictError,
     GovernanceViolationError,
+    InvariantError,
     OntologySpec,
+)
+from .store import (
+    CORE_SCHEMA_TABLES,
+    MASKED_FIELD_INDEX_FORBIDDEN,
+    OntologyStore,
+    plan_spec_indexes,
+    validate_index_field_allowed,
 )
 
 __all__ = [
@@ -43,6 +56,7 @@ __all__ = [
     "PostgresCompatRow",
     "PostgresCompatCursor",
     "PostgresCompatConnection",
+    "PostgresOntologyStore",
     "PostgresOntologyRuntime",
     "open_postgres_runtime",
     "translate_sqlite_sql",
@@ -53,6 +67,46 @@ __all__ = [
 SCHEMA_PG_PATH = Path(__file__).with_name("schema_pg.sql")
 
 _SCHEMA_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_SAFE_FIELD_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+
+
+def _pg_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _pg_partition_name(prefix: str, key: str) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(key).lower()).strip("_") or "obj"
+    cand = f"{prefix}_{slug}"
+    if len(cand) <= 63:
+        return cand
+    digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:8]
+    return f"{prefix}_{slug[: 63 - len(prefix) - 10]}_{digest}"
+
+
+def _pg_index_name(part_name: str, field_name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", f"{part_name}__{field_name}".lower()).strip("_")
+    cand = f"idx_{slug}"
+    if len(cand) <= 63:
+        return cand
+    digest = hashlib.sha256(f"{part_name}.{field_name}".encode("utf-8")).hexdigest()[:8]
+    return f"idx_{slug[: 63 - 13]}_{digest}"
+
+
+def _month_bounds_iso(year: int, month: int) -> tuple[str, str]:
+    if not (1970 <= year <= 9999 and 1 <= month <= 12):
+        raise ValueError(f"invalid partition year/month: {year}-{month}")
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    start = f"{year:04d}-{month:02d}-01T00:00:00+00:00"
+    end = f"{next_year:04d}-{next_month:02d}-01T00:00:00+00:00"
+    return start, end
+
+
+def _adjacent_months(now: datetime | None = None) -> list[tuple[int, int]]:
+    dt = now or datetime.now(timezone.utc)
+    y, m = dt.year, dt.month
+    prev_ym = (y - 1, 12) if m == 1 else (y, m - 1)
+    next_ym = (y + 1, 1) if m == 12 else (y, m + 1)
+    return [prev_ym, (y, m), next_ym]
 
 _TABLE_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {
     "ontology_write_gate": ("id",),
@@ -398,7 +452,13 @@ class PostgresCompatConnection:
     def raw_connection(self) -> Any:
         return self._pg_conn
 
-    def _raw_exec(self, sql: str, params: Sequence[Any] | None = None) -> PostgresCompatCursor:
+    def _raw_exec(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+        *,
+        stringify_jsonb: bool = True,
+    ) -> PostgresCompatCursor:
         try:
             with self._pg_conn.cursor() as cur:
                 if params:
@@ -408,7 +468,20 @@ class PostgresCompatConnection:
                 if cur.description is None:
                     return PostgresCompatCursor(rows=(), rowcount=cur.rowcount)
                 cols = [desc.name for desc in cur.description]
-                rows = [PostgresCompatRow(cols, vals) for vals in cur.fetchall()]
+                raw_rows = cur.fetchall()
+                if stringify_jsonb:
+                    rows = [
+                        PostgresCompatRow(
+                            cols,
+                            tuple(
+                                _pg_dumps(v) if isinstance(v, (dict, list)) else v
+                                for v in vals
+                            ),
+                        )
+                        for vals in raw_rows
+                    ]
+                else:
+                    rows = [PostgresCompatRow(cols, vals) for vals in raw_rows]
                 return PostgresCompatCursor(rows=rows, rowcount=cur.rowcount)
         except Exception as exc:
             translated = _translate_pg_exception(exc)
@@ -424,7 +497,48 @@ class PostgresCompatConnection:
             existing = {str(r["tablename"]) for r in rows}
             if not _CORE_SCHEMA_TABLES <= existing:
                 self.executescript(SCHEMA_PG_PATH.read_text(encoding="utf-8"))
+            self._ensure_default_and_time_partitions()
             self.is_initialized = True
+
+    def _ensure_default_and_time_partitions(self) -> None:
+        """Ensure PG16 DEFAULT partitions and current monthly RANGE action_runs partitions."""
+        self._raw_exec(
+            "CREATE TABLE IF NOT EXISTS ontology_objects__p_default "
+            "PARTITION OF ontology_objects DEFAULT"
+        )
+        self._raw_exec(
+            "CREATE TABLE IF NOT EXISTS ontology_action_runs__p_default "
+            "PARTITION OF ontology_action_runs DEFAULT"
+        )
+        for year, month in _adjacent_months():
+            self.ensure_action_run_month_partition(year, month)
+
+    def ensure_action_run_month_partition(self, year: int, month: int) -> str:
+        """Idempotently provision a monthly ``RANGE (executed_at)`` partition for ``ontology_action_runs``."""
+        part_name = f"ontology_action_runs__p_{year:04d}_{month:02d}"
+        start_iso, end_iso = _month_bounds_iso(year, month)
+        with self._lock:
+            exists = self._raw_exec(
+                "SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = %s",
+                (part_name,),
+            ).fetchone()
+            if exists is not None:
+                return part_name
+            conflict = self._raw_exec(
+                "SELECT EXISTS ("
+                "  SELECT 1 FROM ontology_action_runs__p_default "
+                "  WHERE executed_at >= %s AND executed_at < %s"
+                ") AS has_rows",
+                (start_iso, end_iso),
+            ).fetchone()
+            if conflict is not None and bool(conflict["has_rows"]):
+                return "ontology_action_runs__p_default"
+            self._raw_exec(
+                f'CREATE TABLE IF NOT EXISTS "{part_name}" '
+                f"PARTITION OF ontology_action_runs "
+                f"FOR VALUES FROM ('{start_iso}') TO ('{end_iso}')"
+            )
+            return part_name
 
     def execute(self, sql: str, params: Sequence[Any] | Mapping[str, Any] = ()) -> PostgresCompatCursor:
         with self._lock:
@@ -558,6 +672,568 @@ class PostgresCompatConnection:
                 self._closed = True
 
 
+class PostgresOntologyStore:
+    """Production PostgreSQL 16 implementation of :class:`OntologyStore`.
+
+    Uses native PostgreSQL 16 capabilities directly:
+    - Native ``JSONB`` document columns (zero redundant ``json.loads`` on SPI reads);
+    - Declarative ``PARTITION BY LIST (object_type)`` per concrete ``ObjectType``;
+    - Declarative ``PARTITION BY RANGE (executed_at)`` monthly partitions on
+      ``ontology_action_runs`` with cross-partition ``run_id`` uniqueness;
+    - Per-partition B-tree expression indexes ``((properties_json ->> '<field>'))``
+      enforcing the hard side-channel gate ``masked_fields ⊥ indexed_fields``;
+    - Predicate pushdown in :meth:`load_all` hitting partition pruning + expression indexes.
+    """
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        schema_name: str | None = None,
+        auto_init_schema: bool = True,
+        compat_connection: PostgresCompatConnection | None = None,
+    ) -> None:
+        if compat_connection is not None:
+            self._compat = compat_connection
+        else:
+            self._compat = PostgresCompatConnection(
+                dsn,
+                schema_name=schema_name,
+                auto_init_schema=auto_init_schema,
+            )
+        self.dsn = self._compat.dsn
+        self.schema_name = self._compat.schema_name
+
+    @property
+    def connection(self) -> PostgresCompatConnection:
+        return self._compat
+
+    @property
+    def is_open(self) -> bool:
+        return not self._compat._closed
+
+    def close(self) -> None:
+        self._compat.close()
+
+    def ensure_schema(self) -> None:
+        self._compat.ensure_schema()
+
+    def ensure_object_partition(self, object_type: str) -> str:
+        """Idempotently provision a dedicated ``LIST`` partition for ``object_type``."""
+        ot_name = str(object_type).strip()
+        if not _SAFE_FIELD_IDENT_RE.fullmatch(ot_name):
+            raise InvariantError(f"invalid object_type for partition: {object_type!r}", code="INVALID_OBJECT_TYPE")
+        part_name = _pg_partition_name("ontology_objects__p", ot_name)
+        with self._compat._lock:
+            exists = self._compat._raw_exec(
+                "SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = %s",
+                (part_name,),
+            ).fetchone()
+            if exists is not None:
+                return part_name
+            in_default = self._compat._raw_exec(
+                "SELECT EXISTS ("
+                "  SELECT 1 FROM ontology_objects__p_default WHERE object_type = %s"
+                ") AS has_rows",
+                (ot_name,),
+            ).fetchone()
+            if in_default is not None and bool(in_default["has_rows"]):
+                return "ontology_objects__p_default"
+            lit = ot_name.replace("'", "''")
+            self._compat._raw_exec(
+                f'CREATE TABLE IF NOT EXISTS "{part_name}" '
+                f"PARTITION OF ontology_objects FOR VALUES IN ('{lit}')"
+            )
+            return part_name
+
+    def ensure_expression_index(
+        self,
+        spec: OntologySpec,
+        object_type: str,
+        field_name: str,
+    ) -> str:
+        """Create a PG16 B-tree JSONB expression index after enforcing ``masked ⊥ index``."""
+        cls = spec.get_object_type(object_type)
+        safe_field = validate_index_field_allowed(cls, field_name)
+        part_name = self.ensure_object_partition(cls.__name__)
+        idx_name = _pg_index_name(part_name, safe_field)
+        with self._compat._lock:
+            self._compat._raw_exec(
+                f'CREATE INDEX IF NOT EXISTS "{idx_name}" '
+                f'ON "{part_name}" ((properties_json ->> \'{safe_field}\'))'
+            )
+        return idx_name
+
+    def ensure_action_run_month_partition(self, year: int, month: int) -> str:
+        return self._compat.ensure_action_run_month_partition(year, month)
+
+    def ensure_spec_storage(self, spec: OntologySpec) -> dict[str, Any]:
+        """Provision PG16 LIST partitions, monthly action_runs partitions, and safe expression indexes."""
+        plans = plan_spec_indexes(spec)
+        partitions: dict[str, str] = {}
+        indexes_by_type: dict[str, list[str]] = {}
+        with self._compat._lock:
+            self._compat._ensure_default_and_time_partitions()
+            for ot_name, plan in plans.items():
+                part_name = self.ensure_object_partition(ot_name)
+                partitions[ot_name] = part_name
+                created_idxs: list[str] = []
+                for fname in plan.expression_fields:
+                    idx_name = _pg_index_name(part_name, fname)
+                    self._compat._raw_exec(
+                        f'CREATE INDEX IF NOT EXISTS "{idx_name}" '
+                        f'ON "{part_name}" ((properties_json ->> \'{fname}\'))'
+                    )
+                    created_idxs.append(idx_name)
+                if plan.security_tag_gin:
+                    gin_name = _pg_index_name(part_name, "security_tags_gin")
+                    self._compat._raw_exec(
+                        f'CREATE INDEX IF NOT EXISTS "{gin_name}" '
+                        f'ON "{part_name}" USING GIN (security_tags_json)'
+                    )
+                    created_idxs.append(gin_name)
+                indexes_by_type[ot_name] = created_idxs
+        return {
+            "backend": "postgresql16",
+            "schema": self.schema_name,
+            "partitions": partitions,
+            "indexes": indexes_by_type,
+        }
+
+    def inspect_storage_topology(self) -> dict[str, Any]:
+        """Inspect live PG16 partitions, JSONB column types, and expression indexes."""
+        with self._compat._lock:
+            col_rows = self._compat._raw_exec(
+                "SELECT table_name, column_name, data_type "
+                "FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "  AND table_name IN ("
+                "    'ontology_registry', 'ontology_objects', "
+                "    'ontology_action_runs', 'ontology_overlay'"
+                "  ) "
+                "ORDER BY table_name, ordinal_position"
+            ).fetchall()
+            part_rows = self._compat._raw_exec(
+                "SELECT p.relname AS parent_table, c.relname AS partition_name, "
+                "       pg_get_expr(c.relpartbound, c.oid) AS bound_expr "
+                "FROM pg_inherits i "
+                "JOIN pg_class p ON p.oid = i.inhparent "
+                "JOIN pg_class c ON c.oid = i.inhrelid "
+                "JOIN pg_namespace n ON n.oid = p.relnamespace "
+                "WHERE n.nspname = current_schema() "
+                "ORDER BY p.relname, c.relname"
+            ).fetchall()
+            idx_rows = self._compat._raw_exec(
+                "SELECT tablename, indexname, indexdef "
+                "FROM pg_indexes "
+                "WHERE schemaname = current_schema() "
+                "ORDER BY tablename, indexname"
+            ).fetchall()
+            parent_kinds = self._compat._raw_exec(
+                "SELECT c.relname, c.relkind "
+                "FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = current_schema() "
+                "  AND c.relname IN ('ontology_objects', 'ontology_action_runs') "
+                "ORDER BY c.relname"
+            ).fetchall()
+        return {
+            "parent_relkinds": {str(r["relname"]): str(r["relkind"]) for r in parent_kinds},
+            "jsonb_columns": [
+                f"{r['table_name']}.{r['column_name']}"
+                for r in col_rows
+                if str(r["data_type"]).lower() == "jsonb"
+            ],
+            "partitions": [
+                {
+                    "parent_table": str(r["parent_table"]),
+                    "partition_name": str(r["partition_name"]),
+                    "bound": str(r["bound_expr"]),
+                }
+                for r in part_rows
+            ],
+            "indexes": [
+                {
+                    "table": str(r["tablename"]),
+                    "index": str(r["indexname"]),
+                    "definition": str(r["indexdef"]),
+                }
+                for r in idx_rows
+            ],
+        }
+
+    @contextmanager
+    def write_gate(self) -> Iterator[PostgresCompatConnection]:
+        with self._compat._lock:
+            self._compat._raw_exec("BEGIN")
+            try:
+                self._compat._raw_exec("UPDATE ontology_write_gate SET is_open = 1 WHERE id = 1")
+                yield self._compat
+                self._compat._raw_exec("UPDATE ontology_write_gate SET is_open = 0 WHERE id = 1")
+                self._compat._raw_exec("COMMIT")
+            except BaseException:
+                self._compat._raw_exec("ROLLBACK")
+                raise
+
+    def copy_to_sqlite(self, target_sqlite_conn: sqlite3.Connection) -> None:
+        self._compat.copy_to_sqlite(target_sqlite_conn)
+
+    def upsert_registry_rows(
+        self,
+        conn: Any,
+        rows: Sequence[tuple[str, str, str, str]],
+    ) -> None:
+        with self._compat._lock:
+            for kind, name, spec_json, updated_at in rows:
+                self._compat._raw_exec(
+                    "INSERT INTO ontology_registry (kind, name, spec_json, updated_at) "
+                    "VALUES (%s, %s, %s::jsonb, %s) "
+                    "ON CONFLICT (kind, name) DO UPDATE SET "
+                    "spec_json = EXCLUDED.spec_json, updated_at = EXCLUDED.updated_at",
+                    (kind, name, spec_json, updated_at),
+                )
+
+    @staticmethod
+    def _row_to_loaded(row: PostgresCompatRow) -> LoadedObject:
+        props = row["properties_json"]
+        tags = row["security_tags_json"]
+        return LoadedObject(
+            object_type=str(row["object_type"]),
+            object_id=str(row["object_id"]),
+            data=dict(props) if isinstance(props, dict) else json.loads(props),
+            version=int(row["version"]),
+            title=row["title"],
+            security_tags=list(tags) if isinstance(tags, list) else list(json.loads(tags)),
+        )
+
+    def load_object(self, object_type: str, object_id: str) -> LoadedObject | None:
+        with self._compat._lock:
+            row = self._compat._raw_exec(
+                "SELECT object_type, object_id, title, properties_json, version, "
+                "       security_tags_json "
+                "FROM ontology_objects "
+                "WHERE object_type = %s AND object_id = %s",
+                (object_type, str(object_id)),
+                stringify_jsonb=False,
+            ).fetchone()
+        return self._row_to_loaded(row) if row else None
+
+    def load_all(
+        self,
+        object_type: str,
+        *,
+        where_eq: Mapping[str, Any] | None = None,
+    ) -> list[LoadedObject]:
+        clauses = ["object_type = %s"]
+        params: list[Any] = [object_type]
+        if where_eq:
+            for field_name, val in where_eq.items():
+                if not _SAFE_FIELD_IDENT_RE.fullmatch(str(field_name)):
+                    continue
+                if isinstance(val, str):
+                    # Matches per-partition B-tree expression index ((properties_json ->> '<field>'))
+                    clauses.append(f"(properties_json ->> '{field_name}') = %s")
+                    params.append(val)
+                elif isinstance(val, (bool, int, float)):
+                    clauses.append("properties_json @> %s::jsonb")
+                    params.append(_pg_dumps({field_name: val}))
+        where_sql = " AND ".join(clauses)
+        with self._compat._lock:
+            rows = self._compat._raw_exec(
+                f"SELECT object_type, object_id, title, properties_json, version, "
+                f"       security_tags_json "
+                f"FROM ontology_objects "
+                f"WHERE {where_sql} "
+                f"ORDER BY object_id",
+                tuple(params),
+                stringify_jsonb=False,
+            ).fetchall()
+        return [self._row_to_loaded(r) for r in rows]
+
+    def get_object_version_and_hash(
+        self,
+        object_type: str,
+        object_id: str,
+    ) -> tuple[int, str] | None:
+        with self._compat._lock:
+            row = self._compat._raw_exec(
+                "SELECT version, content_hash FROM ontology_objects "
+                "WHERE object_type = %s AND object_id = %s",
+                (object_type, str(object_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["version"]), str(row["content_hash"])
+
+    def insert_object(
+        self,
+        conn: Any,
+        *,
+        object_type: str,
+        object_id: str,
+        title: str | None,
+        properties: Mapping[str, Any],
+        security_tags: Sequence[str],
+        content_hash: str,
+        updated_at: str,
+    ) -> None:
+        with self._compat._lock:
+            self._compat._raw_exec(
+                "INSERT INTO ontology_objects ("
+                "  object_type, object_id, title, properties_json, version, "
+                "  security_tags_json, content_hash, updated_at"
+                ") VALUES (%s, %s, %s, %s::jsonb, 1, %s::jsonb, %s, %s)",
+                (
+                    object_type,
+                    object_id,
+                    title,
+                    _pg_dumps(dict(properties)),
+                    _pg_dumps(list(security_tags)),
+                    content_hash,
+                    updated_at,
+                ),
+            )
+
+    def update_object_occ(
+        self,
+        conn: Any,
+        *,
+        object_type: str,
+        object_id: str,
+        expected_version: int,
+        title: str | None,
+        properties: Mapping[str, Any],
+        security_tags: Sequence[str],
+        content_hash: str,
+        updated_at: str,
+    ) -> int:
+        with self._compat._lock:
+            cur = self._compat._raw_exec(
+                "UPDATE ontology_objects "
+                "SET title = %s, properties_json = %s::jsonb, version = version + 1, "
+                "    security_tags_json = %s::jsonb, content_hash = %s, updated_at = %s "
+                "WHERE object_type = %s AND object_id = %s AND version = %s",
+                (
+                    title,
+                    _pg_dumps(dict(properties)),
+                    _pg_dumps(list(security_tags)),
+                    content_hash,
+                    updated_at,
+                    object_type,
+                    object_id,
+                    int(expected_version),
+                ),
+            )
+            return int(cur.rowcount)
+
+    def load_link_targets(
+        self,
+        link_type: str,
+        source_type: str,
+        source_id: str,
+        target_type: str,
+    ) -> list[str]:
+        with self._compat._lock:
+            rows = self._compat._raw_exec(
+                "SELECT target_id FROM ontology_links "
+                "WHERE link_type = %s AND source_type = %s AND source_id = %s "
+                "  AND target_type = %s "
+                "ORDER BY target_id",
+                (link_type, source_type, str(source_id), target_type),
+            ).fetchall()
+        return [str(r["target_id"]) for r in rows]
+
+    def load_link_sources(
+        self,
+        link_type: str,
+        target_type: str,
+        target_id: str,
+    ) -> list[tuple[str, str]]:
+        with self._compat._lock:
+            rows = self._compat._raw_exec(
+                "SELECT source_type, source_id FROM ontology_links "
+                "WHERE link_type = %s AND target_type = %s AND target_id = %s "
+                "ORDER BY source_type, source_id",
+                (link_type, target_type, str(target_id)),
+            ).fetchall()
+        return [(str(r["source_type"]), str(r["source_id"])) for r in rows]
+
+    def link_exists(
+        self,
+        link_type: str,
+        source_type: str,
+        source_id: str,
+        target_type: str,
+        target_id: str,
+    ) -> bool:
+        with self._compat._lock:
+            row = self._compat._raw_exec(
+                "SELECT 1 FROM ontology_links "
+                "WHERE link_type = %s AND source_type = %s AND source_id = %s "
+                "  AND target_type = %s AND target_id = %s",
+                (link_type, source_type, str(source_id), target_type, str(target_id)),
+            ).fetchone()
+        return row is not None
+
+    def put_link(
+        self,
+        conn: Any,
+        link_type: str,
+        source_type: str,
+        source_id: str,
+        target_type: str,
+        target_id: str,
+    ) -> None:
+        with self._compat._lock:
+            self._compat._raw_exec(
+                "INSERT INTO ontology_links "
+                "(link_type, source_type, source_id, target_type, target_id) "
+                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                (link_type, source_type, str(source_id), target_type, str(target_id)),
+            )
+
+    def delete_link(
+        self,
+        conn: Any,
+        link_type: str,
+        source_type: str,
+        source_id: str,
+        target_type: str,
+        target_id: str,
+    ) -> None:
+        with self._compat._lock:
+            self._compat._raw_exec(
+                "DELETE FROM ontology_links "
+                "WHERE link_type = %s AND source_type = %s AND source_id = %s "
+                "  AND target_type = %s AND target_id = %s",
+                (link_type, source_type, str(source_id), target_type, str(target_id)),
+            )
+
+    def replace_object_property_links(
+        self,
+        conn: Any,
+        link_type: str,
+        source_type: str,
+        source_id: str,
+        target_type: str,
+        target_ids: Sequence[str],
+    ) -> None:
+        with self._compat._lock:
+            self._compat._raw_exec(
+                "DELETE FROM ontology_links "
+                "WHERE link_type = %s AND source_type = %s AND source_id = %s",
+                (link_type, source_type, str(source_id)),
+            )
+            for target_id in target_ids:
+                self.put_link(
+                    conn, link_type, source_type, str(source_id), target_type, str(target_id)
+                )
+
+    @staticmethod
+    def _row_to_run(row: PostgresCompatRow) -> dict[str, Any]:
+        params = row["params_json"]
+        rvers = row["read_versions_json"]
+        diff = row["object_diff_json"]
+        return {
+            "run_id": row["run_id"],
+            "action_type": row["action_type"],
+            "actor_id": row["actor_id"],
+            "actor_role": row["actor_role"],
+            "params": params if isinstance(params, dict) else json.loads(params),
+            "status": row["status"],
+            "read_versions": rvers if isinstance(rvers, dict) else json.loads(rvers),
+            "object_diff": diff if isinstance(diff, dict) else json.loads(diff),
+            "approved_by": row["approved_by"],
+            "reverted_by_run_id": row["reverted_by_run_id"],
+            "executed_at": row["executed_at"],
+            "error_code": row["error_code"],
+            "error_message": row["error_message"],
+        }
+
+    def get_action_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._compat._lock:
+            row = self._compat._raw_exec(
+                "SELECT * FROM ontology_action_runs WHERE run_id = %s",
+                (run_id,),
+                stringify_jsonb=False,
+            ).fetchone()
+        return self._row_to_run(row) if row else None
+
+    def list_action_runs(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._compat._lock:
+            if status is None:
+                rows = self._compat._raw_exec(
+                    "SELECT * FROM ontology_action_runs ORDER BY executed_at, run_id",
+                    stringify_jsonb=False,
+                ).fetchall()
+            else:
+                rows = self._compat._raw_exec(
+                    "SELECT * FROM ontology_action_runs WHERE status = %s "
+                    "ORDER BY executed_at, run_id",
+                    (status,),
+                    stringify_jsonb=False,
+                ).fetchall()
+        return [self._row_to_run(r) for r in rows]
+
+    def count_objects(self, object_type: str | None = None) -> int:
+        with self._compat._lock:
+            if object_type is None:
+                row = self._compat._raw_exec(
+                    "SELECT COUNT(*) AS n FROM ontology_objects"
+                ).fetchone()
+            else:
+                row = self._compat._raw_exec(
+                    "SELECT COUNT(*) AS n FROM ontology_objects WHERE object_type = %s",
+                    (object_type,),
+                ).fetchone()
+        return int(row["n"])
+
+    def list_objects(self, object_type: str | None = None) -> list[dict[str, Any]]:
+        with self._compat._lock:
+            if object_type is None:
+                rows = self._compat._raw_exec(
+                    "SELECT * FROM ontology_objects ORDER BY object_type, object_id",
+                    stringify_jsonb=False,
+                ).fetchall()
+            else:
+                rows = self._compat._raw_exec(
+                    "SELECT * FROM ontology_objects WHERE object_type = %s "
+                    "ORDER BY object_id",
+                    (object_type,),
+                    stringify_jsonb=False,
+                ).fetchall()
+        return [
+            {
+                "object_type": r["object_type"],
+                "object_id": r["object_id"],
+                "title": r["title"],
+                "properties": dict(r["properties_json"]) if isinstance(r["properties_json"], dict) else json.loads(r["properties_json"]),
+                "version": int(r["version"]),
+                "security_tags": list(r["security_tags_json"]) if isinstance(r["security_tags_json"], list) else json.loads(r["security_tags_json"]),
+                "content_hash": r["content_hash"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def list_object_versions(self) -> dict[str, int]:
+        with self._compat._lock:
+            rows = self._compat._raw_exec(
+                "SELECT object_type, object_id, version FROM ontology_objects"
+            ).fetchall()
+        return {
+            f"{r['object_type']}:{r['object_id']}": int(r["version"])
+            for r in rows
+        }
+
+    def scalar_count(self, table: str) -> int:
+        if table not in CORE_SCHEMA_TABLES:
+            raise ValueError(f"unsupported table for scalar_count: {table!r}")
+        with self._compat._lock:
+            row = self._compat._raw_exec(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+        return int(row["n"])
+
+
 class PostgresOntologyRuntime(OntologyRuntime):
     """PostgreSQL 16-backed ``OntologyRuntime`` with strict ``run_id`` parameter-conflict guards."""
 
@@ -597,12 +1273,12 @@ def open_postgres_runtime(
     world_mode: WorldMode | None = None,
     source_bridge: SourceBridge | None = None,
 ) -> PostgresOntologyRuntime:
-    """Create a ``PostgresOntologyRuntime`` backed by a PostgreSQL 16 ``PostgresCompatConnection``."""
-    conn = PostgresCompatConnection(dsn, schema_name=schema_name, auto_init_schema=True)
+    """Create a ``PostgresOntologyRuntime`` backed by a PostgreSQL 16 :class:`PostgresOntologyStore`."""
+    store = PostgresOntologyStore(dsn, schema_name=schema_name, auto_init_schema=True)
     return PostgresOntologyRuntime(
         spec,
         db_path=dsn,
         world_mode=world_mode,
         source_bridge=source_bridge,
-        connection=conn,
+        store=store,
     )
