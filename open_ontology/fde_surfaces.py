@@ -753,6 +753,8 @@ def create_fde_router(service: Any) -> APIRouter:
             _admin_actor(req)
             reg = getattr(service, "role_agent_registry", None)
             if reg is None:
+                if payload.worker_id:
+                    raise _not_found(f"unknown worker_id {payload.worker_id!r}")
                 return {
                     "ok": True,
                     "enabled": False,

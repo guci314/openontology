@@ -488,6 +488,88 @@ def test_scenario5_emergency_halt_stops_both_role_agents_with_zero_writes() -> N
 
 
 # ---------------------------------------------------------------------------
+# Security & Status Regression: Dispatch Allowlist (403) & Unknown IDs (404)
+# ---------------------------------------------------------------------------
+def test_security_dispatch_allowlist_and_unknown_worker_or_preset_404() -> None:
+    svc = build_starship_console(demo_actor_switch=True)
+    try:
+        client = TestClient(create_console_app(svc))
+        picard_hdr = {"X-Actor-Id": "cmd-picard"}
+        picard = svc.org_directory.resolve_actor("cmd-picard")
+        fp_before = client.get("/api/meta").json()["state_fingerprint"]
+
+        # 1. Arbitrary non-WorkItem business action on /dispatch must be rejected (no autonomy bypass)
+        r_bypass = client.post(
+            "/api/app/agents/workers/dispatch",
+            headers=picard_hdr,
+            json={
+                "action": "jump_sector",
+                "params": {"ship_id": "SS-01", "target_sector": "beta", "cost_cells": 2},
+            },
+        )
+        assert r_bypass.status_code == 403
+        j_bypass = r_bypass.json()
+        assert j_bypass["ok"] is False
+        assert j_bypass["error_code"] == "DISPATCH_ACTION_NOT_ALLOWED"
+        assert j_bypass["zero_external_dirty_write"] is True
+        assert client.get("/api/meta").json()["state_fingerprint"] == fp_before
+        StarshipCls = svc.runtime.spec.get_object_type("Starship")
+        assert svc.runtime.get_object(StarshipCls, "SS-01", picard).sector == "alpha"
+
+        # 2. Unknown preset_id -> clean 404 OBJECT_NOT_FOUND
+        r_bad_preset = client.post(
+            "/api/app/agents/workers/dispatch",
+            headers=picard_hdr,
+            json={"preset_id": "no-such-preset"},
+        )
+        assert r_bad_preset.status_code == 404
+        assert r_bad_preset.json()["error_code"] == "OBJECT_NOT_FOUND"
+        assert client.get("/api/meta").json()["state_fingerprint"] == fp_before
+
+        # 3. Unknown worker_id on both /app and /fde tick endpoints -> clean 404 (not 500)
+        for tick_path in ("/api/app/agents/workers/tick", "/api/fde/agents/workers/tick"):
+            r_tick = client.post(
+                tick_path,
+                headers=picard_hdr,
+                json={"max_rounds": 1, "worker_id": "no-such-worker"},
+            )
+            assert r_tick.status_code == 404
+            j_tick = r_tick.json()
+            assert j_tick["ok"] is False
+            assert j_tick["error_code"] == "OBJECT_NOT_FOUND"
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+    # 4. Also verify Enterprise console without role_agent_registry blocks arbitrary dispatch & 404s unknown worker_id
+    ent_svc = build_console_service(mode="standalone", demo_actor_switch=True)
+    try:
+        ent_client = TestClient(create_console_app(ent_svc))
+        ent_hdr = {"X-Actor-Id": ent_svc.default_actor.actor_id}
+        ent_fp_before = ent_client.get("/api/meta").json()["state_fingerprint"]
+        r_ent_bypass = ent_client.post(
+            "/api/app/agents/workers/dispatch",
+            headers=ent_hdr,
+            json={"action": "post_journal_entry", "params": {}},
+        )
+        assert r_ent_bypass.status_code == 403
+        assert r_ent_bypass.json()["error_code"] == "DISPATCH_ACTION_NOT_ALLOWED"
+        assert ent_client.get("/api/meta").json()["state_fingerprint"] == ent_fp_before
+
+        for tick_path in ("/api/app/agents/workers/tick", "/api/fde/agents/workers/tick"):
+            r_ent_tick = ent_client.post(
+                tick_path,
+                headers=ent_hdr,
+                json={"max_rounds": 1, "worker_id": "no-such-worker"},
+            )
+            assert r_ent_tick.status_code == 404
+            assert r_ent_tick.json()["error_code"] == "OBJECT_NOT_FOUND"
+    finally:
+        ent_svc.close()
+        ent_svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
 # Headless Chromium Playwright E2E on Starship /app/workforce & /fde/agents
 # ---------------------------------------------------------------------------
 def test_playwright_starship_workforce_relay_and_fde_sightline() -> None:

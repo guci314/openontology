@@ -23,7 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomy import AutonomyMode
 from .builder_workspace import BUILDER_LIVE_EDIT_DISABLED
-from .spec import ObjectNotFoundError, OpenOntologyError
+from .inbox import discover_work_item_types, infer_work_item_descriptor
+from .spec import ObjectNotFoundError, OpenOntologyError, PermissionDeniedError
 from .sql_shell import OntologySqlShell
 
 SurfaceId = Literal["app", "builder", "fde"]
@@ -83,7 +84,14 @@ _CUSTOMER_ERROR_MAP: dict[str, str] = {
     "SURFACE_DISABLED": "当前运行环境未启用所请求的界面入口。",
     "EMERGENCY_HALTED": "系统已开启全员一键急停（熔断保护），数字员工已暂停办理业务，请等待恢复后再试。",
     "REJECT_REASON_REQUIRED": "请填写驳回原因，您的反馈将用于改进数字员工业务规则。",
+    "DISPATCH_ACTION_NOT_ALLOWED": "该派单入口仅允许下发预设任务或创建待办工单，不能直接跳过策略执行业务动作。",
 }
+
+
+def _not_found(message: str) -> ObjectNotFoundError:
+    exc = ObjectNotFoundError(message)
+    exc.code = "OBJECT_NOT_FOUND"  # type: ignore[attr-defined]
+    return exc
 
 
 def _utc_now_iso() -> str:
@@ -719,6 +727,8 @@ def create_surfaces_router(service: Any) -> APIRouter:
         with service._lock:
             reg = getattr(service, "role_agent_registry", None)
             if reg is None:
+                if payload.worker_id:
+                    raise _not_found(f"unknown worker_id {payload.worker_id!r}")
                 return {
                     **_build_role_workers_snapshot(service, actor),
                     "rounds_executed": 0,
@@ -745,23 +755,40 @@ def create_surfaces_router(service: Any) -> APIRouter:
         actor = _actor(req)
         with service._lock:
             preset_match: dict[str, Any] | None = None
-            if payload.preset_id:
+            preset_id = str(payload.preset_id or "").strip()
+            if preset_id:
                 for q in getattr(service, "quick_orders", None) or ():
-                    if str(q.get("preset_id") or "") == payload.preset_id:
+                    if str(q.get("preset_id") or "") == preset_id:
                         preset_match = dict(q)
                         break
                 if preset_match is None:
-                    raise ObjectNotFoundError(
-                        f"quick_order preset {payload.preset_id!r} not found"
+                    raise _not_found(f"quick_order preset {preset_id!r} not found")
+                act_name = str(preset_match.get("action") or "").strip()
+                if not act_name:
+                    raise ValueError(f"quick_order preset {preset_id!r} has no action")
+                act_params = dict(preset_match.get("params") or {})
+                preset_title = str(preset_match.get("title") or act_name)
+            else:
+                act_name = str(payload.action or "").strip()
+                if not act_name:
+                    raise ValueError("action or valid preset_id is required")
+                allowed_create_ops: set[str] = set()
+                for wi_cls in discover_work_item_types(service.runtime.spec):
+                    desc = infer_work_item_descriptor(
+                        service.runtime.spec,
+                        object_type=wi_cls.__name__,
                     )
-
-            act_name = str(
-                (preset_match or {}).get("action") or payload.action or ""
-            ).strip()
-            if not act_name:
-                raise ValueError("action or valid preset_id is required")
-            act_params = dict((preset_match or {}).get("params") or payload.params or {})
-            preset_title = str((preset_match or {}).get("title") or act_name)
+                    if desc is not None and desc.create_op:
+                        allowed_create_ops.add(desc.create_op)
+                if act_name not in allowed_create_ops:
+                    denied = PermissionDeniedError(
+                        f"action {act_name!r} is not permitted on worker dispatch; "
+                        "only whitelisted quick_orders or WorkItem creation actions are allowed"
+                    )
+                    denied.code = "DISPATCH_ACTION_NOT_ALLOWED"  # type: ignore[attr-defined]
+                    raise denied
+                act_params = dict(payload.params or {})
+                preset_title = act_name
 
             dispatch_actor = actor
             desired_aid = str((preset_match or {}).get("actor_id") or "").strip()

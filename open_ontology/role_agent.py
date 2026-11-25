@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .autonomy import AutonomyRampController
 from .inbox import RoleInbox, WorkItemDescriptor, discover_work_item_types, infer_work_item_descriptor
 from .runtime import OntologyRuntime, SimulationResult
-from .spec import Actor, OpenOntologyError
+from .spec import Actor, ObjectNotFoundError, OpenOntologyError
 
 StepOutcome = Literal[
     "COMPLETED",
@@ -599,7 +599,9 @@ class RoleAgentRegistry:
                 if not worker_id or w.worker_id == worker_id
             ]
             if worker_id and not targets:
-                raise KeyError(f"unknown worker_id {worker_id!r}")
+                exc = ObjectNotFoundError(f"unknown worker_id {worker_id!r}")
+                exc.code = "OBJECT_NOT_FOUND"  # type: ignore[attr-defined]
+                raise exc
 
             steps: list[WorkerStepReport] = []
             rounds_executed = 0
