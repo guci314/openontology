@@ -2501,7 +2501,7 @@ class RoleAgentRegistry:
         self._autopilot_poll_interval: float = 1.0
         self._autopilot_last_tick_at: str | None = None
         self._autopilot_total_rounds: int = 0
-        self._autopilot_last_error: str | None = None
+        self._autopilot_fault_note: str | None = None
         self._last_auto_signature: Any = None
 
     def list_workers(self) -> list[RoleAgentWorker]:
@@ -2840,7 +2840,7 @@ class RoleAgentRegistry:
                 "poll_interval_seconds": float(self._autopilot_poll_interval),
                 "last_tick_at": self._autopilot_last_tick_at,
                 "total_auto_rounds": int(self._autopilot_total_rounds),
-                "last_error": self._autopilot_last_error,
+                "fault_note": self._autopilot_fault_note,
             }
 
     def notify_work_changed(self) -> None:
@@ -2866,7 +2866,7 @@ class RoleAgentRegistry:
             self._autopilot_stop.clear()
             self._autopilot_wake.clear()
             self._autopilot_poll_interval = interval
-            self._autopilot_last_error = None
+            self._autopilot_fault_note = None
             self._last_auto_signature = None
 
             def _loop() -> None:
@@ -2896,10 +2896,10 @@ class RoleAgentRegistry:
                                     self._last_auto_signature = post_sig
                                 else:
                                     self._last_auto_signature = cur_sig
-                                self._autopilot_last_error = None
+                                self._autopilot_fault_note = None
                     except Exception as exc:  # pragma: no cover - defensive daemon boundary
                         with self._lock:
-                            self._autopilot_last_error = str(exc)
+                            self._autopilot_fault_note = str(exc)
 
                     self._autopilot_wake.wait(timeout=self._autopilot_poll_interval)
                     self._autopilot_wake.clear()

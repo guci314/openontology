@@ -394,8 +394,38 @@ def _open_work_card(ctx: Any, params: OpenWorkCardParams) -> None:
     )
 
 
+_APPROVAL_RESOLVER_ROLES: frozenset[str] = frozenset(
+    {
+        "steward",
+        "sales_manager",
+        "procurement_manager",
+        "finance_director",
+        "finance_manager",
+        "plant_manager",
+        "chief_accountant",
+        "hr_director",
+        "dept_lead",
+        "store_manager",
+        "ops_manager",
+        "mdm_steward",
+        "warehouse",
+        "ops",
+        "admin",
+    }
+)
+
+
+def _assert_approval_resolver_role(ctx: Any, card: WorkCard) -> None:
+    if card.card_kind == "APPROVAL" and ctx.actor.role not in _APPROVAL_RESOLVER_ROLES:
+        raise PermissionDeniedError(
+            f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} may not resolve "
+            f"APPROVAL WorkCard:{card.card_id}"
+        )
+
+
 def _complete_work_card(ctx: Any, params: CompleteWorkCardParams) -> None:
     card = ctx.require(WorkCard, params.card_id)
+    _assert_approval_resolver_role(ctx, card)
     _assert_work_card_assignee_and_sod(ctx, card, enforce_sod=True)
     if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
         raise InvariantError(
@@ -579,6 +609,7 @@ def register_work_card_primitives(
 
     def _reject_work_card(ctx: Any, params: RejectWorkCardParams) -> None:
         card = ctx.require(WorkCard, params.card_id)
+        _assert_approval_resolver_role(ctx, card)
         if ctx.actor.actor_id == card.requester_actor_id:
             raise InvariantError(
                 f"SoD: requester {ctx.actor.actor_id!r} cannot reject own WorkCard:{card.card_id}",

@@ -565,7 +565,7 @@ def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
                 "poll_interval_seconds": 1.0,
                 "last_tick_at": None,
                 "total_auto_rounds": 0,
-                "last_error": None,
+                "fault_note": None,
             },
         }
 

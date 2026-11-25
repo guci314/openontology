@@ -30,7 +30,7 @@ export interface AutopilotStatus {
   poll_interval_seconds: number;
   last_tick_at: string | null;
   total_auto_rounds: number;
-  last_error: string | null;
+  fault_note: string | null;
 }
 
 export interface RoleQueueEntrySummary {
