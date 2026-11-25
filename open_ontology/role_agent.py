@@ -11,16 +11,225 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import re
 import threading
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .autonomy import AutonomyRampController
+from .autonomy import AutonomyMode, AutonomyPolicy, AutonomyRampController
 from .inbox import RoleInbox, WorkItemDescriptor, discover_work_item_types, infer_work_item_descriptor
 from .runtime import OntologyRuntime, SimulationResult
-from .spec import Actor, ObjectNotFoundError, OpenOntologyError
+from .spec import Actor, InvariantError, ObjectNotFoundError, OntologySpec, OpenOntologyError
+
+_VALID_ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def _worker_not_found(worker_id: str) -> ObjectNotFoundError:
+    exc = ObjectNotFoundError(f"unknown worker_id {worker_id!r}")
+    exc.code = "OBJECT_NOT_FOUND"  # type: ignore[attr-defined]
+    return exc
+
+
+def _field_type_summary(finfo: Any) -> str:
+    ann = getattr(finfo, "annotation", None)
+    if ann is None:
+        return "any"
+    name = getattr(ann, "__name__", None)
+    if name:
+        return str(name)
+    return str(ann).replace("typing.", "")
+
+
+def compile_role_agent_prompt(
+    spec: OntologySpec,
+    role: str,
+    *,
+    actor_id: str,
+    display_name: str = "",
+    clearance_tags: Iterable[str] = (),
+    autonomy_policy: AutonomyPolicy | None = None,
+    display: Mapping[str, Any] | None = None,
+    custom_instructions: str = "",
+) -> str:
+    """Deterministically compile a structured role system prompt from ``OntologySpec``.
+
+    Pure M2 compilation: inspects live ``ObjectType`` schemas, field-level masking,
+    row-level security tags, authorized actions, invariants, and ``AutonomyPolicy``
+    so any online schema evolution is immediately reflected without LLM guesswork.
+    """
+    clean_role = str(role or "").strip()
+    if not clean_role or clean_role == "system" or clean_role not in spec.roles:
+        raise InvariantError(
+            f"undeclared or reserved role {role!r}",
+            code="INVALID_ROLE",
+        )
+    clean_actor_id = str(actor_id or "").strip()
+    if not clean_actor_id or not _VALID_ACTOR_ID_RE.match(clean_actor_id):
+        raise InvariantError(
+            f"invalid actor_id {actor_id!r}",
+            code="INVALID_ACTOR_ID",
+        )
+
+    disp = dict(spec.display or {})
+    if display:
+        for sec, mapping in display.items():
+            if isinstance(mapping, Mapping):
+                merged_sec = dict(disp.get(sec) or {})
+                merged_sec.update(mapping)
+                disp[sec] = merged_sec
+
+    role_labels = disp.get("roles") or {}
+    obj_labels = disp.get("objects") or {}
+    act_labels = disp.get("actions") or {}
+    field_labels = disp.get("fields") or {}
+
+    role_def = spec.roles[clean_role]
+    role_label = str(role_labels.get(clean_role) or clean_role)
+    clean_name = str(display_name or "").strip() or f"{role_label}数字员工"
+    tags = sorted({str(t).strip() for t in clearance_tags if str(t).strip()})
+    eff_policy = autonomy_policy or AutonomyPolicy(default_mode="SHADOW")
+    rule = eff_policy.resolve("*", clean_role)
+
+    if "*" in tags:
+        rls_desc = "全量权限通配（`*`），可访问全部标签分片下授权对象。"
+    elif tags:
+        rls_desc = f"受行级安全（RLS）限定，仅可访问匹配标签 {tags} 或未标记对象的记录。"
+    else:
+        rls_desc = "受行级安全（RLS）严格限定，仅可访问无保密标签的公共记录。"
+
+    lines: list[str] = [
+        f"# 岗位智能体运行规范 · {clean_name}",
+        "",
+        "## 一、岗位身份与数据权限域",
+        f"- 实例账号：`{clean_actor_id}`",
+        f"- 所属岗位：{role_label}（`{clean_role}`）"
+        + (f" — {role_def.description}" if role_def.description else ""),
+        f"- 行级数据权限：{rls_desc}",
+        f"- 权限标签集：{', '.join(tags) if tags else '（空）'}",
+        "",
+        "## 二、可见业务对象与列级脱敏红线",
+    ]
+
+    masked_all: list[str] = []
+    if not spec.object_types:
+        lines.append("- 当前模型尚未声明业务对象类型。")
+    else:
+        for ot_name, cls in sorted(spec.object_types.items()):
+            ot_label = str(obj_labels.get(ot_name) or ot_name)
+            pk_name = cls.primary_key_name()
+            masked_map = getattr(cls, "__masked_fields__", {}) or {}
+            masked_for_role: list[str] = []
+            visible_cols: list[str] = []
+            for fname in cls.model_fields:
+                allowed_mask_roles = masked_map.get(fname)
+                if allowed_mask_roles is not None and clean_role not in (allowed_mask_roles or ()):
+                    masked_for_role.append(fname)
+                    masked_all.append(f"{ot_name}.{fname}")
+                else:
+                    flabel = field_labels.get(f"{ot_name}.{fname}") or field_labels.get(fname)
+                    visible_cols.append(f"{fname}({flabel})" if flabel else fname)
+            lines.append(
+                f"- `{ot_name}`（{ot_label}，主键 `{pk_name}`）：可读字段 [{', '.join(visible_cols)}]"
+                + (
+                    f"；脱敏隐藏字段：{', '.join(masked_for_role)}"
+                    if masked_for_role
+                    else ""
+                )
+            )
+
+    if masked_all:
+        lines.append(
+            f"- **脱敏防探测红线**：以下列对你处于列级脱敏保护：{', '.join(masked_all)}。"
+            "严禁在 SQL `WHERE` / `GROUP BY` / `HAVING` / `ORDER BY` 中使用脱敏列进行侧信道探测。"
+        )
+    else:
+        lines.append("- **脱敏防探测红线**：若模型后续新增列级脱敏字段，同样严禁任何 SQL 侧信道探测。")
+
+    lines.extend(["", "## 三、可用 MCP / 内核工具与授权业务动作"])
+    work_item_types = [cls.__name__ for cls in discover_work_item_types(spec)]
+    if work_item_types:
+        lines.append(
+            f"- `poll_inbox` / `resolve_inbox_item`：面向标准 `WorkItem`（{', '.join(work_item_types)}）"
+            "拉取本岗待办工单，并在 RBAC / RLS / 职责分离（SoD）约束下接单、委派或完单。"
+        )
+    lines.extend(
+        [
+            "- `describe_sql_schema` / `query_sql`：只读 ANSI SQL 透视查询（自动叠加行级权限与列级脱敏）。",
+            "- `describe_tbox` / `query_objects` / `get_object`：读取可见对象结构与单据快照。",
+            "- `simulate_action`：零副作用反事实预演，任何写操作执行前必须先预演校验。",
+        ]
+    )
+
+    authorized_actions: list[tuple[str, Any]] = [
+        (aname, adef)
+        for aname, adef in sorted(spec.actions.items())
+        if not adef.allowed_roles or clean_role in adef.allowed_roles
+    ]
+    if authorized_actions:
+        lines.append(
+            f"- `submit_action`：在自治档位与规则护栏内执行下列共 {len(authorized_actions)} 项本岗授权动作："
+        )
+        for aname, adef in authorized_actions:
+            act_label = str(act_labels.get(aname) or aname)
+            param_fields = getattr(adef.params, "model_fields", {}) or {}
+            params_summary = ", ".join(
+                f"{pname}:{_field_type_summary(pinfo)}"
+                for pname, pinfo in param_fields.items()
+            )
+            lines.append(
+                f"  - `{aname}`（{act_label}）"
+                + (f"：{adef.description}" if adef.description else "")
+                + (f"｜参数：({params_summary})" if params_summary else "｜无额外参数")
+            )
+    else:
+        lines.append("- 当前角色暂无可直接提交的写动作，请以只读核查、前置协作或工单转办为主。")
+
+    lines.extend(["", "## 四、业务硬红线与自治执行纪律"])
+    if spec.invariants or spec.transition_invariants:
+        for inv_name, inv in sorted(spec.invariants.items()):
+            lines.append(
+                f"- 静态不变量 `{inv_name}`"
+                + (f" [{inv.code}]" if inv.code else "")
+                + f"：{inv.description or inv_name}"
+            )
+        for tinv_name, tinv in sorted(spec.transition_invariants.items()):
+            lines.append(
+                f"- 状态迁移不变量 `{tinv_name}`"
+                + (f" [{tinv.code}]" if tinv.code else "")
+                + f"：{tinv.description or tinv_name}"
+            )
+    else:
+        lines.append("- 所有动作提交均受内核写门禁、RBAC/RLS 与乐观锁一致性守护。")
+
+    if rule.mode == "SHADOW":
+        mode_desc = "SHADOW（实习观望：仅执行反事实预演并记录影子台账，零正式业务写入）"
+    elif rule.mode == "COPILOT_ESCALATE":
+        mode_desc = "COPILOT_ESCALATE（人工复核：预演通过后自动提交负责人审批工单，不直接落库）"
+    else:
+        cap_desc = f"{rule.max_value}" if rule.max_value is not None else "未设数值上限（缺失数值时自动升级）"
+        mode_desc = f"AUTO_UNDER_CEILING（限额自动：风险/规模 <= {cap_desc} 且预演通过时自动办结，超限转人类审批）"
+
+    halted_now = bool(eff_policy.emergency_halt or clean_role in (eff_policy.halted_roles or ()))
+    halt_note = (
+        f"当前处于急停/暂停熔断状态（{eff_policy.halt_reason or '安全熔断已激活'}），严禁任何写入。"
+        if halted_now
+        else "如系统开启全局急停或本岗暂停，须立即止步保持零写入。"
+    )
+    lines.extend(
+        [
+            f"- 当前自治档位：{mode_desc}",
+            f"- 熔断护栏：{halt_note}",
+            "- 执行原则：严禁绕过 `simulate_action` 硬撞规则红线；若前置条件缺失可向对应负责岗派发协同前置 `WorkItem`，若触发限额或权限边界须立即升级人类负责人审批。",
+        ]
+    )
+
+    clean_custom = str(custom_instructions or "").strip()
+    if clean_custom:
+        lines.extend(["", "## 五、FDE 补充作业要求", clean_custom])
+
+    return "\n".join(lines)
 
 StepOutcome = Literal[
     "COMPLETED",
@@ -125,12 +334,28 @@ class RoleAgentWorker:
             RemediationPlan | None,
         ]
         | None = None,
+        enabled: bool = True,
+        custom_instructions: str = "",
+        execution_engine: Literal["deterministic", "llm_assisted"] = "deterministic",
+        provisioned_by: str = "system",
+        created_at: str | None = None,
+        llm_invoker: Callable[
+            [str, Mapping[str, Any], SimulationResult],
+            RemediationPlan | str | None,
+        ]
+        | None = None,
     ) -> None:
         self.worker_id = str(worker_id)
         self.display_name = str(display_name)
         self._actor_or_factory = actor
         self.description = str(description or "")
         self.remediation_planner = remediation_planner
+        self.enabled = bool(enabled)
+        self.custom_instructions = str(custom_instructions or "")
+        self.execution_engine: Literal["deterministic", "llm_assisted"] = execution_engine
+        self.provisioned_by = str(provisioned_by or "system")
+        self.created_at = str(created_at or _utc_now_iso())
+        self.llm_invoker = llm_invoker
 
     def resolve_actor(self) -> Actor:
         if callable(self._actor_or_factory):
@@ -404,11 +629,40 @@ class RoleAgentWorker:
                 )
                 continue
 
+            llm_advice = ""
             plan = (
                 self.remediation_planner(runtime, actor, item, sim)
                 if self.remediation_planner is not None
                 else None
             )
+            if (
+                plan is None
+                and self.execution_engine == "llm_assisted"
+                and self.llm_invoker is not None
+            ):
+                try:
+                    compiled_prompt = compile_role_agent_prompt(
+                        runtime.spec,
+                        actor.role,
+                        actor_id=actor.actor_id,
+                        display_name=self.display_name,
+                        clearance_tags=actor.clearance_tags,
+                        autonomy_policy=autonomy_controller.policy,
+                        display=display,
+                        custom_instructions=self.custom_instructions,
+                    )
+                    llm_out = self.llm_invoker(compiled_prompt, item, sim)
+                    if (
+                        isinstance(llm_out, RemediationPlan)
+                        and llm_out.assignee_role in runtime.spec.roles
+                        and llm_out.action in runtime.spec.actions
+                    ):
+                        plan = llm_out
+                    elif isinstance(llm_out, str) and llm_out.strip():
+                        llm_advice = llm_out.strip()
+                except Exception as exc:  # pragma: no cover - defensive LLM boundary
+                    llm_advice = f"辅助决策建议暂不可用（{exc}）"
+
             if plan is not None and desc.create_op:
                 if item.get("status") == "OPEN" and desc.claim_op:
                     RoleInbox.resolve_item(
@@ -491,11 +745,58 @@ class RoleAgentWorker:
                     outcome="BLOCKED",
                     committed=False,
                     simulated_error_code=sim.error_code,
-                    summary_zh=f"{self.display_name} 预演「{act_label}」受规则护栏拦截（{sim.error_code}），已保持零写入。",
+                    summary_zh=(
+                        f"{self.display_name} 预演「{act_label}」受规则护栏拦截（{sim.error_code}），已保持零写入。"
+                        + (f" 辅助建议：{llm_advice}" if llm_advice else "")
+                    ),
                 )
             )
 
         return reports
+
+
+def _serialize_worker(
+    worker: RoleAgentWorker,
+    runtime: OntologyRuntime,
+    autonomy_controller: AutonomyRampController,
+    *,
+    display: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    policy = autonomy_controller.policy
+    halted_roles = set(policy.halted_roles)
+    role_labels = (display or {}).get("roles") or {}
+    actor = worker.resolve_actor()
+    rule = policy.resolve("*", actor.role)
+    pending = RoleInbox.poll_inbox(
+        runtime,
+        actor,
+        include_completed=False,
+        assigned_only=True,
+    )
+    exec_pending = [it for it in pending if it.get("card_kind") != "APPROVAL"]
+    halted = bool(policy.emergency_halt or actor.role in halted_roles)
+    status = "PAUSED" if not worker.enabled else ("HALTED" if halted else "ONLINE")
+    return {
+        "worker_id": worker.worker_id,
+        "display_name": worker.display_name,
+        "description": worker.description,
+        "actor_id": actor.actor_id,
+        "role": actor.role,
+        "role_label": str(role_labels.get(actor.role) or actor.role),
+        "clearance_tags": sorted(actor.clearance_tags),
+        "pending_count": len(exec_pending),
+        "total_inbox_count": len(pending),
+        "autonomy_mode": rule.mode,
+        "max_value": rule.max_value,
+        "halted": halted,
+        "emergency_halt": bool(policy.emergency_halt),
+        "enabled": bool(worker.enabled),
+        "status": status,
+        "custom_instructions": worker.custom_instructions,
+        "execution_engine": worker.execution_engine,
+        "provisioned_by": worker.provisioned_by,
+        "created_at": worker.created_at,
+    }
 
 
 class RoleAgentRegistry:
@@ -510,10 +811,225 @@ class RoleAgentRegistry:
         with self._lock:
             return list(self._workers)
 
+    def _find_worker_unlocked(self, worker_id: str) -> RoleAgentWorker:
+        clean_id = str(worker_id or "").strip()
+        for w in self._workers:
+            if w.worker_id == clean_id:
+                return w
+        raise _worker_not_found(clean_id or worker_id)
+
     def register(self, worker: RoleAgentWorker) -> None:
         with self._lock:
             self._workers = [w for w in self._workers if w.worker_id != worker.worker_id]
             self._workers.append(worker)
+
+    def provision_worker(
+        self,
+        spec: OntologySpec,
+        autonomy_controller: AutonomyRampController,
+        *,
+        role: str,
+        actor_id: str,
+        display_name: str = "",
+        clearance_tags: Iterable[str] | None = None,
+        initial_mode: AutonomyMode = "SHADOW",
+        max_value: float | None = None,
+        custom_instructions: str = "",
+        enabled: bool = True,
+        execution_engine: Literal["deterministic", "llm_assisted"] = "deterministic",
+        provisioned_by: str = "fde_console",
+        description: str = "",
+        remediation_planner: Callable[
+            [OntologyRuntime, Actor, Mapping[str, Any], SimulationResult],
+            RemediationPlan | None,
+        ]
+        | None = None,
+        llm_invoker: Callable[
+            [str, Mapping[str, Any], SimulationResult],
+            RemediationPlan | str | None,
+        ]
+        | None = None,
+        worker_id: str | None = None,
+        runtime: OntologyRuntime | None = None,
+        display: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate, bind an ``Actor`` identity, compile its prompt, and mount a RoleAgentWorker."""
+        clean_role = str(role or "").strip()
+        if not clean_role or clean_role == "system" or clean_role not in spec.roles:
+            raise InvariantError(
+                f"undeclared or reserved role {role!r}",
+                code="INVALID_ROLE",
+            )
+        clean_actor_id = str(actor_id or "").strip()
+        if not clean_actor_id or not _VALID_ACTOR_ID_RE.match(clean_actor_id):
+            raise InvariantError(
+                f"invalid actor_id {actor_id!r}",
+                code="INVALID_ACTOR_ID",
+            )
+        wid = str(worker_id or f"worker-{clean_actor_id}").strip()
+        if not wid or not _VALID_ACTOR_ID_RE.match(wid):
+            raise InvariantError(
+                f"invalid worker_id {wid!r}",
+                code="INVALID_WORKER_ID",
+            )
+
+        tags_set = (
+            {"*"}
+            if clearance_tags is None
+            else {str(t).strip() for t in clearance_tags if str(t).strip()}
+        )
+
+        merged_display = dict(spec.display or {})
+        if display:
+            for sec, mapping in display.items():
+                if isinstance(mapping, Mapping):
+                    sec_dict = dict(merged_display.get(sec) or {})
+                    sec_dict.update(mapping)
+                    merged_display[sec] = sec_dict
+        role_labels = merged_display.get("roles") or {}
+        role_label = str(role_labels.get(clean_role) or clean_role)
+        clean_name = str(display_name or "").strip() or f"{role_label}数字员工"
+        desc_text = str(description or "").strip() or (
+            spec.roles[clean_role].description or f"负责「{role_label}」岗位收件箱自主巡检与规则预演执行"
+        )
+
+        with self._lock:
+            for existing in self._workers:
+                if existing.worker_id == wid:
+                    raise InvariantError(
+                        f"worker_id {wid!r} is already registered",
+                        code="DUPLICATE_OBJECT",
+                    )
+                if existing.resolve_actor().actor_id == clean_actor_id:
+                    raise InvariantError(
+                        f"actor_id {clean_actor_id!r} is already bound to another worker",
+                        code="DUPLICATE_OBJECT",
+                    )
+
+            autonomy_controller.upsert_role_rule(
+                clean_role,
+                initial_mode,
+                max_value=max_value if initial_mode == "AUTO_UNDER_CEILING" else None,
+            )
+
+            actor = Actor(
+                actor_id=clean_actor_id,
+                role=clean_role,
+                clearance_tags=tags_set,
+            )
+            worker = RoleAgentWorker(
+                worker_id=wid,
+                display_name=clean_name,
+                actor=actor,
+                description=desc_text,
+                remediation_planner=remediation_planner,
+                enabled=bool(enabled),
+                custom_instructions=custom_instructions,
+                execution_engine=execution_engine,
+                provisioned_by=provisioned_by,
+                llm_invoker=llm_invoker,
+            )
+            self._workers.append(worker)
+
+            system_prompt = compile_role_agent_prompt(
+                spec,
+                clean_role,
+                actor_id=clean_actor_id,
+                display_name=clean_name,
+                clearance_tags=tags_set,
+                autonomy_policy=autonomy_controller.policy,
+                display=merged_display,
+                custom_instructions=custom_instructions,
+            )
+
+            if runtime is not None:
+                worker_out = _serialize_worker(
+                    worker,
+                    runtime,
+                    autonomy_controller,
+                    display=merged_display,
+                )
+            else:
+                rule = autonomy_controller.policy.resolve("*", clean_role)
+                halted = bool(
+                    autonomy_controller.policy.emergency_halt
+                    or clean_role in (autonomy_controller.policy.halted_roles or ())
+                )
+                worker_out = {
+                    "worker_id": worker.worker_id,
+                    "display_name": worker.display_name,
+                    "description": worker.description,
+                    "actor_id": clean_actor_id,
+                    "role": clean_role,
+                    "role_label": role_label,
+                    "clearance_tags": sorted(tags_set),
+                    "pending_count": 0,
+                    "total_inbox_count": 0,
+                    "autonomy_mode": rule.mode,
+                    "max_value": rule.max_value,
+                    "halted": halted,
+                    "emergency_halt": bool(autonomy_controller.policy.emergency_halt),
+                    "enabled": bool(worker.enabled),
+                    "status": "PAUSED" if not worker.enabled else ("HALTED" if halted else "ONLINE"),
+                    "custom_instructions": worker.custom_instructions,
+                    "execution_engine": worker.execution_engine,
+                    "provisioned_by": worker.provisioned_by,
+                    "created_at": worker.created_at,
+                }
+
+            return {
+                **worker_out,
+                "system_prompt": system_prompt,
+            }
+
+    def set_worker_enabled(self, worker_id: str, enabled: bool) -> RoleAgentWorker:
+        with self._lock:
+            worker = self._find_worker_unlocked(worker_id)
+            worker.enabled = bool(enabled)
+            return worker
+
+    def remove_worker(self, worker_id: str) -> RoleAgentWorker:
+        with self._lock:
+            worker = self._find_worker_unlocked(worker_id)
+            self._workers = [w for w in self._workers if w.worker_id != worker.worker_id]
+            return worker
+
+    def get_worker_prompt(
+        self,
+        worker_id: str,
+        spec: OntologySpec,
+        autonomy_controller: AutonomyRampController,
+        *,
+        display: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            worker = self._find_worker_unlocked(worker_id)
+            actor = worker.resolve_actor()
+            prompt = compile_role_agent_prompt(
+                spec,
+                actor.role,
+                actor_id=actor.actor_id,
+                display_name=worker.display_name,
+                clearance_tags=actor.clearance_tags,
+                autonomy_policy=autonomy_controller.policy,
+                display=display,
+                custom_instructions=worker.custom_instructions,
+            )
+            rule = autonomy_controller.policy.resolve("*", actor.role)
+            return {
+                "ok": True,
+                "worker_id": worker.worker_id,
+                "display_name": worker.display_name,
+                "actor_id": actor.actor_id,
+                "role": actor.role,
+                "enabled": bool(worker.enabled),
+                "autonomy_mode": rule.mode,
+                "max_value": rule.max_value,
+                "clearance_tags": sorted(actor.clearance_tags),
+                "custom_instructions": worker.custom_instructions,
+                "execution_engine": worker.execution_engine,
+                "system_prompt": prompt,
+            }
 
     def snapshot(
         self,
@@ -524,39 +1040,19 @@ class RoleAgentRegistry:
     ) -> dict[str, Any]:
         with self._lock:
             policy = autonomy_controller.policy
-            halted_roles = set(policy.halted_roles)
             role_labels = (display or {}).get("roles") or {}
             act_labels = (display or {}).get("actions") or {}
             work_item_types = [cls.__name__ for cls in discover_work_item_types(runtime.spec)]
 
-            workers_out: list[dict[str, Any]] = []
-            for w in self._workers:
-                actor = w.resolve_actor()
-                rule = policy.resolve("*", actor.role)
-                pending = RoleInbox.poll_inbox(
+            workers_out = [
+                _serialize_worker(
+                    w,
                     runtime,
-                    actor,
-                    include_completed=False,
-                    assigned_only=True,
+                    autonomy_controller,
+                    display=display,
                 )
-                exec_pending = [it for it in pending if it.get("card_kind") != "APPROVAL"]
-                workers_out.append(
-                    {
-                        "worker_id": w.worker_id,
-                        "display_name": w.display_name,
-                        "description": w.description,
-                        "actor_id": actor.actor_id,
-                        "role": actor.role,
-                        "role_label": str(role_labels.get(actor.role) or actor.role),
-                        "clearance_tags": sorted(actor.clearance_tags),
-                        "pending_count": len(exec_pending),
-                        "total_inbox_count": len(pending),
-                        "autonomy_mode": rule.mode,
-                        "max_value": rule.max_value,
-                        "halted": bool(policy.emergency_halt or actor.role in halted_roles),
-                        "emergency_halt": bool(policy.emergency_halt),
-                    }
-                )
+                for w in self._workers
+            ]
 
             runs_out = [
                 {
@@ -575,6 +1071,7 @@ class RoleAgentRegistry:
             return {
                 "ok": True,
                 "enabled": len(self._workers) > 0,
+                "active_worker_count": sum(1 for w in self._workers if w.enabled),
                 "work_item_types": work_item_types,
                 "emergency_halt": bool(policy.emergency_halt),
                 "halt_reason": str(policy.halt_reason or ""),
@@ -599,9 +1096,16 @@ class RoleAgentRegistry:
                 if not worker_id or w.worker_id == worker_id
             ]
             if worker_id and not targets:
-                exc = ObjectNotFoundError(f"unknown worker_id {worker_id!r}")
-                exc.code = "OBJECT_NOT_FOUND"  # type: ignore[attr-defined]
-                raise exc
+                raise _worker_not_found(worker_id)
+
+            active_targets = [w for w in targets if w.enabled]
+            if not active_targets:
+                snap = self.snapshot(runtime, autonomy_controller, display=display)
+                return {
+                    **snap,
+                    "rounds_executed": 0,
+                    "steps": [],
+                }
 
             steps: list[WorkerStepReport] = []
             rounds_executed = 0
@@ -611,7 +1115,7 @@ class RoleAgentRegistry:
                 rounds_executed = round_idx
                 # Snapshot active IDs at round start so delegations settle cleanly in the next round
                 round_start_ids: dict[str, set[str]] = {}
-                for w in targets:
+                for w in active_targets:
                     actor = w.resolve_actor()
                     pending = RoleInbox.poll_inbox(
                         runtime,
@@ -626,7 +1130,7 @@ class RoleAgentRegistry:
                     }
 
                 round_steps: list[WorkerStepReport] = []
-                for w in targets:
+                for w in active_targets:
                     w_steps = w.process_items(
                         runtime,
                         autonomy_controller,
@@ -646,8 +1150,8 @@ class RoleAgentRegistry:
                 if not progressed:
                     break
 
-            if not steps and targets:
-                for w in targets:
+            if not steps and active_targets:
+                for w in active_targets:
                     actor = w.resolve_actor()
                     steps.append(
                         WorkerStepReport(
@@ -698,4 +1202,5 @@ __all__ = [
     "RoleAgentWorker",
     "StepOutcome",
     "WorkerStepReport",
+    "compile_role_agent_prompt",
 ]

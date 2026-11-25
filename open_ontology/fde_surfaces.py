@@ -11,17 +11,23 @@ from __future__ import annotations
 
 import ast
 import re
-from typing import Any, Literal, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .autonomy import ActionAutonomyRule, AutonomyMode
 from .inbox import discover_work_item_types
 from .org_authority import OrgMember, OrgUnit
+from .role_agent import compile_role_agent_prompt
 from .spec import Actor, ObjectNotFoundError, OpenOntologyError
 from .sql_shell import OntologySqlShell
 
-__all__ = ["create_fde_router"]
+__all__ = [
+    "create_fde_router",
+    "provision_role_agent_instance",
+    "render_driver_scaffold",
+]
 
 
 def _not_found(message: str) -> ObjectNotFoundError:
@@ -96,6 +102,300 @@ class _FdeWorkersTickPayload(BaseModel):
 
     max_rounds: int = 3
     worker_id: str | None = None
+
+
+class _PromptPreviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: str
+    actor_id: str | None = None
+    display_name: str = ""
+    clearance_tags: list[str] | None = None
+    initial_mode: AutonomyMode = "SHADOW"
+    max_value: float | None = None
+    custom_instructions: str = ""
+
+
+class _ProvisionAgentPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: str
+    actor_id: str | None = None
+    display_name: str = ""
+    clearance_tags: list[str] | None = None
+    initial_mode: AutonomyMode = "SHADOW"
+    max_value: float | None = None
+    custom_instructions: str = ""
+    execution_engine: Literal["deterministic", "llm_assisted"] = "deterministic"
+    sync_to_org_directory: bool = False
+    unit_id: str = ""
+    worker_id: str | None = None
+
+
+class _WorkerTogglePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class _DriverScaffoldPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str
+    system_name: str = ""
+    kind: str = "rest_api"
+    endpoint: str = "https://external-system.example.internal/api"
+    owned_object_types: list[str] = Field(default_factory=list)
+    shared_object_types: list[str] = Field(default_factory=list)
+    handled_actions: list[str] = Field(default_factory=list)
+    allow_source_revert: bool = False
+
+
+def _safe_single_line(value: Any, *, fallback: str = "") -> str:
+    cleaned = " ".join(str(value or "").replace('"""', "'''").split())
+    return cleaned or fallback
+
+
+def _slug_identifier(raw: str, *, fallback: str = "external_system") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(raw or "").lower()).strip("_") or fallback
+    if slug[0].isdigit():
+        slug = f"sys_{slug}"
+    return slug
+
+
+def _suggest_agent_actor_id(role: str, reg: Any | None) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(role or "role").lower()).strip("-") or "role"
+    existing_ids: set[str] = set()
+    if reg is not None:
+        for w in reg.list_workers():
+            try:
+                existing_ids.add(w.resolve_actor().actor_id)
+            except Exception:
+                continue
+    idx = 1
+    while True:
+        candidate = f"agent-{slug}-{idx:02d}"
+        if candidate not in existing_ids:
+            return candidate
+        idx += 1
+
+
+def _preview_autonomy_policy(
+    service: Any,
+    role: str,
+    initial_mode: AutonomyMode,
+    max_value: float | None,
+) -> Any:
+    base_policy = service.autonomy_controller.policy
+    clean_role = str(role or "").strip()
+    preview_rule = ActionAutonomyRule(
+        action="*",
+        actor_role=clean_role,
+        mode=initial_mode,
+        max_value=max_value if initial_mode == "AUTO_UNDER_CEILING" else None,
+    )
+    filtered = tuple(
+        r
+        for r in base_policy.rules
+        if not (r.action == "*" and r.actor_role == clean_role)
+    )
+    return base_policy.model_copy(update={"rules": (preview_rule, *filtered)})
+
+
+def provision_role_agent_instance(
+    service: Any,
+    *,
+    role: str,
+    actor_id: str | None = None,
+    display_name: str = "",
+    clearance_tags: Iterable[str] | None = None,
+    initial_mode: AutonomyMode = "SHADOW",
+    max_value: float | None = None,
+    custom_instructions: str = "",
+    execution_engine: Literal["deterministic", "llm_assisted"] = "deterministic",
+    sync_to_org_directory: bool = False,
+    unit_id: str = "",
+    worker_id: str | None = None,
+    provisioned_by: str = "fde_console",
+) -> dict[str, Any]:
+    """Validate, bind actor identity, optionally mount into OrgDirectory, and start a RoleAgentWorker."""
+    reg = getattr(service, "role_agent_registry", None)
+    if reg is None:
+        raise ValueError("current console service does not configure RoleAgentRegistry")
+
+    resolved_actor_id = (
+        _suggest_agent_actor_id(role, reg) if actor_id is None else actor_id
+    )
+    target_unit_id = ""
+    org = getattr(service, "org_directory", None)
+    if sync_to_org_directory and org is not None:
+        units = org.list_units()
+        unit_ids = {u.unit_id for u in units}
+        clean_uid = str(unit_id or "").strip()
+        if clean_uid:
+            if clean_uid not in unit_ids:
+                raise _not_found(f"unknown org unit_id {clean_uid!r}")
+            target_unit_id = clean_uid
+        elif units:
+            target_unit_id = units[0].unit_id
+        else:
+            raise ValueError("org_directory has no organizational units to assign member")
+
+    created = reg.provision_worker(
+        service.runtime.spec,
+        service.autonomy_controller,
+        role=role,
+        actor_id=resolved_actor_id,
+        display_name=display_name,
+        clearance_tags=clearance_tags,
+        initial_mode=initial_mode,
+        max_value=max_value,
+        custom_instructions=custom_instructions,
+        enabled=True,
+        execution_engine=execution_engine,
+        provisioned_by=provisioned_by,
+        worker_id=worker_id,
+        runtime=service.runtime,
+        display=service._merged_display(),
+    )
+
+    if sync_to_org_directory and org is not None and target_unit_id:
+        extra_tags = [
+            t
+            for t in (created.get("clearance_tags") or ())
+            if not str(t).startswith("org:")
+        ]
+        org.apply_delta(
+            upsert_members=[
+                OrgMember(
+                    user_id=created["actor_id"],
+                    display_name=created["display_name"],
+                    role=created["role"],
+                    unit_id=target_unit_id,
+                    title=created.get("role_label") or created["role"],
+                    extra_clearance_tags=extra_tags,
+                    active=True,
+                )
+            ],
+            source=provisioned_by,
+            preserve_existing_tokens=True,
+        )
+
+    return created
+
+
+def render_driver_scaffold(
+    *,
+    device_id: str,
+    system_name: str = "",
+    kind: str = "rest_api",
+    endpoint: str = "https://external-system.example.internal/api",
+    owned_object_types: Sequence[str] = (),
+    shared_object_types: Sequence[str] = (),
+    handled_actions: Sequence[str] = (),
+    allow_source_revert: bool = False,
+    spec: Any | None = None,
+) -> dict[str, Any]:
+    """Deterministically generate AST-validated M2 SourceBridge/MountedDevice adapter scaffold."""
+    clean_id = _safe_single_line(device_id)
+    if not clean_id:
+        raise ValueError("device_id must not be empty")
+    clean_name = _safe_single_line(system_name, fallback=clean_id)
+    clean_kind = _safe_single_line(kind, fallback="rest_api")
+    clean_endpoint = _safe_single_line(
+        endpoint, fallback="https://external-system.example.internal/api"
+    )
+    slug = _slug_identifier(clean_id)
+
+    owned = tuple(
+        item
+        for item in (_safe_single_line(x) for x in owned_object_types)
+        if item
+    )
+    shared = tuple(
+        item
+        for item in (_safe_single_line(x) for x in shared_object_types)
+        if item and item not in owned
+    )
+    actions = tuple(
+        item
+        for item in (_safe_single_line(x) for x in handled_actions)
+        if item
+    )
+
+    action_comment_lines: list[str] = []
+    if spec is not None and actions:
+        for aname in actions:
+            if aname in getattr(spec, "actions", {}):
+                adef = spec.actions[aname]
+                pfields = list(getattr(adef.params, "model_fields", {}).keys())
+                action_comment_lines.append(
+                    f"    # - {aname}: params={_safe_single_line(', '.join(pfields) or 'none')}"
+                )
+            else:
+                action_comment_lines.append(
+                    f"    # - {aname}: external action route (declare matching M1 ActionDef)"
+                )
+    if not action_comment_lines:
+        action_comment_lines.append("    # - Add action dispatch branches mapped to external API calls")
+
+    action_comments = "\n".join(action_comment_lines)
+    all_target_types = owned + shared
+
+    code = (
+        f"# Auto-generated M2 external software adapter scaffold for {clean_name} ({clean_id})\n"
+        f"# Kind: {clean_kind} | Endpoint: {clean_endpoint}\n\n"
+        "from __future__ import annotations\n\n"
+        "from typing import Any\n\n"
+        "from open_ontology.drivers import DeviceDriverRegistry, MountedDevice\n"
+        "from open_ontology.settlement import SourceBridge\n\n\n"
+        f"def actuate_{slug}(move: dict[str, Any]) -> dict[str, Any]:\n"
+        f"    # Dispatch governed M1 actions to {clean_name} (return value discarded by M2 readback gate).\n"
+        "    action = str(move.get('action') or '')\n"
+        "    params = dict(move.get('params') or {})\n"
+        f"{action_comments}\n"
+        f'    raise NotImplementedError(f"wire transport call for {{action}} against " + {clean_endpoint!r})\n\n\n'
+        f"def observe_{slug}() -> dict[str, Any]:\n"
+        f"    # Independent read-only state probe from {clean_name} for homomorphic convergence.\n"
+        f"    target_types = {all_target_types!r}\n"
+        "    return {'objects': {ot: [] for ot in target_types}}\n\n\n"
+        f"def build_{slug}_device() -> MountedDevice:\n"
+        "    return MountedDevice(\n"
+        f"        device_id={clean_id!r},\n"
+        f"        name={clean_name!r},\n"
+        f"        kind={clean_kind!r},\n"
+        f"        endpoint={clean_endpoint!r},\n"
+        f"        bridge=SourceBridge(\n"
+        f"            actuate=actuate_{slug},\n"
+        f"            observe=observe_{slug},\n"
+        f"            allow_source_revert={bool(allow_source_revert)!r},\n"
+        "        ),\n"
+        f"        handled_actions={actions!r},\n"
+        f"        owned_object_types={owned!r},\n"
+        f"        shared_object_types={shared!r},\n"
+        "    )\n\n\n"
+        f"def mount_{slug}_driver(registry: DeviceDriverRegistry) -> MountedDevice:\n"
+        f"    return registry.mount(build_{slug}_device())\n"
+    )
+    ast.parse(code)
+    return {
+        "ok": True,
+        "device_id": clean_id,
+        "system_name": clean_name,
+        "kind": clean_kind,
+        "endpoint": clean_endpoint,
+        "filename": f"driver_{slug}.py",
+        "owned_object_types": list(owned),
+        "shared_object_types": list(shared),
+        "handled_actions": list(actions),
+        "code": code,
+        "handover_checklist": [
+            f"1. 将生成代码保存为驱动适配器模块（如 adapters/driver_{slug}.py）并实现 actuate_{slug} 与 observe_{slug} 真实协议调用。",
+            "2. 在测试环境使用 open-ontology design / crucible 五关（含回读一致性与并发冲突校验）验证无脏写。",
+            "3. 在服务启动脚本中通过 DeviceDriverRegistry.mount(...) 挂载该设备，禁止在线热执行未校验脚本。",
+            "4. 挂载后可在 /fde/software 实时切换 MOUNTED / DRAINING / DETACHED 生命周期状态。",
+        ],
+    }
 
 
 def _extract_device_registry(service: Any) -> Any | None:
@@ -252,6 +552,21 @@ def _resolve_sightline_actor(
                     clearance_tags=set(clearance_tags),
                 )
             return resolved
+        reg = getattr(service, "role_agent_registry", None)
+        if reg is not None:
+            for w in reg.list_workers():
+                try:
+                    resolved = w.resolve_actor()
+                except Exception:
+                    continue
+                if resolved.actor_id == clean_aid:
+                    if clearance_tags is not None:
+                        return Actor(
+                            actor_id=resolved.actor_id,
+                            role=role or resolved.role,
+                            clearance_tags=set(clearance_tags),
+                        )
+                    return resolved
 
     if clearance_tags is not None:
         return Actor(
@@ -390,6 +705,7 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
                     "clearance_tags": tags,
                 }
             )
+    reg = getattr(service, "role_agent_registry", None)
     for aid in service._demo_order:
         if aid in seen_ids:
             continue
@@ -405,6 +721,24 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
                 "clearance_tags": sorted(resolved.clearance_tags),
             }
         )
+    if reg is not None:
+        for w in reg.list_workers():
+            try:
+                w_actor = w.resolve_actor()
+            except Exception:
+                continue
+            if w_actor.actor_id in seen_ids:
+                continue
+            seen_ids.add(w_actor.actor_id)
+            sample_actors.append(
+                {
+                    "actor_id": w_actor.actor_id,
+                    "display_name": w.display_name,
+                    "role": w_actor.role,
+                    "role_label": str(role_labels.get(w_actor.role) or w_actor.role),
+                    "clearance_tags": sorted(w_actor.clearance_tags),
+                }
+            )
 
     sys_actor = Actor(actor_id="fde-hint-probe", role="system", clearance_tags={"*"})
     table_hints: list[dict[str, Any]] = []
@@ -431,7 +765,6 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
         )
     table_hints.sort(key=lambda t: (0 if t["masked_columns"] else 1, -t["row_count"], t["table"]))
 
-    reg = getattr(service, "role_agent_registry", None)
     role_workers = (
         reg.snapshot(
             service.runtime,
@@ -442,6 +775,7 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
         else {
             "ok": True,
             "enabled": False,
+            "active_worker_count": 0,
             "work_item_types": [c.__name__ for c in discover_work_item_types(service.runtime.spec)],
             "emergency_halt": bool(policy.emergency_halt),
             "halt_reason": str(policy.halt_reason or ""),
@@ -450,6 +784,8 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
         }
     )
 
+    org_units = [u.model_dump(mode="json") for u in org.list_units()] if org is not None else []
+
     return {
         "ok": True,
         "emergency_halt": bool(policy.emergency_halt),
@@ -457,6 +793,7 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
         "sample_actors": sample_actors,
         "table_hints": table_hints,
         "role_workers": role_workers,
+        "org_units": org_units,
     }
 
 
@@ -771,6 +1108,131 @@ def create_fde_router(service: Any) -> APIRouter:
                 display=service._merged_display(),
             )
 
+    @router.post("/api/fde/agents/prompt-preview")
+    def api_fde_preview_agent_prompt(
+        payload: _PromptPreviewPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            reg = getattr(service, "role_agent_registry", None)
+            clean_aid = (
+                payload.actor_id.strip()
+                if isinstance(payload.actor_id, str) and payload.actor_id.strip()
+                else _suggest_agent_actor_id(payload.role, reg)
+            )
+            tags = (
+                ["*"]
+                if payload.clearance_tags is None
+                else [str(t).strip() for t in payload.clearance_tags if str(t).strip()]
+            )
+            preview_policy = _preview_autonomy_policy(
+                service,
+                payload.role,
+                payload.initial_mode,
+                payload.max_value,
+            )
+            prompt = compile_role_agent_prompt(
+                service.runtime.spec,
+                payload.role,
+                actor_id=clean_aid,
+                display_name=payload.display_name,
+                clearance_tags=tags,
+                autonomy_policy=preview_policy,
+                display=service._merged_display(),
+                custom_instructions=payload.custom_instructions,
+            )
+            return {
+                "ok": True,
+                "role": payload.role,
+                "actor_id": clean_aid,
+                "initial_mode": payload.initial_mode,
+                "clearance_tags": tags,
+                "system_prompt": prompt,
+            }
+
+    @router.post("/api/fde/agents/instances")
+    def api_fde_provision_agent_instance(
+        payload: _ProvisionAgentPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            actor = _admin_actor(req)
+            created = provision_role_agent_instance(
+                service,
+                role=payload.role,
+                actor_id=payload.actor_id,
+                display_name=payload.display_name,
+                clearance_tags=payload.clearance_tags,
+                initial_mode=payload.initial_mode,
+                max_value=payload.max_value,
+                custom_instructions=payload.custom_instructions,
+                execution_engine=payload.execution_engine,
+                sync_to_org_directory=payload.sync_to_org_directory,
+                unit_id=payload.unit_id,
+                worker_id=payload.worker_id,
+                provisioned_by=f"fde:{actor.actor_id}",
+            )
+            snap = _build_fde_agents_snapshot(service)
+            return {
+                **snap,
+                "created": created,
+                "system_prompt": created["system_prompt"],
+            }
+
+    @router.post("/api/fde/agents/instances/{worker_id}/toggle")
+    def api_fde_toggle_agent_instance(
+        worker_id: str,
+        payload: _WorkerTogglePayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            reg = getattr(service, "role_agent_registry", None)
+            if reg is None:
+                raise _not_found(f"unknown worker_id {worker_id!r}")
+            worker = reg.set_worker_enabled(worker_id, payload.enabled)
+            snap = _build_fde_agents_snapshot(service)
+            return {
+                **snap,
+                "worker_id": worker.worker_id,
+                "enabled": bool(worker.enabled),
+            }
+
+    @router.delete("/api/fde/agents/instances/{worker_id}")
+    def api_fde_delete_agent_instance(
+        worker_id: str,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            reg = getattr(service, "role_agent_registry", None)
+            if reg is None:
+                raise _not_found(f"unknown worker_id {worker_id!r}")
+            removed = reg.remove_worker(worker_id)
+            snap = _build_fde_agents_snapshot(service)
+            return {
+                **snap,
+                "removed_worker_id": removed.worker_id,
+            }
+
+    @router.get("/api/fde/agents/instances/{worker_id}/prompt")
+    def api_fde_get_agent_instance_prompt(
+        worker_id: str,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            reg = getattr(service, "role_agent_registry", None)
+            if reg is None:
+                raise _not_found(f"unknown worker_id {worker_id!r}")
+            return reg.get_worker_prompt(
+                worker_id,
+                service.runtime.spec,
+                service.autonomy_controller,
+                display=service._merged_display(),
+            )
+
     @router.post("/api/fde/agents/sightline-sql")
     def api_fde_sightline_sql(
         payload: _SightlineSqlPayload,
@@ -818,6 +1280,25 @@ def create_fde_router(service: Any) -> APIRouter:
         with service._lock:
             _admin_actor(req)
             return _build_fde_software_snapshot(service)
+
+    @router.post("/api/fde/software/driver-scaffold")
+    def api_fde_software_driver_scaffold(
+        payload: _DriverScaffoldPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            return render_driver_scaffold(
+                device_id=payload.device_id,
+                system_name=payload.system_name,
+                kind=payload.kind,
+                endpoint=payload.endpoint,
+                owned_object_types=payload.owned_object_types,
+                shared_object_types=payload.shared_object_types,
+                handled_actions=payload.handled_actions,
+                allow_source_revert=payload.allow_source_revert,
+                spec=service.runtime.spec,
+            )
 
     @router.post("/api/fde/software/{device_id}/status")
     def api_fde_set_software_status(

@@ -56,6 +56,7 @@ from .drivers import DeviceDriverRegistry
 from .inbox import infer_work_item_descriptor
 from .model_views import describe_behavior, describe_tbox
 from .org_authority import ORG_MEMBER_INACTIVE, ORG_MEMBER_NOT_FOUND, OrgAuthorityError, OrgDirectory
+from .role_agent import RoleAgentRegistry
 from .runtime import OntologyRuntime, SimulationResult
 from .sandbox import ObjectDiff
 from .spec import (
@@ -857,7 +858,9 @@ class ConsoleService:
         self.enabled_surfaces = normalize_enabled_surfaces(enabled_surfaces)
         self.default_surface = resolve_default_surface(self.enabled_surfaces)
         self.allow_live_builder_edit = bool(allow_live_builder_edit)
-        self.role_agent_registry = role_agent_registry
+        self.role_agent_registry = (
+            role_agent_registry if role_agent_registry is not None else RoleAgentRegistry()
+        )
         self.quick_orders = [dict(item) for item in quick_orders]
         self.gradient_ledger = GradientLedger(path=gradient_ledger_path)
         self.card_renderer = card_renderer
@@ -1175,6 +1178,15 @@ class ConsoleService:
 
     def _active_assistant_model_name(self) -> str | None:
         return self._resolve_llm_mode_and_cfg()[2]
+
+    def _stream_llm_chat(
+        self,
+        cfg: _LlmEndpointConfig,
+        request_body: Mapping[str, Any],
+        *,
+        timeout_s: float = 45.0,
+    ) -> Iterator[dict[str, Any]]:
+        return _default_openai_compatible_chat_stream(cfg, request_body, timeout_s=timeout_s)
 
     # -- endpoints ---------------------------------------------------------
     def get_meta(self, actor: Actor) -> dict[str, Any]:

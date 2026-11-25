@@ -791,6 +791,12 @@ export interface RoleWorkerSummary {
   max_value: number | null;
   halted: boolean;
   emergency_halt: boolean;
+  enabled?: boolean;
+  status?: 'ONLINE' | 'PAUSED' | 'HALTED';
+  custom_instructions?: string;
+  execution_engine?: string;
+  provisioned_by?: string;
+  created_at?: string;
 }
 
 export interface WorkerStepReportItem {
@@ -1016,12 +1022,112 @@ export interface FdeAgentsResponse {
   role_workers?: {
     ok: boolean;
     enabled: boolean;
+    active_worker_count?: number;
     work_item_types?: string[];
     emergency_halt: boolean;
     halt_reason?: string;
     workers: RoleWorkerSummary[];
     recent_runs: WorkerStepReportItem[];
   };
+  org_units?: FdeOrgUnit[];
+}
+
+export interface FdePromptPreviewPayload {
+  role: string;
+  actor_id?: string | null;
+  display_name?: string;
+  clearance_tags?: string[];
+  initial_mode?: AutonomyModeName;
+  max_value?: number | null;
+  custom_instructions?: string;
+}
+
+export interface FdePromptPreviewResponse {
+  ok: boolean;
+  role: string;
+  actor_id: string;
+  initial_mode: AutonomyModeName;
+  clearance_tags: string[];
+  system_prompt: string;
+}
+
+export interface FdeProvisionAgentPayload extends FdePromptPreviewPayload {
+  execution_engine?: 'deterministic' | 'llm_assisted';
+  sync_to_org_directory?: boolean;
+  unit_id?: string;
+  worker_id?: string | null;
+}
+
+export interface FdeProvisionAgentResponse extends FdeAgentsResponse {
+  created: RoleWorkerSummary & { system_prompt: string };
+  system_prompt: string;
+}
+
+export interface FdeWorkerPromptResponse {
+  ok: boolean;
+  worker_id: string;
+  display_name: string;
+  actor_id: string;
+  role: string;
+  enabled: boolean;
+  autonomy_mode: AutonomyModeName;
+  max_value: number | null;
+  clearance_tags: string[];
+  custom_instructions: string;
+  execution_engine: string;
+  system_prompt: string;
+}
+
+export interface FdeDriverScaffoldPayload {
+  device_id: string;
+  system_name?: string;
+  kind?: string;
+  endpoint?: string;
+  owned_object_types?: string[];
+  shared_object_types?: string[];
+  handled_actions?: string[];
+  allow_source_revert?: boolean;
+}
+
+export interface FdeDriverScaffoldResponse {
+  ok: boolean;
+  device_id: string;
+  system_name: string;
+  kind: string;
+  endpoint: string;
+  filename: string;
+  owned_object_types: string[];
+  shared_object_types: string[];
+  handled_actions: string[];
+  code: string;
+  handover_checklist: string[];
+}
+
+export interface FdeAssistantAppliedAction {
+  kind: string;
+  summary: string;
+  snapshot_version?: number;
+  worker_id?: string;
+  actor_id?: string;
+  role?: string;
+  autonomy_mode?: AutonomyModeName;
+  clearance_tags?: string[];
+  enabled?: boolean;
+  device_id?: string;
+  status?: string;
+  filename?: string;
+  code?: string;
+  handover_checklist?: string[];
+}
+
+export interface FdeAssistantChatResponse {
+  ok: boolean;
+  reply: string;
+  assistant_mode: 'llm_sandbox' | 'offline_fallback';
+  assistant_model: string | null;
+  tool_trace: AssistantToolTraceItem[];
+  applied_actions: FdeAssistantAppliedAction[];
+  fde_mutated: boolean;
 }
 
 export interface FdeSightlineSqlResponse {
@@ -1501,6 +1607,53 @@ export const consoleApi = {
       method: 'POST',
       body: JSON.stringify(payload || { max_rounds: 3 }),
     }),
+  previewFdeAgentPrompt: (payload: FdePromptPreviewPayload) =>
+    apiFetch<FdePromptPreviewResponse>('/api/fde/agents/prompt-preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  provisionFdeAgentInstance: (payload: FdeProvisionAgentPayload) =>
+    apiFetch<FdeProvisionAgentResponse>('/api/fde/agents/instances', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleFdeAgentInstance: (workerId: string, enabled: boolean) =>
+    apiFetch<FdeAgentsResponse & { worker_id: string; enabled: boolean }>(
+      `/api/fde/agents/instances/${encodeURIComponent(workerId)}/toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+  deleteFdeAgentInstance: (workerId: string) =>
+    apiFetch<FdeAgentsResponse & { removed_worker_id: string }>(
+      `/api/fde/agents/instances/${encodeURIComponent(workerId)}`,
+      { method: 'DELETE' }
+    ),
+  getFdeAgentPrompt: (workerId: string) =>
+    apiFetch<FdeWorkerPromptResponse>(
+      `/api/fde/agents/instances/${encodeURIComponent(workerId)}/prompt`
+    ),
+  generateFdeDriverScaffold: (payload: FdeDriverScaffoldPayload) =>
+    apiFetch<FdeDriverScaffoldResponse>('/api/fde/software/driver-scaffold', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  streamFdeAssistantChat: (
+    message: string,
+    opts: {
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    },
+    callbacks: SseStreamCallbacks<FdeAssistantChatResponse>
+  ) =>
+    apiStreamSse<FdeAssistantChatResponse>(
+      '/api/fde/assistant/stream',
+      {
+        message,
+        ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
+      },
+      callbacks
+    ),
   runFdeSightlineSql: (payload: {
     role: string;
     sql: string;

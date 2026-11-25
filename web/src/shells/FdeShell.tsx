@@ -8,11 +8,13 @@ import {
   GitCompareArrows,
   Network,
   Plug,
+  Sparkles,
   UserCheck,
   Users,
 } from 'lucide-react';
 import type { ConsoleMeta, SchemaCatalog, SurfaceId } from '../api/client';
 import { FdeAgentsView } from './fde/FdeAgentsView';
+import { FdeAssistantDrawer } from './fde/FdeAssistantDrawer';
 import { FdeGradientsView } from './fde/FdeGradientsView';
 import { FdeOrgView } from './fde/FdeOrgView';
 import { FdeSoftwareView } from './fde/FdeSoftwareView';
@@ -33,6 +35,7 @@ export const FdeShell: React.FC<FdeShellProps> = ({
   onSwitchActor,
 }) => {
   const [fdeTick, setFdeTick] = useState(0);
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const hasBuilder = enabledSurfaces.includes('builder');
   const hasApp = enabledSurfaces.includes('app');
 
@@ -96,6 +99,17 @@ export const FdeShell: React.FC<FdeShellProps> = ({
           </nav>
 
           <div className="flex shrink-0 items-center gap-1.5 xl:gap-2">
+            {meta.capabilities.is_admin_ops && (
+              <button
+                type="button"
+                data-testid="open-fde-assistant-btn"
+                onClick={() => setAssistantOpen(true)}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-sky-200 bg-sky-50/90 px-2.5 py-1.5 text-xs font-semibold text-sky-800 transition hover:bg-sky-100"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>AI-FDE 助手</span>
+              </button>
+            )}
             {hasBuilder && (
               <Link
                 to="/builder/model"
@@ -125,7 +139,7 @@ export const FdeShell: React.FC<FdeShellProps> = ({
                   data-testid="actor-switcher"
                   value={meta.actor.actor_id}
                   onChange={(e) => onSwitchActor(e.target.value)}
-                  className="max-w-[140px] truncate appearance-none bg-transparent pr-5 text-xs font-semibold text-slate-900 focus:outline-none min-[1400px]:max-w-[200px]"
+                  className="max-w-[125px] truncate appearance-none bg-transparent pr-5 text-xs font-semibold text-slate-900 focus:outline-none min-[1400px]:max-w-[190px]"
                 >
                   {meta.demo_actors.map((prof) => (
                     <option key={prof.actor_id} value={prof.actor_id}>
@@ -155,7 +169,13 @@ export const FdeShell: React.FC<FdeShellProps> = ({
           />
           <Route
             path="agents"
-            element={<FdeAgentsView meta={meta} refreshTick={fdeTick} />}
+            element={
+              <FdeAgentsView
+                meta={meta}
+                refreshTick={fdeTick}
+                onChanged={bump}
+              />
+            }
           />
           <Route
             path="software"
@@ -177,6 +197,13 @@ export const FdeShell: React.FC<FdeShellProps> = ({
           <Route path="*" element={<Navigate to="/fde/org" replace />} />
         </Routes>
       </main>
+
+      <FdeAssistantDrawer
+        open={assistantOpen}
+        meta={meta}
+        onClose={() => setAssistantOpen(false)}
+        onMutated={bump}
+      />
     </div>
   );
 };

@@ -1010,9 +1010,11 @@ def create_surfaces_router(service: Any) -> APIRouter:
             "code": code,
         }
 
+    from .fde_copilot import create_fde_copilot_router
     from .fde_surfaces import create_fde_router
 
     router.include_router(create_fde_router(service))
+    router.include_router(create_fde_copilot_router(service))
     return router
 
 

@@ -1,23 +1,79 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bot, Cpu, Database, Eye, Play, ShieldAlert, Wrench, Zap } from 'lucide-react';
+import {
+  Bot,
+  Check,
+  Copy,
+  Cpu,
+  Database,
+  Eye,
+  FileCode2,
+  PauseCircle,
+  Play,
+  PlayCircle,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  Wrench,
+  X,
+  Zap,
+} from 'lucide-react';
 import type {
+  AutonomyModeName,
   ConsoleMeta,
   FdeAgentsResponse,
   FdeSightlineSqlResponse,
+  FdeWorkerPromptResponse,
 } from '../../api/client';
 import { consoleApi } from '../../api/client';
 
 export interface FdeAgentsViewProps {
   meta: ConsoleMeta;
   refreshTick: number;
+  onChanged?: () => void;
 }
 
-export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick }) => {
+function parseTagsInput(raw: string): string[] {
+  const parts = raw
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set(parts));
+}
+
+export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
+  meta,
+  refreshTick,
+  onChanged,
+}) => {
   const [agentsData, setAgentsData] = useState<FdeAgentsResponse | null>(null);
   const [selectedActorId, setSelectedActorId] = useState<string>(meta.actor.actor_id);
   const [sqlText, setSqlText] = useState<string>('');
   const [sqlResult, setSqlResult] = useState<FdeSightlineSqlResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [actionErr, setActionErr] = useState<string | null>(null);
+  const [autoPoll, setAutoPoll] = useState(false);
+
+  // Provision modal state
+  const [provisionOpen, setProvisionOpen] = useState(false);
+  const [provRole, setProvRole] = useState('');
+  const [provActorId, setProvActorId] = useState('');
+  const [actorIdDirty, setActorIdDirty] = useState(false);
+  const [provName, setProvName] = useState('');
+  const [provTagsText, setProvTagsText] = useState('*');
+  const [provMode, setProvMode] = useState<AutonomyModeName>('SHADOW');
+  const [provMaxValue, setProvMaxValue] = useState('10');
+  const [provCustomInstr, setProvCustomInstr] = useState('');
+  const [provSyncOrg, setProvSyncOrg] = useState(false);
+  const [provUnitId, setProvUnitId] = useState('');
+  const [previewPrompt, setPreviewPrompt] = useState('');
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [provisionBusy, setProvisionBusy] = useState(false);
+  const [provisionErr, setProvisionErr] = useState<string | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+
+  // Inspect existing worker prompt modal
+  const [inspectPrompt, setInspectPrompt] = useState<FdeWorkerPromptResponse | null>(null);
 
   const loadAgents = useCallback(async () => {
     if (!meta.capabilities.is_admin_ops) return;
@@ -28,14 +84,95 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
       if (firstHint && !sqlText) {
         setSqlText(`SELECT * FROM ${firstHint.table} LIMIT 5`);
       }
+      if (!provRole && res.agents.length > 0) {
+        setProvRole(res.agents[0].role);
+      }
+      if (!provUnitId && res.org_units && res.org_units.length > 0) {
+        setProvUnitId(res.org_units[0].unit_id);
+      }
     } catch {
       // handled cleanly by empty state
     }
-  }, [meta.capabilities.is_admin_ops, sqlText]);
+  }, [meta.capabilities.is_admin_ops, provRole, provUnitId, sqlText]);
 
   useEffect(() => {
     loadAgents();
   }, [loadAgents, meta.actor.actor_id, refreshTick]);
+
+  // Suggest fresh actor_id when role changes and user hasn't manually edited actor_id
+  useEffect(() => {
+    if (!provisionOpen || !provRole || actorIdDirty) return;
+    const existingIds = new Set<string>([
+      ...(agentsData?.sample_actors || []).map((a) => a.actor_id),
+      ...(agentsData?.role_workers?.workers || []).map((w) => w.actor_id),
+    ]);
+    const slug = provRole.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+    let idx = 1;
+    let cand = `agent-${slug}-01`;
+    while (existingIds.has(cand)) {
+      idx += 1;
+      cand = `agent-${slug}-${String(idx).padStart(2, '0')}`;
+    }
+    setProvActorId(cand);
+  }, [provisionOpen, provRole, actorIdDirty, agentsData]);
+
+  // Live deterministic prompt preview when provision modal inputs change
+  useEffect(() => {
+    if (!provisionOpen || !provRole) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setPreviewBusy(true);
+      try {
+        const parsedMax =
+          provMode === 'AUTO_UNDER_CEILING' && provMaxValue.trim()
+            ? Number(provMaxValue)
+            : null;
+        const res = await consoleApi.previewFdeAgentPrompt({
+          role: provRole,
+          actor_id: provActorId.trim() || undefined,
+          display_name: provName.trim(),
+          clearance_tags: parseTagsInput(provTagsText),
+          initial_mode: provMode,
+          max_value: Number.isFinite(parsedMax as number) ? parsedMax : null,
+          custom_instructions: provCustomInstr,
+        });
+        if (!cancelled) {
+          setPreviewPrompt(res.system_prompt);
+        }
+      } catch {
+        // wait for valid inputs
+      } finally {
+        if (!cancelled) setPreviewBusy(false);
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    provisionOpen,
+    provRole,
+    provActorId,
+    provName,
+    provTagsText,
+    provMode,
+    provMaxValue,
+    provCustomInstr,
+  ]);
+
+  // Optional lightweight 5s auto-poll for RoleAgentWorkers (off by default, cleaned up cleanly)
+  useEffect(() => {
+    if (!autoPoll || !meta.capabilities.is_admin_ops) return undefined;
+    const intervalId = setInterval(async () => {
+      try {
+        await consoleApi.tickFdeWorkers({ max_rounds: 3 });
+        await loadAgents();
+      } catch {
+        // ignore transient errors in background poll
+      }
+    }, 5000);
+    return () => clearInterval(intervalId);
+  }, [autoPoll, loadAgents, meta.capabilities.is_admin_ops]);
 
   const sampleActors = agentsData?.sample_actors || [];
   const selectedSample = useMemo(
@@ -52,6 +189,16 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
     return byRole;
   }, [sampleActors]);
 
+  const suggestedScopeTags = useMemo(() => {
+    const out = new Set<string>(['*']);
+    for (const a of sampleActors) {
+      for (const t of a.clearance_tags || []) {
+        if (t) out.add(t);
+      }
+    }
+    return Array.from(out).slice(0, 8);
+  }, [sampleActors]);
+
   const primaryHint = agentsData?.table_hints[0] || null;
   const maskedHint =
     agentsData?.table_hints.find((h) => h.masked_columns.length > 0) || primaryHint;
@@ -66,6 +213,103 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
       </div>
     );
   }
+
+  const openProvisionModal = () => {
+    const firstRole = agentsData?.agents[0]?.role || provRole || '';
+    setProvRole(firstRole);
+    setActorIdDirty(false);
+    setProvName('');
+    setProvTagsText('*');
+    setProvMode('SHADOW');
+    setProvCustomInstr('');
+    setProvisionErr(null);
+    setProvisionOpen(true);
+  };
+
+  const handleProvisionSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!provRole) return;
+    setProvisionBusy(true);
+    setProvisionErr(null);
+    try {
+      const parsedMax =
+        provMode === 'AUTO_UNDER_CEILING' && provMaxValue.trim()
+          ? Number(provMaxValue)
+          : null;
+      const res = await consoleApi.provisionFdeAgentInstance({
+        role: provRole,
+        actor_id: provActorId.trim() || undefined,
+        display_name: provName.trim(),
+        clearance_tags: parseTagsInput(provTagsText),
+        initial_mode: provMode,
+        max_value: Number.isFinite(parsedMax as number) ? parsedMax : null,
+        custom_instructions: provCustomInstr,
+        sync_to_org_directory: provSyncOrg,
+        unit_id: provSyncOrg ? provUnitId : '',
+      });
+      setAgentsData(res);
+      if (res.created?.actor_id) {
+        setSelectedActorId(res.created.actor_id);
+      }
+      setProvisionOpen(false);
+      onChanged?.();
+    } catch (err) {
+      setProvisionErr(err instanceof Error ? err.message : '生成岗位 Agent 失败');
+    } finally {
+      setProvisionBusy(false);
+    }
+  };
+
+  const handleToggleWorker = async (workerId: string, nextEnabled: boolean) => {
+    setBusy(true);
+    setActionErr(null);
+    try {
+      const res = await consoleApi.toggleFdeAgentInstance(workerId, nextEnabled);
+      setAgentsData(res);
+      onChanged?.();
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : '切换 Agent 上岗状态失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteWorker = async (workerId: string) => {
+    setBusy(true);
+    setActionErr(null);
+    try {
+      const res = await consoleApi.deleteFdeAgentInstance(workerId);
+      setAgentsData(res);
+      onChanged?.();
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : '移除 Agent 实例失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInspectWorkerPrompt = async (workerId: string) => {
+    setBusy(true);
+    setActionErr(null);
+    try {
+      const res = await consoleApi.getFdeAgentPrompt(workerId);
+      setInspectPrompt(res);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : '加载 System Prompt 失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyPromptText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 1500);
+    } catch {
+      // ignore clipboard errors in headless mode
+    }
+  };
 
   const executeSql = async (overrideSql?: string) => {
     const query = (overrideSql ?? sqlText).trim();
@@ -96,6 +340,8 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
   };
 
   const roleWorkers = agentsData?.role_workers;
+  const workerList = roleWorkers?.workers || [];
+  const orgUnits = agentsData?.org_units || [];
 
   return (
     <div className="space-y-5" data-testid="fde-agents-page">
@@ -106,63 +352,161 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
           </div>
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              2 · 岗位 Agent 能力边界与实时 Sightline 透视台
+              2 · 岗位 Agent 招募上岗与实时 Sightline 透视台
             </h2>
             <p className="text-xs text-slate-500">
-              每个岗位 Agent 通过独立权限视图、自治档位与 MCP 只读/受控工具接入内核，支持实时 ANSI SQL 权限验真
+              从 M1 本体自动编译确定性 System Prompt 并绑定受控自治档位与 MCP 工具，支持随时招募、上岗/下岗与 ANSI SQL 验真
             </p>
           </div>
         </div>
-        <span className="rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200">
-          已配置 {agentsData?.agents.length ?? 0} 个岗位 Agent
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-200">
+            {agentsData?.agents.length ?? 0} 个岗位 · {workerList.length} 个在册 Agent
+          </span>
+          <button
+            type="button"
+            data-testid="fde-provision-agent-btn"
+            onClick={openProvisionModal}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700"
+          >
+            <Plus className="h-4 w-4" />
+            <span>+ 生成岗位 Agent</span>
+          </button>
+        </div>
       </div>
 
-      {roleWorkers?.enabled && roleWorkers.workers.length > 0 && (
+      {actionErr && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-800">
+          {actionErr}
+        </div>
+      )}
+
+      {workerList.length > 0 && (
         <div
           data-testid="fde-role-workers-panel"
           className="space-y-3 rounded-xl border border-indigo-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               <Zap className="h-4 w-4 text-indigo-600" />
               <span className="font-bold text-slate-900">
-                在线接单岗位 Worker 运行态
+                在岗岗位 Agent 实例编队 ({roleWorkers?.active_worker_count ?? workerList.filter((w) => w.enabled !== false).length}/{workerList.length})
               </span>
-              {roleWorkers.work_item_types && roleWorkers.work_item_types.length > 0 && (
+              {roleWorkers?.work_item_types && roleWorkers.work_item_types.length > 0 && (
                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
                   WorkItem: {roleWorkers.work_item_types.join(', ')}
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              data-testid="fde-role-workers-tick-btn"
-              disabled={busy}
-              onClick={tickRoleWorkers}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-            >
-              <Zap className="h-3.5 w-3.5" />
-              <span>触发岗位 Agent 自动接力</span>
-            </button>
-          </div>
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-            {roleWorkers.workers.map((w) => (
-              <div
-                key={w.worker_id}
-                className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs"
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  data-testid="fde-workers-autopoll-toggle"
+                  checked={autoPoll}
+                  onChange={(e) => setAutoPoll(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                <span>5s 自动巡检</span>
+                {autoPoll && <RefreshCw className="h-3 w-3 animate-spin text-indigo-600" />}
+              </label>
+              <button
+                type="button"
+                data-testid="fde-role-workers-tick-btn"
+                disabled={busy}
+                onClick={tickRoleWorkers}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
               >
-                <div>
-                  <span className="font-semibold text-slate-900">{w.display_name}</span>
-                  <span className="ml-2 font-mono text-[10px] text-slate-500">
-                    {w.actor_id} ({w.role})
-                  </span>
+                <Zap className="h-3.5 w-3.5" />
+                <span>触发岗位 Agent 自动接力</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            {workerList.map((w) => {
+              const isEnabled = w.enabled !== false;
+              const statusBadge = !isEnabled
+                ? { text: '已下岗暂停', cls: 'bg-slate-200 text-slate-700' }
+                : w.halted
+                  ? { text: '熔断暂停', cls: 'bg-rose-100 text-rose-700' }
+                  : { text: '在岗', cls: 'bg-emerald-100 text-emerald-700' };
+              return (
+                <div
+                  key={w.worker_id}
+                  data-testid={`fde-worker-card-${w.worker_id}`}
+                  className={`flex flex-col justify-between gap-2.5 rounded-xl border px-3.5 py-3 text-xs ${
+                    isEnabled
+                      ? 'border-slate-200/90 bg-slate-50/70'
+                      : 'border-slate-200/70 bg-slate-100/70 opacity-85'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-slate-900">{w.display_name}</span>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusBadge.cls}`}>
+                          {statusBadge.text}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                        {w.actor_id} · {w.role_label} ({w.role}) · RLS: {w.clearance_tags.join(', ') || '公共'}
+                      </div>
+                    </div>
+                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200/80">
+                      待办 {w.pending_count} · {w.autonomy_mode}
+                      {w.max_value !== null ? ` ≤ ${w.max_value}` : ''}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-200/70 pt-2">
+                    <button
+                      type="button"
+                      data-testid={`fde-worker-prompt-btn-${w.worker_id}`}
+                      disabled={busy}
+                      onClick={() => handleInspectWorkerPrompt(w.worker_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <FileCode2 className="h-3 w-3 text-indigo-600" />
+                      <span>查看 Prompt</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`fde-worker-toggle-btn-${w.worker_id}`}
+                      disabled={busy}
+                      onClick={() => handleToggleWorker(w.worker_id, !isEnabled)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                        isEnabled
+                          ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                      }`}
+                    >
+                      {isEnabled ? (
+                        <>
+                          <PauseCircle className="h-3 w-3" />
+                          <span>下岗暂停</span>
+                        </>
+                      ) : (
+                        <>
+                          <PlayCircle className="h-3 w-3" />
+                          <span>恢复上岗</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`fde-worker-delete-btn-${w.worker_id}`}
+                      disabled={busy}
+                      onClick={() => handleDeleteWorker(w.worker_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>移除</span>
+                    </button>
+                  </div>
                 </div>
-                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                  待办 {w.pending_count} · {w.halted ? '暂停' : w.autonomy_mode}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -453,6 +797,279 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
           </div>
         </div>
       </div>
+
+      {/* Provision Role Agent Modal */}
+      {provisionOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+          <div
+            data-testid="fde-provision-modal"
+            className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 bg-indigo-50/50 px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <Bot className="h-5 w-5 text-indigo-700" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    招募并上岗岗位 Agent（确定性编译 System Prompt）
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    默认以 SHADOW 安全实习档位上岗，所有规则边界与脱敏约束直接由当前 M1 模型自动编译
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProvisionOpen(false)}
+                className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleProvisionSubmit}
+              className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs"
+            >
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <label className="space-y-1">
+                  <span className="font-semibold text-slate-700">目标业务岗位 (Role)</span>
+                  <select
+                    data-testid="fde-provision-role-select"
+                    value={provRole}
+                    onChange={(e) => setProvRole(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-900"
+                  >
+                    {(agentsData?.agents || []).map((ag) => (
+                      <option key={ag.role} value={ag.role}>
+                        {ag.display_name} ({ag.role})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="font-semibold text-slate-700">Agent Actor ID</span>
+                  <input
+                    type="text"
+                    required
+                    data-testid="fde-provision-actor-id-input"
+                    value={provActorId}
+                    onChange={(e) => {
+                      setActorIdDirty(true);
+                      setProvActorId(e.target.value);
+                    }}
+                    placeholder="如 agent-nav-01"
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2 font-mono text-xs text-slate-900"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="font-semibold text-slate-700">中文显示名称</span>
+                  <input
+                    type="text"
+                    data-testid="fde-provision-name-input"
+                    value={provName}
+                    onChange={(e) => setProvName(e.target.value)}
+                    placeholder="留空则按岗位自动命名"
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-900"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="space-y-1">
+                  <span className="font-semibold text-slate-700">行级安全权限域（RLS Clearance Tags）</span>
+                  <input
+                    type="text"
+                    data-testid="fde-provision-tags-input"
+                    value={provTagsText}
+                    onChange={(e) => setProvTagsText(e.target.value)}
+                    placeholder="如 * 或 sector:alpha, org:hq"
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-2 font-mono text-xs text-slate-900"
+                  />
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {suggestedScopeTags.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => setProvTagsText(tag)}
+                        className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                          provTagsText.trim() === tag
+                            ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="font-semibold text-slate-700">初始安全自治档位</span>
+                    <select
+                      data-testid="fde-provision-mode-select"
+                      value={provMode}
+                      onChange={(e) => setProvMode(e.target.value as AutonomyModeName)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-900"
+                    >
+                      <option value="SHADOW">SHADOW（实习观望 · 默认安全）</option>
+                      <option value="COPILOT_ESCALATE">COPILOT_ESCALATE（人工复核）</option>
+                      <option value="AUTO_UNDER_CEILING">AUTO_UNDER_CEILING（限额自动）</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="font-semibold text-slate-700">自动执行上限（可选）</span>
+                    <input
+                      type="number"
+                      data-testid="fde-provision-max-value-input"
+                      disabled={provMode !== 'AUTO_UNDER_CEILING'}
+                      value={provMaxValue}
+                      onChange={(e) => setProvMaxValue(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 px-2.5 py-2 font-mono text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {orgUnits.length > 0 && (
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+                  <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-slate-700">
+                    <input
+                      type="checkbox"
+                      data-testid="fde-provision-sync-org-checkbox"
+                      checked={provSyncOrg}
+                      onChange={(e) => setProvSyncOrg(e.target.checked)}
+                      className="rounded border-slate-300 text-indigo-600"
+                    />
+                    <span>同步记入组织目录 (OrgDirectory)</span>
+                  </label>
+                  {provSyncOrg && (
+                    <select
+                      value={provUnitId}
+                      onChange={(e) => setProvUnitId(e.target.value)}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800"
+                    >
+                      {orgUnits.map((u) => (
+                        <option key={u.unit_id} value={u.unit_id}>
+                          {u.name} ({u.unit_id})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+
+              <label className="block space-y-1">
+                <span className="font-semibold text-slate-700">FDE 补充作业要求（可选，直接编译写入 System Prompt）</span>
+                <textarea
+                  rows={2}
+                  data-testid="fde-provision-instructions-input"
+                  value={provCustomInstr}
+                  onChange={(e) => setProvCustomInstr(e.target.value)}
+                  placeholder="例如：优先保障主航路应急工单，遇燃料缺口或异常热量立即协作前序岗位。"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
+                />
+              </label>
+
+              <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-950 p-3 text-slate-100">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[11px] font-semibold text-indigo-300">
+                    自动编译 System Prompt 预览 {previewBusy ? '（重编中…）' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="fde-provision-copy-prompt-btn"
+                    onClick={() => copyPromptText(previewPrompt)}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700"
+                  >
+                    {copiedPrompt ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedPrompt ? '已复制' : '复制 Prompt'}</span>
+                  </button>
+                </div>
+                <pre
+                  data-testid="fde-provision-prompt-preview"
+                  className="max-h-52 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-200"
+                >
+                  {previewPrompt || '正在编译岗位系统说明书…'}
+                </pre>
+              </div>
+
+              {provisionErr && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                  {provisionErr}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setProvisionOpen(false)}
+                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  data-testid="fde-provision-submit-btn"
+                  disabled={provisionBusy || !provRole || !provActorId.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <Bot className="h-3.5 w-3.5" />
+                  <span>{provisionBusy ? '正在上岗…' : '确认生成并上岗'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Inspect Live Recompiled Worker Prompt Modal */}
+      {inspectPrompt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+          <div
+            data-testid="fde-prompt-modal"
+            className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  实时编译 System Prompt · {inspectPrompt.display_name}
+                </h3>
+                <p className="font-mono text-[11px] text-slate-500">
+                  {inspectPrompt.actor_id} ({inspectPrompt.role}) · {inspectPrompt.autonomy_mode}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => copyPromptText(inspectPrompt.system_prompt)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {copiedPrompt ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedPrompt ? '已复制' : '复制'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="fde-prompt-modal-close"
+                  onClick={() => setInspectPrompt(null)}
+                  className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <pre
+              data-testid="fde-prompt-modal-body"
+              className="flex-1 overflow-auto whitespace-pre-wrap bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-slate-100"
+            >
+              {inspectPrompt.system_prompt}
+            </pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
