@@ -370,7 +370,7 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700"
           >
             <Plus className="h-4 w-4" />
-            <span>+ 生成岗位 Agent</span>
+            <span>生成岗位 Agent</span>
           </button>
         </div>
       </div>
@@ -969,7 +969,7 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
                   data-testid="fde-provision-instructions-input"
                   value={provCustomInstr}
                   onChange={(e) => setProvCustomInstr(e.target.value)}
-                  placeholder="例如：优先保障主航路应急工单，遇燃料缺口或异常热量立即协作前序岗位。"
+                  placeholder="例如：优先处理高优异常工单，遇前置条件不足或超限情况立即跨岗协同或升级人工复核。"
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
                 />
               </label>

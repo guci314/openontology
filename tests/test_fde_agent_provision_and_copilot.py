@@ -603,8 +603,11 @@ def test_playwright_fde_agent_provision_copilot_and_enterprise_workforce() -> No
             # /fde/agents provision + preview prompt + inspect modal + pause/resume toggle
             page.set_viewport_size({"width": 1440, "height": 900})
             page.goto(f"{star_handle.base_url}/fde/agents", wait_until="networkidle")
+            assert page.get_by_test_id("fde-provision-agent-btn").inner_text().strip() == "生成岗位 Agent"
             page.get_by_test_id("fde-provision-agent-btn").click()
             page.wait_for_selector('[data-testid="fde-provision-modal"]')
+            instr_ph = page.get_by_test_id("fde-provision-instructions-input").get_attribute("placeholder") or ""
+            assert "燃料" not in instr_ph and "航路" not in instr_ph
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"fde-provision-prompt-preview\"]')?.textContent || '').includes('岗位')"
             )
@@ -642,6 +645,12 @@ def test_playwright_fde_agent_provision_copilot_and_enterprise_workforce() -> No
             page.get_by_test_id("fde-scaffold-generate-submit-btn").click()
             page.wait_for_selector('[data-testid="fde-driver-scaffold-code"]')
             assert "MountedDevice" in page.get_by_test_id("fde-driver-scaffold-code").inner_text()
+
+            # /app/workforce on Starship shows fleet title & zero "企业" leakage
+            page.goto(f"{star_handle.base_url}/app/workforce", wait_until="networkidle")
+            page.wait_for_selector('[data-testid="role-agent-workbench"]')
+            assert "星舰舰队协同控制台" in page.locator("header").inner_text()
+            assert "企业" not in page.locator("body").inner_text()
 
             browser.close()
     finally:

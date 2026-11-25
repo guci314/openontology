@@ -564,7 +564,7 @@ def stream_fde_copilot_chat(
             else:
                 reply = (
                     f"当前处于离线装配辅助模式，已完成 FDE 全局拓扑核查（{org_cnt} 名成员 / {worker_cnt} 个岗位 Agent / {dev_cnt} 台外部软件驱动；可用岗位：{role_names}）。"
-                    "您可以直接使用页面上的「+ 生成岗位 Agent」「新增成员」或「生成外部驱动骨架」表单完成配置；配置在线模型密钥后，我还可自动调度工具链帮您一键装配。"
+                    "您可以直接使用页面上的「生成岗位 Agent」「新增成员」或「生成外部驱动骨架」表单完成配置；配置在线模型密钥后，我还可自动调度工具链帮您一键装配。"
                 )
             for ch in _iter_text_chunks(reply):
                 yield _format_sse_event("delta", {"text": ch})

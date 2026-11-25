@@ -101,6 +101,8 @@ const AppShell: React.FC = () => {
       if (m.demo_actor_switch && m.actor?.actor_id) {
         setActiveActorId(m.actor.actor_id);
       }
+      const s = await consoleApi.getSchema();
+      const pack = resolveActivePack(m, s);
       const isAppOnly =
         Array.isArray(m.enabled_surfaces) &&
         m.enabled_surfaces.length === 1 &&
@@ -109,12 +111,14 @@ const AppShell: React.FC = () => {
         window.location.pathname === '/app' || window.location.pathname.startsWith('/app/');
       document.title =
         isAppOnly || onCustomerPath
-          ? sanitizeCustomerTitle(m.app_title, '企业智能运营工作台')
+          ? sanitizeCustomerTitle(
+              m.app_title,
+              pack ? '企业智能运营工作台' : '智能协同运行工作台'
+            )
           : m.app_title || 'OpenOntology Digital Twin Console';
-      const s = await consoleApi.getSchema();
       setMeta(m);
       setSchema(s);
-      setActivePack(resolveActivePack(m, s));
+      setActivePack(pack);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '控制台数据初始化失败');
     }
@@ -216,10 +220,15 @@ const AppShell: React.FC = () => {
     ? '/fde/devices'
     : '/app/inbox';
 
-  const customerBrandTitle = sanitizeCustomerTitle(meta.app_title, '企业智能运营工作台');
+  const customerBrandTitle = sanitizeCustomerTitle(
+    meta.app_title,
+    activePack ? '企业智能运营工作台' : '智能协同运行工作台'
+  );
   const customerBrandSubtitle = sanitizeCustomerTitle(
     meta.app_subtitle,
-    '全岗位业务协同 · 实时审批与风控记账中心'
+    activePack
+      ? '全岗位业务协同 · 实时审批与风控记账中心'
+      : '全岗位协同 · 实时运行与护栏审计中心'
   );
 
   const legacyShellContent = (
