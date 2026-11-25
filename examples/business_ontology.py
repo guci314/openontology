@@ -28,6 +28,7 @@ from open_ontology.spec import (
     ObjectType,
     OntologySpec,
     PermissionDeniedError,
+    validate_role_message_routing,
 )
 
 __all__ = [
@@ -230,7 +231,7 @@ spec.display = {
 # ---------------------------------------------------------------------------
 # Unified M1 Collaboration WorkCard (Approval + Human Task + Dept Work)
 # ---------------------------------------------------------------------------
-WorkCardKind = Literal["APPROVAL", "HUMAN_TASK", "DEPT_WORK"]
+WorkCardKind = Literal["APPROVAL", "HUMAN_TASK", "DEPT_WORK", "MESSAGE"]
 WorkCardStatus = Literal[
     "OPEN",
     "IN_PROGRESS",
@@ -269,13 +270,14 @@ class WorkCard(ProcessDocument):
 
     card_id: AutoID
     card_kind: WorkCardKind = "APPROVAL"
-    target_object_type: str
-    target_object_id: str
-    requested_action: str
+    target_object_type: str = ""
+    target_object_id: str = ""
+    requested_action: str = ""
     requested_params_json: str = "{}"
     requester_actor_id: str
     assignee_role: str = "steward"
     assignee_dept: str = ""
+    parent_order_id: str = ""
     status: WorkCardStatus = "OPEN"
     sla_due_at: str = ""
     external_ref: str = ""
@@ -287,12 +289,13 @@ class WorkCard(ProcessDocument):
 class OpenWorkCardParams(BaseModel):
     card_id: str = ""
     card_kind: WorkCardKind = "APPROVAL"
-    target_object_type: str
-    target_object_id: str
-    requested_action: str
+    target_object_type: str = ""
+    target_object_id: str = ""
+    requested_action: str = ""
     requested_params_json: str = "{}"
     assignee_role: str = "steward"
     assignee_dept: str = ""
+    parent_order_id: str = ""
     sla_due_at: str = ""
     external_ref: str = ""
 
@@ -344,22 +347,25 @@ def _assert_work_card_assignee_and_sod(
 
 
 def _open_work_card(ctx: Any, params: OpenWorkCardParams) -> None:
+    validate_role_message_routing(ctx.spec, ctx.actor, params.assignee_role)
     cid = params.card_id.strip() or f"WC-{uuid.uuid4().hex[:10].upper()}"
     if ctx.get(WorkCard, cid) is not None:
         raise InvariantError(f"WorkCard:{cid} already exists", code="WORK_CARD_EXISTS")
-    for existing in ctx.query(WorkCard):
-        if (
-            existing.status in ("OPEN", "IN_PROGRESS")
-            and existing.card_kind == params.card_kind
-            and existing.target_object_type == params.target_object_type
-            and existing.target_object_id == params.target_object_id
-            and existing.requested_action == params.requested_action
-        ):
-            raise InvariantError(
-                f"duplicate active WorkCard for {(params.card_kind, params.target_object_type, params.target_object_id, params.requested_action)}: "
-                f"{existing.card_id} and {cid}",
-                code="DUPLICATE_ACTIVE_WORK_CARD",
-            )
+    req_act = params.requested_action.strip()
+    if req_act:
+        for existing in ctx.query(WorkCard):
+            if (
+                existing.status in ("OPEN", "IN_PROGRESS")
+                and existing.card_kind == params.card_kind
+                and existing.target_object_type == params.target_object_type
+                and existing.target_object_id == params.target_object_id
+                and existing.requested_action == params.requested_action
+            ):
+                raise InvariantError(
+                    f"duplicate active WorkCard for {(params.card_kind, params.target_object_type, params.target_object_id, params.requested_action)}: "
+                    f"{existing.card_id} and {cid}",
+                    code="DUPLICATE_ACTIVE_WORK_CARD",
+                )
     if params.card_kind == "APPROVAL":
         try:
             act_def = ctx.spec.get_action(params.requested_action)
@@ -380,6 +386,7 @@ def _open_work_card(ctx: Any, params: OpenWorkCardParams) -> None:
             requester_actor_id=ctx.actor.actor_id,
             assignee_role=params.assignee_role,
             assignee_dept=params.assignee_dept,
+            parent_order_id=params.parent_order_id,
             status="OPEN",
             sla_due_at=params.sla_due_at,
             external_ref=params.external_ref,
@@ -492,6 +499,8 @@ def register_work_card_primitives(
             for card in view.query(WorkCard):
                 if card.status not in ("OPEN", "IN_PROGRESS"):
                     continue
+                if not str(card.requested_action or "").strip():
+                    continue
                 sig = (
                     card.card_kind,
                     card.target_object_type,
@@ -547,7 +556,7 @@ def register_work_card_primitives(
                 f"WorkCard:{card.card_id} status={card.status!r} cannot be claimed",
                 code="ILLEGAL_DOCUMENT_TRANSITION",
             )
-        if card.status == "SLA_BREACHED":
+        if card.status == "SLA_BREACHED" and str(card.requested_action or "").strip():
             for other in ctx.query(WorkCard):
                 if (
                     other.card_id != card.card_id
@@ -619,6 +628,12 @@ def register_work_card_primitives(
             resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
         )
 
+    internal_card_roles = tuple(
+        r
+        for r in all_card_roles
+        if target_spec.roles.get(r) is None or target_spec.roles[r].kind != "external"
+    )
+
     work_card_actions: tuple[
         tuple[str, type[BaseModel], Any, tuple[str, ...], tuple[str, ...], str], ...
     ] = (
@@ -658,7 +673,7 @@ def register_work_card_primitives(
             "mark_work_card_sla_breached",
             MarkWorkCardSlaBreachedParams,
             _mark_work_card_sla_breached,
-            all_card_roles,
+            internal_card_roles,
             (),
             "标记超时未处理 WorkCard 为 SLA_BREACHED。",
         ),
@@ -666,7 +681,7 @@ def register_work_card_primitives(
             "cancel_work_card",
             CancelWorkCardParams,
             _cancel_work_card,
-            all_card_roles,
+            internal_card_roles,
             (),
             "撤销不再需要的 WorkCard（仅原申请人或 steward/admin 可撤销）。",
         ),
@@ -713,6 +728,7 @@ def register_work_card_primitives(
                 "requester_actor_id": "发起人标识",
                 "assignee_role": "指派审批角色",
                 "assignee_dept": "指派协同部门",
+                "parent_order_id": "上游父工单编号",
                 "sla_due_at": "时效截止时间",
                 "external_ref": "外部回执编号",
                 "resolution_note": "审批处理意见",
@@ -726,6 +742,7 @@ def register_work_card_primitives(
                 "COMPLETED": "已批结",
                 "SLA_BREACHED": "已超时",
                 "CANCELLED": "已撤销",
+                "MESSAGE": "外部协同消息",
             },
         }
     )

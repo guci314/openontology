@@ -13,7 +13,7 @@ MCP clients, and role agents a single domain-agnostic contract:
 from __future__ import annotations
 
 import json
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence, get_args, get_origin
 import uuid
 
 from pydantic import BaseModel, ConfigDict
@@ -28,6 +28,7 @@ from .spec import (
     ObjectType,
     OntologySpec,
     PermissionDeniedError,
+    validate_role_message_routing,
 )
 
 WORK_ITEM_INTERFACE_NAME = "WorkItem"
@@ -375,8 +376,171 @@ def _check_circuit_breaker(
     }
 
 
+def allowed_work_item_inbox_ops(spec: OntologySpec) -> set[str]:
+    """Return all registered WorkItem inbox operation names on ``spec``."""
+    ops: set[str] = set()
+    for cls in discover_work_item_types(spec):
+        desc = infer_work_item_descriptor(spec, object_type=cls.__name__)
+        if desc is None:
+            continue
+        for op_name in (
+            desc.create_op,
+            desc.claim_op,
+            desc.accept_op,
+            desc.decline_op,
+            desc.escalate_op,
+        ):
+            if op_name:
+                ops.add(op_name)
+    return ops
+
+
+def assert_external_actor_boundary(
+    spec: OntologySpec,
+    actor: Actor,
+    action_name: str,
+) -> None:
+    """Block external actors from directly invoking non-WorkItem domain actions."""
+    role_name = str(getattr(actor, "role", "") or "").strip()
+    role_def = spec.roles.get(role_name)
+    if role_def is None or role_def.kind != "external":
+        return
+    clean_action = str(action_name or "").strip()
+    if clean_action in allowed_work_item_inbox_ops(spec):
+        return
+    exc = PermissionDeniedError(
+        f"external role {role_name!r} may only interact through RoleInbox WorkItem operations, "
+        f"not direct business action {clean_action!r}"
+    )
+    exc.code = "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN"  # type: ignore[attr-defined]
+    raise exc
+
+
+def resolve_work_item_card_kind(
+    spec: OntologySpec,
+    create_op: str,
+    *,
+    is_message: bool = True,
+) -> str:
+    """Resolve the schema-supported ``card_kind`` literal for WorkItem creation."""
+    act_def = spec.actions.get(create_op)
+    fallback = "MESSAGE" if is_message else "HUMAN_TASK"
+    if act_def is None or act_def.params is None:
+        return fallback
+    finfo = act_def.params.model_fields.get("card_kind")
+    if finfo is None:
+        return fallback
+    choices = [str(v) for v in (get_args(finfo.annotation) or ())]
+    prefs = (
+        ("MESSAGE", "HUMAN_TASK", "EXECUTION", "DEPT_WORK")
+        if is_message
+        else ("EXECUTION", "HUMAN_TASK", "DEPT_WORK", "MESSAGE")
+    )
+    for cand in prefs:
+        if cand in choices:
+            return cand
+    return choices[0] if choices else fallback
+
+
+def _resolve_message_card_kind(spec: OntologySpec, create_op: str) -> str:
+    return resolve_work_item_card_kind(spec, create_op, is_message=True)
+
+
 class RoleInbox:
     """Stateless M2 Role Inbox protocol operating directly over ``OntologyRuntime``."""
+
+    @staticmethod
+    def validate_message_routing(
+        spec: OntologySpec,
+        sender_actor: Actor,
+        assignee_role: str,
+    ) -> None:
+        """Validate external <-> internal front-desk window routing constraints."""
+        validate_role_message_routing(spec, sender_actor, assignee_role)
+
+    @staticmethod
+    def send_message(
+        runtime: OntologyRuntime,
+        sender_actor: Actor,
+        *,
+        assignee_role: str,
+        message: str,
+        title: str = "",
+        target_object_type: str = "",
+        target_object_id: str = "",
+        parent_order_id: str = "",
+        requested_action: str = "",
+        requested_params: Mapping[str, Any] | None = None,
+        extra_fields: Mapping[str, Any] | None = None,
+        object_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Deliver a structured or pure natural-language WorkItem to a target Role Inbox."""
+        desc = infer_work_item_descriptor(runtime.spec, object_type=object_type)
+        if desc is None or not desc.create_op:
+            raise ObjectNotFoundError("no creatable WorkItem type registered on runtime spec")
+        assert_external_actor_boundary(runtime.spec, sender_actor, desc.create_op)
+        RoleInbox.validate_message_routing(runtime.spec, sender_actor, assignee_role)
+
+        clean_msg = str(message or "").strip()
+        clean_title = str(title or "").strip() or (clean_msg[:48] if clean_msg else f"协同消息 -> {assignee_role}")
+        clean_req_action = str(requested_action or "").strip()
+        create_def = runtime.spec.get_action(desc.create_op)
+        fields = set(create_def.params.model_fields.keys())
+
+        payload_obj: dict[str, Any] = dict(requested_params or {})
+        if clean_msg and not clean_req_action and "message" not in payload_obj:
+            payload_obj["message"] = clean_msg
+        if not clean_req_action:
+            payload_obj.setdefault("sender_role", sender_actor.role)
+            payload_obj.setdefault("sender_actor_id", sender_actor.actor_id)
+
+        params: dict[str, Any] = {
+            desc.assignee_role_field: str(assignee_role).strip(),
+            desc.intent_action_field: clean_req_action,
+            desc.intent_params_field: json.dumps(payload_obj, ensure_ascii=False),
+        }
+        if desc.kind_field in fields:
+            params[desc.kind_field] = resolve_work_item_card_kind(
+                runtime.spec,
+                desc.create_op,
+                is_message=(not clean_req_action),
+            )
+        if "title" in fields:
+            params["title"] = clean_title
+        if desc.target_type_field in fields and target_object_type:
+            params[desc.target_type_field] = str(target_object_type).strip()
+        if desc.target_id_field in fields and target_object_id:
+            params[desc.target_id_field] = str(target_object_id).strip()
+        if desc.parent_id_field in fields and parent_order_id:
+            params[desc.parent_id_field] = str(parent_order_id).strip()
+        if "external_ref" in fields and clean_msg:
+            params["external_ref"] = clean_msg[:200]
+        if extra_fields:
+            for k, v in extra_fields.items():
+                if k in fields and k not in (desc.assignee_role_field, desc.intent_action_field):
+                    params[k] = v
+
+        run_id = f"MSG-{uuid.uuid4().hex[:10].upper()}"
+        run = runtime.submit_action(run_id, desc.create_op, params, sender_actor)
+        created_id = ""
+        for ch in (run.get("object_diff") or {}).get("object_changes") or ():
+            if ch.get("kind") == "create" and ch.get("object_type") == desc.object_type:
+                created_id = str(ch.get("object_id") or "").strip()
+                if created_id:
+                    break
+        return {
+            "ok": True,
+            "committed": True,
+            "item_id": created_id,
+            "object_type": desc.object_type,
+            "assignee_role": str(assignee_role).strip(),
+            "sender_role": sender_actor.role,
+            "sender_actor_id": sender_actor.actor_id,
+            "title": clean_title,
+            "message": clean_msg,
+            "run_id": str(run.get("run_id") or run_id),
+            "run": run,
+        }
 
     @staticmethod
     def poll_inbox(
@@ -580,6 +744,64 @@ class RoleInbox:
             and target_act is not None
             and autonomy_controller is not None
         ):
+            base_pre_params = _build_op_params(
+                runtime.spec,
+                desc.accept_op,
+                id_param=desc.id_param,
+                item_id=item_id,
+                note_param=desc.note_param,
+                note=clean_note or f"completed {intent_action}",
+            )
+            pre_sim = runtime.simulate_action(intent_action, intent_params, actor)
+            if not pre_sim.valid and item_id in {str(v) for v in intent_params.values()}:
+                fork_rt = runtime.fork()
+                fork_auto = AutonomyRampController(
+                    autonomy_controller.policy,
+                    escalation_payload_builder=autonomy_controller.escalation_payload_builder,
+                    value_extractor=autonomy_controller.value_extractor,
+                )
+                try:
+                    fork_rt.submit_action(
+                        f"INBOX-PRE-{uuid.uuid4().hex[:8]}",
+                        desc.accept_op,
+                        base_pre_params,
+                        actor,
+                    )
+                    fork_dec = fork_auto.execute(
+                        fork_rt,
+                        actor,
+                        f"INBOX-PRV-{uuid.uuid4().hex[:8]}",
+                        intent_action,
+                        intent_params,
+                    )
+                finally:
+                    fork_rt.close()
+                if fork_dec.outcome == "AUTO_COMMITTED" and fork_dec.committed:
+                    comp_run = runtime.submit_action(
+                        f"INBOX-DONE-{uuid.uuid4().hex[:10]}",
+                        desc.accept_op,
+                        base_pre_params,
+                        actor,
+                    )
+                    act_dec = autonomy_controller.execute(
+                        runtime,
+                        actor,
+                        f"INBOX-ACT-{uuid.uuid4().hex[:10]}",
+                        intent_action,
+                        intent_params,
+                    )
+                    return {
+                        "ok": True,
+                        "committed": True,
+                        "outcome": "COMPLETED",
+                        "status": "COMPLETED",
+                        "item_id": item_id,
+                        "object_type": desc.object_type,
+                        "action": intent_action,
+                        "action_decision": act_dec.to_dict(),
+                        "action_run": act_dec.run,
+                        "item_run": comp_run,
+                    }
             act_run_id = f"INBOX-ACT-{uuid.uuid4().hex[:10]}"
             dec = autonomy_controller.execute(
                 runtime,
@@ -811,6 +1033,8 @@ __all__ = [
     "WORK_ITEM_REQUIRED_FIELDS",
     "RoleInbox",
     "WorkItemDescriptor",
+    "allowed_work_item_inbox_ops",
+    "assert_external_actor_boundary",
     "discover_work_item_types",
     "infer_work_item_descriptor",
     "register_work_item_interface",

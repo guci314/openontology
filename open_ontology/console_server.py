@@ -53,12 +53,17 @@ from .console_surfaces import (
     translate_customer_error,
 )
 from .drivers import DeviceDriverRegistry
-from .inbox import infer_work_item_descriptor
+from .inbox import (
+    allowed_work_item_inbox_ops,
+    assert_external_actor_boundary,
+    infer_work_item_descriptor,
+)
 from .model_views import describe_behavior, describe_tbox
 from .org_authority import ORG_MEMBER_INACTIVE, ORG_MEMBER_NOT_FOUND, OrgAuthorityError, OrgDirectory
 from .role_agent import RoleAgentRegistry
 from .runtime import OntologyRuntime, SimulationResult
 from .sandbox import ObjectDiff
+from .simulation_test import create_simulation_test_router
 from .spec import (
     ActionNotFoundError,
     Actor,
@@ -138,6 +143,9 @@ _ERROR_ZH: dict[str, str] = {
     "WORK_CARD_NOT_ACTIVE": "该待办事项已结束处理，不能重复操作。",
     "EMERGENCY_HALTED": "已触发急停熔断策略，当前自动执行写入已被安全暂停。",
     "REJECT_REASON_REQUIRED": "请填写明确的驳回原因，系统将沉淀该反馈用于改进业务规则。",
+    "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN": "外部角色禁止直接调用业务对象修改动作，仅允许通过 RoleInbox 收发协同事项。",
+    "EXTERNAL_TARGET_ROLE_FORBIDDEN": "外部角色只能将消息投递给允许的对外前台窗口岗位，严禁越过窗口直投后台岗位。",
+    "EXTERNAL_ROLE_AGENT_FORBIDDEN": "系统边界外部角色不支持招募为内部常驻岗位数字员工。",
 }
 
 _SENSITIVE_FIELDS: frozenset[str] = frozenset({"auth_token_hash", "password", "secret"})
@@ -1624,6 +1632,15 @@ class ConsoleService:
 
             invariants = self._collect_invariants(display)
 
+            role_labels = display.get("roles") or {}
+            roles_out = [
+                {
+                    **r_item,
+                    "display_label": str(role_labels.get(r_item["name"]) or r_item["name"]),
+                }
+                for r_item in behavior["roles"]
+            ]
+
             return {
                 "ok": True,
                 "object_types": enriched_types,
@@ -1632,7 +1649,7 @@ class ConsoleService:
                 "actions": enriched_actions,
                 "functions": enriched_functions,
                 "automations": behavior["automations"],
-                "roles": behavior["roles"],
+                "roles": roles_out,
                 "invariants": invariants,
             }
 
@@ -1973,6 +1990,19 @@ class ConsoleService:
             1 for o in object_types_out if o["transitions"]
         )
 
+        role_labels = display.get("roles") or {}
+        roles_out = [
+            {
+                "name": rb.name,
+                "display_label": str(role_labels.get(rb.name) or rb.display_label or rb.name),
+                "description": rb.description,
+                "kind": rb.kind,
+                "accepts_external": bool(rb.accepts_external),
+                "allowed_target_roles": list(rb.allowed_target_roles),
+            }
+            for rb in bp.role_defs
+        ]
+
         return {
             "ok": True,
             "spec_name": spec_name,
@@ -1989,6 +2019,7 @@ class ConsoleService:
                 "invariant_count": len(invariants_out),
                 "fsm_object_count": fsm_object_count,
             },
+            "roles": roles_out,
             "object_types": object_types_out,
             "disjoint_types": [[a, b] for a, b in bp.disjoint_types],
             "links": links_out,
@@ -2214,8 +2245,9 @@ class ConsoleService:
                 }
             )
 
-        # 5) Action / EditFunction / Function / Role binding integrity
+        # 5) Action / EditFunction / Function / Role binding integrity + external role boundary
         binding_issues: list[dict[str, Any]] = []
+        wi_ops = allowed_work_item_inbox_ops(target_spec)
         for act_name, act_def in sorted(target_spec.actions.items()):
             if declared_roles and act_def.allowed_roles:
                 unknown_r = sorted(set(act_def.allowed_roles) - declared_roles)
@@ -2225,6 +2257,23 @@ class ConsoleService:
                             "target": act_name,
                             "code": "UNKNOWN_ACTION_ROLE",
                             "detail": f"action {act_name!r} allows undeclared roles {unknown_r}",
+                        }
+                    )
+            if act_name not in wi_ops and act_def.allowed_roles:
+                ext_listed = sorted(
+                    r
+                    for r in act_def.allowed_roles
+                    if target_spec.roles.get(r) is not None and target_spec.roles[r].kind == "external"
+                )
+                if ext_listed:
+                    binding_issues.append(
+                        {
+                            "target": act_name,
+                            "code": "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN",
+                            "detail": (
+                                f"non-WorkItem action {act_name!r} explicitly allows external roles {ext_listed}; "
+                                "external roles may only invoke RoleInbox WorkItem operations"
+                            ),
                         }
                     )
             if act_def.implementation_kind == "edit_function":
@@ -2650,6 +2699,7 @@ class ConsoleService:
         actor: Actor,
     ) -> dict[str, Any]:
         with self._lock:
+            assert_external_actor_boundary(self.runtime.spec, actor, payload.action)
             display = self._merged_display()
             run_id = (payload.run_id or "").strip() or f"RUN-{uuid.uuid4().hex[:12]}"
             try:
@@ -5297,6 +5347,36 @@ class ConsoleService:
                     {
                         "type": "function",
                         "function": {
+                            "name": "add_role",
+                            "description": "在线新增内部业务角色、对外窗口角色或系统边界外部角色（支持 allowed_target_roles 路由白名单）。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string", "description": "角色英文 snake_case 标识"},
+                                    "label_zh": {"type": "string", "description": "角色中文名称"},
+                                    "description": {"type": "string", "description": "岗位职责或外部主体描述"},
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["internal", "external"],
+                                        "description": "internal=系统内部角色，external=系统边界外交互角色",
+                                    },
+                                    "accepts_external": {
+                                        "type": "boolean",
+                                        "description": "仅内部角色可设为 true，表示对外前台窗口岗",
+                                    },
+                                    "allowed_target_roles": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": "外部角色允许投递的目标内部窗口岗列表",
+                                    },
+                                },
+                                "required": ["name", "label_zh"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
                             "name": "set_field_masking",
                             "description": "为指定实体的敏感字段设置脱敏查看白名单角色。",
                             "parameters": {
@@ -5459,6 +5539,7 @@ class ConsoleService:
             "add_entity_field": "add_field",
             "add_entity_type": "add_object_type",
             "add_entity_link": "add_link",
+            "add_role": "add_role",
             "set_field_masking": "set_field_masking",
         }
         if tool_name in write_op_map or tool_name == "undo_last_model_change":
@@ -5915,6 +5996,7 @@ def create_console_app(
 
     create_surface_guard_middleware(app, service)
     app.include_router(create_surfaces_router(service))
+    app.include_router(create_simulation_test_router(service))
 
     def _actor_from_request(req: Request) -> Actor:
         return service.resolve_request_actor(

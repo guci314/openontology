@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, create_model
 
@@ -128,11 +128,11 @@ class OverlayBuilder:
     def get_object_type(self, name: str) -> type[ObjectType]:
         return self._spec.get_object_type(name)
 
-    def add_role(self, name: str, description: str = "") -> "OverlayBuilder":
+    def add_role(self, name: str, description: str = "", *, kind: Literal["internal", "external"] = "internal", accepts_external: bool = False, allowed_target_roles: Sequence[str] = ()) -> "OverlayBuilder":
         clean = str(name).strip()
         if not clean or clean in self._spec.roles:
             raise InvariantError(f"role {name!r} is empty or already exists", code="OVERLAY_ROLE_COLLISION")
-        self._spec.role(clean, description)
+        self._spec.role(clean, description, kind=kind, accepts_external=accepts_external, allowed_target_roles=allowed_target_roles)
         return self
 
     def add_object_type(self, cls: type[ObjectType]) -> type[ObjectType]:

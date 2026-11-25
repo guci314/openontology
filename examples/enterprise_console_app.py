@@ -56,7 +56,7 @@ from open_ontology.console_server import (
     create_console_app,
     start_console_server,
 )
-from open_ontology.inbox import register_work_item_interface
+from open_ontology.inbox import RoleInbox, register_work_item_interface
 from open_ontology.overlay import OverlayBuilder
 from open_ontology.org_authority import (
     OrgDirectory,
@@ -363,6 +363,8 @@ def _merge_std_display(spec: OntologySpec) -> None:
                 "ops": "运营协同",
                 "steward": "治理专员",
                 "admin": "实施管理员",
+                "external_customer": "外部客户",
+                "external_supplier": "外部供应商",
             },
             "fields": {
                 "org": "所属厂区/组织标签",
@@ -456,6 +458,7 @@ def _merge_std_display(spec: OntologySpec) -> None:
                 "CREDIT": "贷方",
                 "APPROVAL": "高危放行审批",
                 "HUMAN_TASK": "人工裁决协同",
+                "MESSAGE": "外部协同消息",
                 "JOURNAL_POST": "总账入账凭证",
                 "PRODUCTION_OUTPUT": "完工入库事实",
                 "PRODUCTION_ISSUE": "生产领料事实",
@@ -1940,13 +1943,20 @@ def build_starship_console(
 
         order_id: AutoID
         title: str = ""
-        card_kind: Literal["EXECUTION", "APPROVAL"] = "EXECUTION"
+        card_kind: Literal["EXECUTION", "APPROVAL", "MESSAGE"] = "EXECUTION"
         status: Literal["OPEN", "CLAIMED", "COMPLETED", "REJECTED", "ESCALATED"] = "OPEN"
         requester_actor_id: str = ""
-        assignee_role: Literal["navigator", "chief_engineer", "commander", "admin"] = "navigator"
+        assignee_role: Literal[
+            "navigator",
+            "chief_engineer",
+            "commander",
+            "admin",
+            "starfleet_hq",
+            "distress_beacon",
+        ] = "navigator"
         claimed_by_actor_id: str = ""
         resolved_by_actor_id: str = ""
-        target_object_type: str = "Starship"
+        target_object_type: str = ""
         target_object_id: str = ""
         requested_action: str = ""
         requested_params_json: str = "{}"
@@ -1992,11 +2002,18 @@ def build_starship_console(
     class IssueMissionOrderParams(BaseModel):
         order_id: str = ""
         title: str = ""
-        card_kind: Literal["EXECUTION", "APPROVAL"] = "EXECUTION"
-        assignee_role: Literal["navigator", "chief_engineer", "commander", "admin"] = "navigator"
-        target_object_type: str = "Starship"
+        card_kind: Literal["EXECUTION", "APPROVAL", "MESSAGE"] = "EXECUTION"
+        assignee_role: Literal[
+            "navigator",
+            "chief_engineer",
+            "commander",
+            "admin",
+            "starfleet_hq",
+            "distress_beacon",
+        ] = "navigator"
+        target_object_type: str = ""
         target_object_id: str = ""
-        requested_action: str = "jump_sector"
+        requested_action: str = ""
         requested_params_json: str = "{}"
         parent_order_id: str = ""
         external_ref: str = ""
@@ -2024,10 +2041,42 @@ def build_starship_console(
 
     blind_spec = OntologySpec()
     register_work_item_interface(blind_spec)
-    blind_spec.role("commander", "舰队指挥官：负责下达航行指令与超限审批核准")
-    blind_spec.role("navigator", "星舰领航员：负责接单执行星域跃迁与协同请求")
-    blind_spec.role("chief_engineer", "星舰轮机长：负责补给站充能与曲速核心散热")
-    blind_spec.role("admin", "舰载系统管理员：负责全舰队配置与权限管理")
+    blind_spec.role(
+        "commander",
+        "舰队指挥官：负责对外联络接单、下达航行指令与超限审批核准",
+        kind="internal",
+        accepts_external=True,
+    )
+    blind_spec.role(
+        "navigator",
+        "星舰领航员：负责接单执行星域跃迁与协同请求",
+        kind="internal",
+        accepts_external=False,
+    )
+    blind_spec.role(
+        "chief_engineer",
+        "星舰轮机长：负责补给站充能与曲速核心散热",
+        kind="internal",
+        accepts_external=False,
+    )
+    blind_spec.role(
+        "admin",
+        "舰载系统管理员：负责全舰队配置与权限管理",
+        kind="internal",
+        accepts_external=False,
+    )
+    blind_spec.role(
+        "starfleet_hq",
+        "星际舰队司令部（外部）：系统边界外最高指挥部，仅允许向舰桥指挥官窗口下达指令",
+        kind="external",
+        allowed_target_roles=("commander",),
+    )
+    blind_spec.role(
+        "distress_beacon",
+        "深空求救信标（外部）：深空遇险呼叫源，仅允许向舰桥指挥官窗口发送求救消息",
+        kind="external",
+        allowed_target_roles=("commander",),
+    )
     for cls_item in (WarpCore, Starship, FuelDepot, MissionOrder, TelemetryLog):
         blind_spec.object_type(cls_item)
 
@@ -2191,17 +2240,25 @@ def build_starship_console(
         touched_object_types=("MissionOrder",),
     )
     def _issue_mission_order(ctx: Any, params: IssueMissionOrderParams) -> None:
+        RoleInbox.validate_message_routing(ctx.spec, ctx.actor, params.assignee_role)
         oid = params.order_id.strip() or f"MO-{uuid.uuid4().hex[:8].upper()}"
         if ctx.get(MissionOrder, oid) is not None:
             raise InvariantError(f"MissionOrder:{oid} already exists", code="MISSION_ORDER_EXISTS")
-        try:
-            act_def = ctx.spec.get_action(params.requested_action)
-            act_def.params.model_validate_json(params.requested_params_json or "{}")
-        except Exception as exc:
+        req_act = params.requested_action.strip()
+        if req_act:
+            try:
+                act_def = ctx.spec.get_action(req_act)
+                act_def.params.model_validate_json(params.requested_params_json or "{}")
+            except Exception as exc:
+                raise InvariantError(
+                    f"invalid requested_action/params for {params.requested_action!r}: {exc}",
+                    code="INVALID_MISSION_INTENT",
+                ) from exc
+        elif params.card_kind == "APPROVAL":
             raise InvariantError(
-                f"invalid requested_action/params for {params.requested_action!r}: {exc}",
+                "APPROVAL MissionOrder requires a valid requested_action",
                 code="INVALID_MISSION_INTENT",
-            ) from exc
+            )
 
         eff_sector = params.sector.strip()
         if not eff_sector:
@@ -2214,7 +2271,11 @@ def build_starship_console(
             else:
                 eff_sector = "alpha"
 
-        auto_title = params.title.strip() or f"{params.requested_action} · {params.target_object_id or oid}"
+        auto_title = params.title.strip() or (
+            f"{req_act} · {params.target_object_id or oid}"
+            if req_act
+            else (params.external_ref.strip()[:48] if params.external_ref.strip() else f"协同消息 · {oid}")
+        )
         ctx.create(
             MissionOrder(
                 order_id=oid,
@@ -2236,7 +2297,7 @@ def build_starship_console(
     blind_spec.declare_action(
         "issue_mission_order",
         edit_function="issue_mission_order",
-        allowed_roles=("commander", "admin", "navigator", "chief_engineer"),
+        allowed_roles=("commander", "admin", "navigator", "chief_engineer", "starfleet_hq", "distress_beacon"),
         affects_source=False,
     )
 
@@ -2272,7 +2333,7 @@ def build_starship_console(
     blind_spec.declare_action(
         "claim_mission_order",
         edit_function="claim_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin", "starfleet_hq", "distress_beacon"),
         affects_source=False,
     )
 
@@ -2314,7 +2375,7 @@ def build_starship_console(
     blind_spec.declare_action(
         "complete_mission_order",
         edit_function="complete_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin", "starfleet_hq", "distress_beacon"),
         affects_source=False,
     )
 
@@ -2347,7 +2408,7 @@ def build_starship_console(
     blind_spec.declare_action(
         "reject_mission_order",
         edit_function="reject_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin", "starfleet_hq", "distress_beacon"),
         affects_source=False,
     )
 
@@ -2482,6 +2543,8 @@ def build_starship_console(
                 "navigator": "领航员",
                 "chief_engineer": "轮机长",
                 "admin": "舰载系统管理员",
+                "starfleet_hq": "星际舰队司令部（外部）",
+                "distress_beacon": "深空求救信标（外部）",
             },
             "fields": {
                 "ship_id": "舰船编号",
@@ -2541,6 +2604,7 @@ def build_starship_console(
                 "REJECTED": "已驳回",
                 "EXECUTION": "执行指令",
                 "APPROVAL": "人工审批",
+                "MESSAGE": "外部协同消息",
             },
             "errors": {
                 "INSUFFICIENT_FUEL": "当前战舰燃料不足，无法直接完成本次跃迁，需先由轮机岗从补给站充能。",

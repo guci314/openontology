@@ -21,6 +21,7 @@ from .spec import ObjectType, OntologySpec, extract_object_property_meta
 __all__ = [
     "FieldSpec",
     "RelationSpec",
+    "RoleBlueprint",
     "ObjectTypeBlueprint",
     "ActionBlueprint",
     "FunctionBlueprint",
@@ -112,6 +113,17 @@ class InvariantSummary(BaseModel):
     description: str = ""
 
 
+class RoleBlueprint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str = ""
+    kind: Literal["internal", "external"] = "internal"
+    accepts_external: bool = False
+    allowed_target_roles: list[str] = Field(default_factory=list)
+    display_label: str = ""
+
+
 class DeclarativeBlueprint(BaseModel):
     """Read-only structural snapshot of an ``OntologySpec`` (zero execution semantics)."""
 
@@ -123,6 +135,7 @@ class DeclarativeBlueprint(BaseModel):
     seed_ontology_id: str | None = None
     imports: list[str] = Field(default_factory=list)
     roles: list[str] = Field(default_factory=list)
+    role_defs: list[RoleBlueprint] = Field(default_factory=list)
     object_types: list[ObjectTypeBlueprint] = Field(default_factory=list)
     disjoint_types: list[tuple[str, str]] = Field(default_factory=list)
     actions: list[ActionBlueprint] = Field(default_factory=list)
@@ -323,6 +336,19 @@ def export_spec_blueprint(
         for a, b in (getattr(spec, "__disjoint_types__", ()) or ())
     )
 
+    role_labels = display.get("roles", {})
+    role_defs = [
+        RoleBlueprint(
+            name=rname,
+            description=str(rdef.description or ""),
+            kind=rdef.kind,
+            accepts_external=bool(rdef.accepts_external),
+            allowed_target_roles=list(rdef.allowed_target_roles),
+            display_label=str(role_labels.get(rname) or rname),
+        )
+        for rname, rdef in sorted(spec.roles.items(), key=lambda kv: kv[0])
+    ]
+
     return DeclarativeBlueprint(
         model_id=str(model_id),
         version=str(version),
@@ -330,6 +356,7 @@ def export_spec_blueprint(
         seed_ontology_id=seed_ontology_id,
         imports=[str(x) for x in imports],
         roles=sorted(spec.roles.keys()),
+        role_defs=role_defs,
         object_types=object_types,
         disjoint_types=disjoint,
         actions=actions,

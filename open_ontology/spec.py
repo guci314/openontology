@@ -49,6 +49,8 @@ __all__ = [
     "InterfaceType",
     "RoleDef",
     "ScopedViewSpec",
+    "compose_specs",
+    "validate_role_message_routing",
     "FunctionDef",
     "EditFunctionDef",
     "ActionDef",
@@ -525,14 +527,34 @@ class InterfaceType(BaseModel):
 class RoleDef(BaseModel):
     """Declarative role definition belonging to an ontology model (M1).
 
-    Declares a named role in the ontology's authorization vocabulary so actions
-    and masked fields can be validated against an explicit set of model roles.
+    Declares a named role in the ontology's authorization vocabulary, partitioning
+    system-internal roles (optionally exposed as external-facing front-desk windows)
+    from system-external actor roles.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: str
     description: str = ""
+    kind: Literal["internal", "external"] = "internal"
+    accepts_external: bool = False
+    allowed_target_roles: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_boundary_flags(self) -> "RoleDef":
+        clean_targets = tuple(
+            dict.fromkeys(str(r).strip() for r in self.allowed_target_roles if str(r).strip())
+        )
+        if clean_targets != self.allowed_target_roles:
+            object.__setattr__(self, "allowed_target_roles", clean_targets)
+        if self.kind == "external" and self.accepts_external:
+            raise ValueError(f"external role {self.name!r} cannot set accepts_external=True")
+        if self.kind == "internal" and clean_targets:
+            raise ValueError(
+                f"internal role {self.name!r} cannot specify allowed_target_roles; "
+                "only external roles declare allowed_target_roles"
+            )
+        return self
 
 
 class ScopedViewSpec(BaseModel):
@@ -737,6 +759,52 @@ def _merge_inherited_object_metadata(cls: type[ObjectType]) -> None:
         cls.__owned__ = merged_owned
 
 
+def _merge_role_defs(
+    existing: RoleDef,
+    incoming: RoleDef,
+    *,
+    strict_conflict: bool = True,
+) -> RoleDef:
+    """Monotonically merge same-named RoleDefs across spec inheritance/composition."""
+    if existing == incoming:
+        return existing
+    if existing.kind != incoming.kind:
+        raise ValueError(
+            f"conflicting role {existing.name!r} kind conflict when extending OntologySpec: "
+            f"{existing.kind!r} vs {incoming.kind!r}"
+        )
+    if existing.description and incoming.description and existing.description != incoming.description:
+        raise ValueError(f"conflicting role {existing.name!r} when extending OntologySpec")
+    if (
+        strict_conflict
+        and (existing.kind, existing.accepts_external, existing.allowed_target_roles)
+        == (incoming.kind, incoming.accepts_external, incoming.allowed_target_roles)
+        and existing.description != incoming.description
+    ):
+        raise ValueError(f"conflicting role {existing.name!r} when extending OntologySpec")
+    if "external" in (existing.kind, incoming.kind) and (
+        existing.accepts_external or incoming.accepts_external
+    ):
+        raise ValueError(f"conflicting role {existing.name!r} when extending OntologySpec")
+    merged_kind: Literal["internal", "external"] = existing.kind
+    merged_accepts = (
+        bool(existing.accepts_external or incoming.accepts_external)
+        if merged_kind == "internal"
+        else False
+    )
+    merged_targets = tuple(
+        dict.fromkeys([*existing.allowed_target_roles, *incoming.allowed_target_roles])
+    )
+    merged_desc = incoming.description or existing.description
+    return RoleDef(
+        name=existing.name,
+        description=merged_desc,
+        kind=merged_kind,
+        accepts_external=merged_accepts,
+        allowed_target_roles=merged_targets,
+    )
+
+
 def _merge_spec_registry(
     target: dict[str, Any],
     source: dict[str, Any],
@@ -747,6 +815,9 @@ def _merge_spec_registry(
     for name, incoming in source.items():
         if name in target:
             existing = target[name]
+            if kind == "role" and isinstance(existing, RoleDef) and isinstance(incoming, RoleDef):
+                target[name] = _merge_role_defs(existing, incoming, strict_conflict=True)
+                continue
             conflict = existing is not incoming if identity else existing != incoming
             if conflict:
                 raise ValueError(
@@ -1053,18 +1124,42 @@ class OntologySpec:
         return self.interfaces[name]
 
     # -- roles -------------------------------------------------------------
-    def role(self, name: str, description: str = "") -> RoleDef:
+    def role(
+        self,
+        name: str,
+        description: str = "",
+        *,
+        kind: Literal["internal", "external"] = "internal",
+        accepts_external: bool = False,
+        allowed_target_roles: Sequence[str] = (),
+    ) -> RoleDef:
         """Declare a model role on this ontology spec."""
-        return self.add_role(RoleDef(name=name, description=description))
+        return self.add_role(
+            RoleDef(
+                name=name,
+                description=description,
+                kind=kind,
+                accepts_external=accepts_external,
+                allowed_target_roles=tuple(allowed_target_roles),
+            )
+        )
+
+    declare_role = role
 
     def add_role(self, role: RoleDef) -> RoleDef:
         clean = role.name.strip()
         if not clean:
             raise ValueError("role name must not be empty")
         if clean != role.name:
-            role = RoleDef(name=clean, description=role.description)
+            role = role.model_copy(update={"name": clean})
+        if role.name in self.roles:
+            role = _merge_role_defs(self.roles[role.name], role, strict_conflict=False)
         self.roles[role.name] = role
         return role
+
+    def validate_message_routing(self, sender_actor: Actor, assignee_role: str) -> None:
+        """Enforce M2 internal/external Role boundary membrane for message delivery."""
+        validate_role_message_routing(self, sender_actor, assignee_role)
 
     def get_role(self, role: str | RoleDef) -> RoleDef:
         name = role.name if isinstance(role, RoleDef) else str(role)
@@ -1371,6 +1466,42 @@ class OntologySpec:
             "actions": sorted(self.actions),
             "automations": sorted(self.automations),
         }
+
+
+def compose_specs(specs: Sequence[OntologySpec]) -> OntologySpec:
+    """Compose multiple ``OntologySpec`` instances via monotonic inheritance."""
+    return OntologySpec(extends=tuple(specs))
+
+
+def validate_role_message_routing(
+    spec: OntologySpec,
+    sender_actor: Actor,
+    assignee_role: str,
+) -> None:
+    """Enforce the front-desk window firewall between external and internal roles."""
+    sender_role = str(getattr(sender_actor, "role", "") or "").strip()
+    target_role = str(assignee_role or "").strip()
+    sender_def = spec.roles.get(sender_role)
+    target_def = spec.roles.get(target_role)
+    if sender_def is not None and sender_def.kind == "external":
+        if target_def is None or target_def.kind != "internal" or not target_def.accepts_external:
+            raise InvariantError(
+                f"external role {sender_role!r} cannot deliver work items directly to back-office or unknown role {target_role!r}; "
+                "must target an accepts_external=True internal window role",
+                code="EXTERNAL_TARGET_ROLE_FORBIDDEN",
+            )
+        if sender_def.allowed_target_roles and target_role not in sender_def.allowed_target_roles:
+            raise InvariantError(
+                f"external role {sender_role!r} cannot target role {target_role!r}; "
+                f"allowed target window roles: {list(sender_def.allowed_target_roles)}",
+                code="EXTERNAL_TARGET_ROLE_FORBIDDEN",
+            )
+        return
+    if spec.roles and target_role and target_role != "system" and target_def is None:
+        raise InvariantError(
+            f"unknown target assignee_role {target_role!r}",
+            code="EXTERNAL_TARGET_ROLE_FORBIDDEN",
+        )
 
 
 def _validate_params(params: Any, name: str) -> None:

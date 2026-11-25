@@ -218,6 +218,7 @@ def provision_role_agent_instance(
     unit_id: str = "",
     worker_id: str | None = None,
     provisioned_by: str = "fde_console",
+    allow_external_for_test: bool = False,
 ) -> dict[str, Any]:
     """Validate, bind actor identity, optionally mount into OrgDirectory, and start a RoleAgentWorker."""
     reg = getattr(service, "role_agent_registry", None)
@@ -258,6 +259,7 @@ def provision_role_agent_instance(
         worker_id=worker_id,
         runtime=service.runtime,
         display=service._merged_display(),
+        allow_external_for_test=allow_external_for_test,
     )
 
     if sync_to_org_directory and org is not None and target_unit_id:
@@ -523,6 +525,9 @@ def _collect_role_roster(
                 "role": rname,
                 "role_label": str(role_labels.get(rname) or rname),
                 "description": str(getattr(rdef, "description", "") or ""),
+                "kind": str(getattr(rdef, "kind", "internal") or "internal"),
+                "accepts_external": bool(getattr(rdef, "accepts_external", False)),
+                "allowed_target_roles": list(getattr(rdef, "allowed_target_roles", ()) or ()),
                 "humans": by_role_humans.get(rname, []),
                 "agents": by_role_agents.get(rname, []),
             }
@@ -626,6 +631,9 @@ def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
     unmanned_roles: list[dict[str, Any]] = []
     for rname in service.runtime.spec.roles:
         if rname == "system":
+            continue
+        rdef = service.runtime.spec.roles.get(rname)
+        if rdef is not None and getattr(rdef, "kind", "internal") == "external":
             continue
         if rname not in active_roles:
             unmanned_roles.append(
@@ -791,10 +799,14 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
                 }
             )
 
+        rdef = service.runtime.spec.roles.get(role_name)
         agents_out.append(
             {
                 "role": role_name,
                 "display_name": str(role_labels.get(role_name) or role_name),
+                "kind": str(getattr(rdef, "kind", "internal") or "internal"),
+                "accepts_external": bool(getattr(rdef, "accepts_external", False)),
+                "allowed_target_roles": list(getattr(rdef, "allowed_target_roles", ()) or ()),
                 "autonomy_mode": rule.mode,
                 "max_value": rule.max_value,
                 "halted": role_name in halted_set,

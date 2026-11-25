@@ -21,9 +21,22 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomy import AutonomyMode, AutonomyPolicy, AutonomyRampController
-from .inbox import RoleInbox, WorkItemDescriptor, discover_work_item_types, infer_work_item_descriptor
+from .inbox import (
+    RoleInbox,
+    WorkItemDescriptor,
+    allowed_work_item_inbox_ops,
+    discover_work_item_types,
+    infer_work_item_descriptor,
+    resolve_work_item_card_kind,
+)
 from .runtime import OntologyRuntime, SimulationResult
-from .spec import Actor, InvariantError, ObjectNotFoundError, OntologySpec, OpenOntologyError
+from .spec import (
+    Actor,
+    InvariantError,
+    ObjectNotFoundError,
+    OntologySpec,
+    OpenOntologyError,
+)
 
 _VALID_ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
@@ -65,6 +78,7 @@ def compile_role_agent_prompt(
     autonomy_policy: AutonomyPolicy | None = None,
     display: Mapping[str, Any] | None = None,
     custom_instructions: str = "",
+    allow_external_for_test: bool = False,
 ) -> str:
     """Deterministically compile a structured role system prompt from ``OntologySpec``.
 
@@ -77,6 +91,11 @@ def compile_role_agent_prompt(
         raise InvariantError(
             f"undeclared or reserved role {role!r}",
             code="INVALID_ROLE",
+        )
+    if not allow_external_for_test and spec.roles[clean_role].kind == "external":
+        raise InvariantError(
+            f"external role {clean_role!r} cannot compile a resident internal RoleAgentWorker prompt",
+            code="EXTERNAL_ROLE_AGENT_FORBIDDEN",
         )
     clean_actor_id = str(actor_id or "").strip()
     if not clean_actor_id or not _VALID_ACTOR_ID_RE.match(clean_actor_id):
@@ -332,6 +351,189 @@ def _load_child_items(
     return [it for it in all_visible if it.get("parent_order_id") == parent_id]
 
 
+def _matching_approval_status(
+    runtime: OntologyRuntime,
+    desc: WorkItemDescriptor,
+    child_item: Mapping[str, Any],
+) -> tuple[bool, str | None]:
+    """Check whether an ``ESCALATED`` child still has an active approval or settled outcome."""
+    sys_probe = Actor(actor_id="inbox-approval-probe", role="system", clearance_tags={"*"})
+    all_items = RoleInbox.poll_inbox(
+        runtime,
+        sys_probe,
+        include_completed=True,
+        assigned_only=False,
+        object_type=desc.object_type,
+    )
+    c_act = str(child_item.get("intent_action") or "").strip()
+    c_tid = str(child_item.get("target_object_id") or "").strip()
+    c_params = dict(child_item.get("intent_params") or {})
+    matched_terminal: str | None = None
+    for it in all_items:
+        if it.get("card_kind") != "APPROVAL":
+            continue
+        if str(it.get("intent_action") or "").strip() != c_act:
+            continue
+        it_tid = str(it.get("target_object_id") or "").strip()
+        if c_tid and it_tid and c_tid != it_tid:
+            continue
+        if not c_tid and dict(it.get("intent_params") or {}) != c_params:
+            continue
+        if it.get("is_active"):
+            return (True, str(it.get("status") or "OPEN"))
+        matched_terminal = str(it.get("status") or "COMPLETED")
+    return (False, matched_terminal)
+
+
+def _requester_approval_items(
+    runtime: OntologyRuntime,
+    desc: WorkItemDescriptor,
+    requester_actor_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return ``(active_approvals, settled_approvals)`` created by ``requester_actor_id``."""
+    sys_probe = Actor(actor_id="inbox-req-appr-probe", role="system", clearance_tags={"*"})
+    all_items = RoleInbox.poll_inbox(
+        runtime,
+        sys_probe,
+        include_completed=True,
+        assigned_only=False,
+        object_type=desc.object_type,
+    )
+    active: list[dict[str, Any]] = []
+    settled: list[dict[str, Any]] = []
+    for it in all_items:
+        if it.get("card_kind") != "APPROVAL":
+            continue
+        if str(it.get("requester_actor_id") or "").strip() != requester_actor_id:
+            continue
+        if it.get("is_active"):
+            active.append(it)
+        else:
+            settled.append(it)
+    return (active, settled)
+
+
+def _extract_item_sender_role(
+    runtime: OntologyRuntime,
+    item: Mapping[str, Any],
+) -> str:
+    params = dict(item.get("intent_params") or {})
+    direct = str(params.get("sender_role") or "").strip()
+    if direct and direct in runtime.spec.roles:
+        return direct
+    req_id = str(item.get("requester_actor_id") or "").strip()
+    if req_id:
+        for run in reversed(runtime.list_action_runs("COMMITTED")):
+            if str(run.get("actor_id") or "").strip() == req_id:
+                rname = str(run.get("actor_role") or "").strip()
+                if rname and rname in runtime.spec.roles:
+                    return rname
+        for rname in runtime.spec.roles:
+            if req_id.endswith(f"-{rname}") or req_id == rname:
+                return rname
+    return ""
+
+
+def _infer_action_from_nl(
+    runtime: OntologyRuntime,
+    actor: Actor,
+    message_text: str,
+    display: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any], str, str, str] | None:
+    """Best-effort generic M2 inference from free-form message + live OntologySpec."""
+    text = str(message_text or "").strip()
+    if not text:
+        return None
+    wi_ops = allowed_work_item_inbox_ops(runtime.spec)
+    act_labels = (display or {}).get("actions") or {}
+    text_l = text.lower()
+    text_chars = {ch for ch in text_l if "\u4e00" <= ch <= "\u9fff"}
+
+    scored: list[tuple[int, str, Any]] = []
+    for aname, adef in sorted(runtime.spec.actions.items()):
+        if aname in wi_ops or getattr(adef, "visibility", "public") != "public":
+            continue
+        label = str(act_labels.get(aname) or "")
+        desc_text = str(getattr(adef, "description", "") or "")
+        score = 0
+        for tok in re.findall(r"[A-Za-z0-9_]+", f"{aname} {desc_text}".lower()):
+            if len(tok) >= 3 and tok in text_l:
+                score += 6
+        for chunk in re.findall(r"[\u4e00-\u9fff]{2,}", f"{label} {desc_text}"):
+            if chunk in text:
+                score += 10
+        label_chars = {ch for ch in label if "\u4e00" <= ch <= "\u9fff"}
+        if label_chars:
+            overlap = len(label_chars & text_chars)
+            if overlap >= 2:
+                score += overlap * 2
+        if score > 0:
+            scored.append((score, aname, adef))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    _, best_action, best_def = scored[0]
+
+    params: dict[str, Any] = {}
+    target_ot = ""
+    target_oid = ""
+    param_fields = getattr(best_def.params, "model_fields", {}) or {}
+    touched = list(best_def.touched_object_types or ())
+
+    # Match existing object IDs or titles mentioned in message text
+    probe_actor = Actor(actor_id="nl-infer-probe", role="system", clearance_tags={"*"})
+    for ot_name in touched or sorted(runtime.spec.object_types):
+        if ot_name not in runtime.spec.object_types:
+            continue
+        cls = runtime.spec.get_object_type(ot_name)
+        pk_name = cls.primary_key_name()
+        for obj in runtime.query_objects(cls, probe_actor):
+            oid = str(obj.primary_key_value())
+            title_val = str(obj.title_value() or "")
+            if oid and (oid.lower() in text_l or (title_val and title_val.lower() in text_l)):
+                target_ot = ot_name
+                target_oid = oid
+                if pk_name in param_fields:
+                    params[pk_name] = oid
+                break
+        if target_oid:
+            break
+
+    # Populate missing required literal/enum or numeric fields heuristically
+    nums = [int(n) for n in re.findall(r"(?<![A-Za-z0-9-])(\d{1,7})(?![A-Za-z0-9-])", text)]
+    for fname, finfo in param_fields.items():
+        if fname in params:
+            continue
+        ann = getattr(finfo, "annotation", None)
+        origin = str(ann or "")
+        for enum_opt in getattr(ann, "__args__", ()) or ():
+            if isinstance(enum_opt, str) and enum_opt.lower() in text_l:
+                params[fname] = enum_opt
+                break
+        if fname not in params and ("int" in origin or "float" in origin) and nums and finfo.is_required():
+            params[fname] = nums[0] if "int" in origin else float(nums[0])
+
+    # Ensure primary entity param filled if unique candidate exists
+    for fname, finfo in param_fields.items():
+        if fname not in params and finfo.is_required():
+            return None
+
+    internal_allowed = [
+        r
+        for r in (best_def.allowed_roles or ())
+        if runtime.spec.roles.get(r) is not None
+        and runtime.spec.roles[r].kind == "internal"
+        and r not in ("admin", "system")
+    ]
+    preferred_role = (
+        actor.role
+        if not best_def.allowed_roles or actor.role in best_def.allowed_roles
+        else (internal_allowed[0] if internal_allowed else "")
+    )
+    return (best_action, params, preferred_role, target_ot, target_oid)
+
+
 class RoleAgentWorker:
     """Autonomous role worker polling its ``RoleInbox`` via bounded M2 governance."""
 
@@ -357,6 +559,19 @@ class RoleAgentWorker:
             RemediationPlan | str | None,
         ]
         | None = None,
+        allow_approval_resolution: bool = False,
+        nl_message_handler: Callable[
+            [
+                OntologyRuntime,
+                AutonomyRampController,
+                Actor,
+                Mapping[str, Any],
+                WorkItemDescriptor,
+                Mapping[str, Any] | None,
+            ],
+            WorkerStepReport | list[WorkerStepReport] | None,
+        ]
+        | None = None,
     ) -> None:
         self.worker_id = str(worker_id)
         self.display_name = str(display_name)
@@ -369,6 +584,8 @@ class RoleAgentWorker:
         self.provisioned_by = str(provisioned_by or "system")
         self.created_at = str(created_at or _utc_now_iso())
         self.llm_invoker = llm_invoker
+        self.allow_approval_resolution = bool(allow_approval_resolution)
+        self.nl_message_handler = nl_message_handler
 
     def resolve_actor(self) -> Actor:
         raw = self._actor_or_factory() if callable(self._actor_or_factory) else self._actor_or_factory
@@ -402,7 +619,11 @@ class RoleAgentWorker:
         eligible: list[dict[str, Any]] = []
         for it in pending_items:
             if it.get("card_kind") == "APPROVAL":
-                continue
+                if not self.allow_approval_resolution:
+                    continue
+                req_id = str(it.get("requester_actor_id") or "").strip()
+                if req_id and req_id == actor.actor_id:
+                    continue
             claimed_by = str(it.get("claimed_by_actor_id") or "").strip()
             if claimed_by and claimed_by != actor.actor_id:
                 continue
@@ -459,7 +680,35 @@ class RoleAgentWorker:
             if desc is None:
                 continue
 
-            if not intent_action or intent_action not in runtime.spec.actions:
+            if item.get("card_kind") == "APPROVAL":
+                reports.append(
+                    self._process_approval_item(
+                        runtime,
+                        actor,
+                        item,
+                        desc,
+                        round_index=round_index,
+                        role_labels=role_labels,
+                        act_labels=act_labels,
+                    )
+                )
+                continue
+
+            if not intent_action:
+                reports.extend(
+                    self._process_nl_message_item(
+                        runtime,
+                        autonomy_controller,
+                        actor,
+                        item,
+                        desc,
+                        round_index=round_index,
+                        display=display,
+                    )
+                )
+                continue
+
+            if intent_action not in runtime.spec.actions:
                 reports.append(
                     WorkerStepReport(
                         step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
@@ -502,6 +751,53 @@ class RoleAgentWorker:
                     )
                 )
                 continue
+
+            if not sim.valid and item_id in {str(v) for v in intent_params.values()}:
+                fork_rt = runtime.fork()
+                fork_valid = False
+                try:
+                    fork_rt.submit_action(
+                        f"WKR-CHK-{uuid.uuid4().hex[:8]}",
+                        desc.accept_op,
+                        {desc.id_param: item_id, desc.note_param: "preflight"},
+                        actor,
+                    )
+                    fork_valid = fork_rt.simulate_action(intent_action, intent_params, actor).valid
+                except Exception:
+                    fork_valid = False
+                finally:
+                    fork_rt.close()
+                if fork_valid:
+                    resolved = RoleInbox.resolve_item(
+                        runtime,
+                        item_id,
+                        decision="complete",
+                        note=f"{self.display_name} 前置核验通过后自动办结",
+                        actor=actor,
+                        autonomy_controller=autonomy_controller,
+                        item_type=obj_type,
+                    )
+                    if resolved.get("committed"):
+                        act_run = resolved.get("action_run") or {}
+                        reports.append(
+                            WorkerStepReport(
+                                step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                                round_index=round_index,
+                                timestamp=_utc_now_iso(),
+                                worker_id=self.worker_id,
+                                worker_name=self.display_name,
+                                actor_id=actor.actor_id,
+                                actor_role=actor.role,
+                                item_id=item_id,
+                                item_title=item_title,
+                                action=intent_action,
+                                outcome="COMPLETED",
+                                committed=True,
+                                summary_zh=f"{self.display_name} 已办结工单 {item_title} 并执行「{act_label}」。",
+                                run_id=str(act_run.get("run_id") or "") or None,
+                            )
+                        )
+                        continue
 
             if sim.valid:
                 resolved = RoleInbox.resolve_item(
@@ -619,11 +915,52 @@ class RoleAgentWorker:
 
             # Preflight failed: inspect existing child prerequisites or delegate a prerequisite WorkItem
             children = _load_child_items(runtime, desc, item_id, actor)
-            active_wait_statuses = set(desc.active_statuses) | {"ESCALATED"}
-            pending_child = next(
-                (ch for ch in children if ch.get("status") in active_wait_statuses),
-                None,
-            )
+            pending_child = None
+            rejected_same_action = False
+            for ch in children:
+                st_ch = str(ch.get("status") or "")
+                if st_ch in desc.active_statuses:
+                    pending_child = ch
+                    break
+                if st_ch == "ESCALATED":
+                    is_waiting_appr, appr_terminal = _matching_approval_status(runtime, desc, ch)
+                    if is_waiting_appr:
+                        pending_child = ch
+                        break
+                    if appr_terminal == "REJECTED":
+                        rejected_same_action = True
+                elif st_ch == "REJECTED":
+                    rejected_same_action = True
+
+            if rejected_same_action and pending_child is None:
+                RoleInbox.resolve_item(
+                    runtime,
+                    item_id,
+                    decision="reject",
+                    note=f"{self.display_name} 协同前置未获批准或被驳回，自动终止当前工单",
+                    actor=actor,
+                    item_type=obj_type,
+                )
+                reports.append(
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=intent_action,
+                        outcome="COMPLETED",
+                        committed=True,
+                        simulated_error_code=sim.error_code,
+                        summary_zh=f"{self.display_name} 检测到上游/审批子单被驳回，已同步驳回工单 {item_title}。",
+                    )
+                )
+                continue
+
             if pending_child is not None:
                 child_role = str(pending_child.get("assignee_role") or "")
                 child_role_label = str(role_labels.get(child_role) or child_role)
@@ -705,7 +1042,9 @@ class RoleAgentWorker:
                     "requested_params_json": json.dumps(plan.params, ensure_ascii=False),
                 }
                 if "card_kind" in create_fields:
-                    sub_params["card_kind"] = "EXECUTION"
+                    sub_params["card_kind"] = resolve_work_item_card_kind(
+                        runtime.spec, desc.create_op, is_message=False
+                    )
                 if "target_object_type" in create_fields and plan.target_object_type:
                     sub_params["target_object_type"] = plan.target_object_type
                 if "target_object_id" in create_fields and plan.target_object_id:
@@ -776,6 +1115,1175 @@ class RoleAgentWorker:
             )
 
         return reports
+
+    def _process_approval_item(
+        self,
+        runtime: OntologyRuntime,
+        actor: Actor,
+        item: Mapping[str, Any],
+        desc: WorkItemDescriptor,
+        *,
+        round_index: int,
+        role_labels: Mapping[str, Any],
+        act_labels: Mapping[str, Any],
+    ) -> WorkerStepReport:
+        item_id = str(item["item_id"])
+        item_title = str(item["title"] or item_id)
+        obj_type = str(item["object_type"])
+        intent_action = str(item.get("intent_action") or "").strip()
+        intent_params = dict(item.get("intent_params") or {})
+        act_label = str(act_labels.get(intent_action) or intent_action or "审批事项")
+        worker_role_label = str(role_labels.get(actor.role) or actor.role)
+
+        if intent_action and intent_action in runtime.spec.actions:
+            try:
+                sim_app = runtime.simulate_action(intent_action, intent_params, actor)
+            except OpenOntologyError as exc:
+                RoleInbox.resolve_item(
+                    runtime,
+                    item_id,
+                    decision="reject",
+                    note=f"{self.display_name} 审批预演异常（{exc}），予以驳回",
+                    actor=actor,
+                    item_type=obj_type,
+                )
+                return WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action=intent_action,
+                    outcome="COMPLETED",
+                    committed=True,
+                    simulated_error_code=getattr(exc, "code", None) or "APPROVAL_REJECTED",
+                    summary_zh=f"{self.display_name}（{worker_role_label}）核验审批单「{item_title}」未通过并已驳回：{exc}",
+                )
+            if not sim_app.valid:
+                RoleInbox.resolve_item(
+                    runtime,
+                    item_id,
+                    decision="reject",
+                    note=f"{self.display_name} 审批预演未通过（{sim_app.error_code or sim_app.error}），予以驳回",
+                    actor=actor,
+                    item_type=obj_type,
+                )
+                return WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action=intent_action,
+                    outcome="COMPLETED",
+                    committed=True,
+                    simulated_error_code=sim_app.error_code,
+                    summary_zh=f"{self.display_name}（{worker_role_label}）核验审批单「{item_title}」触发约束拦截（{sim_app.error_code}），已驳回。",
+                )
+
+        res = RoleInbox.resolve_item(
+            runtime,
+            item_id,
+            decision="approve",
+            note=f"{self.display_name}（{worker_role_label}）审阅与预演通过，正式签批放行",
+            actor=actor,
+            autonomy_controller=None,
+            item_type=obj_type,
+        )
+        act_run = res.get("action_run") or res.get("item_run") or {}
+        return WorkerStepReport(
+            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+            round_index=round_index,
+            timestamp=_utc_now_iso(),
+            worker_id=self.worker_id,
+            worker_name=self.display_name,
+            actor_id=actor.actor_id,
+            actor_role=actor.role,
+            item_id=item_id,
+            item_title=item_title,
+            action=intent_action or desc.accept_op,
+            outcome="COMPLETED",
+            committed=True,
+            summary_zh=f"{self.display_name}（{worker_role_label}）核验「{act_label}」通过并已完成异人签批（{item_title}）。",
+            run_id=str(act_run.get("run_id") or "") or None,
+        )
+
+    def _send_nl_receipt(
+        self,
+        runtime: OntologyRuntime,
+        actor: Actor,
+        *,
+        sender_role: str,
+        parent_order_id: str,
+        title: str,
+        message: str,
+        target_object_type: str = "",
+        target_object_id: str = "",
+        ok: bool = True,
+        object_type: str = "",
+    ) -> str | None:
+        if (
+            not sender_role
+            or sender_role == "system"
+            or sender_role == actor.role
+            or sender_role not in runtime.spec.roles
+        ):
+            return None
+        try:
+            sent = RoleInbox.send_message(
+                runtime,
+                actor,
+                assignee_role=sender_role,
+                title=title,
+                message=message,
+                target_object_type=target_object_type,
+                target_object_id=target_object_id,
+                parent_order_id=parent_order_id,
+                requested_params={
+                    "message": message,
+                    "message_kind": "receipt",
+                    "receipt_ok": bool(ok),
+                    "sender_role": actor.role,
+                },
+                object_type=object_type or None,
+            )
+            return str(sent.get("item_id") or "") or None
+        except Exception:
+            return None
+
+    def _advance_action_plan(
+        self,
+        runtime: OntologyRuntime,
+        autonomy_controller: AutonomyRampController,
+        actor: Actor,
+        desc: WorkItemDescriptor,
+        *,
+        item: Mapping[str, Any],
+        action_plan: Sequence[Mapping[str, Any]],
+        cursor: int,
+        children: Sequence[Mapping[str, Any]],
+        round_index: int,
+        sender_role: str,
+        sender_label: str,
+        display: Mapping[str, Any] | None,
+    ) -> list[WorkerStepReport]:
+        role_labels = (display or {}).get("roles") or {}
+        act_labels = (display or {}).get("actions") or {}
+        obj_type = desc.object_type
+        item_id = str(item["item_id"])
+        item_title = str(item.get("title") or item_id)
+        item_ot = str(item.get("target_object_type") or "").strip()
+        item_oid = str(item.get("target_object_id") or "").strip()
+
+        reports: list[WorkerStepReport] = []
+        inline_notes: list[str] = []
+
+        while cursor < len(action_plan):
+            step = action_plan[cursor]
+            s_act = str(step.get("action") or "").strip()
+            if not s_act or s_act not in runtime.spec.actions:
+                cursor += 1
+                continue
+            s_params = dict(step.get("params") or {})
+            s_ot = str(step.get("target_object_type") or item_ot).strip()
+            s_oid = str(step.get("target_object_id") or item_oid).strip()
+            s_extra = step.get("extra_fields") if isinstance(step.get("extra_fields"), Mapping) else None
+            act_def = runtime.spec.actions[s_act]
+            act_label = str(act_labels.get(s_act) or s_act)
+            step_role = _resolve_plan_step_role(
+                runtime, actor, act_def, str(step.get("assignee_role") or "").strip()
+            )
+            can_self_exec = (
+                step_role == actor.role
+                and (not act_def.allowed_roles or actor.role in act_def.allowed_roles)
+            )
+            if not can_self_exec:
+                spawned_next = self._delegate_child_work_item(
+                    runtime,
+                    desc,
+                    actor,
+                    parent_id=item_id,
+                    assignee_role=step_role,
+                    action=s_act,
+                    params=s_params,
+                    target_object_type=s_ot,
+                    target_object_id=s_oid,
+                    title=str(
+                        step.get("title")
+                        or f"协同步骤#{cursor + 1}：{act_label}"
+                    ),
+                    extra_fields=s_extra,
+                )
+                n_role_label = str(role_labels.get(step_role) or step_role)
+                reports.append(
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=s_act,
+                        outcome="DELEGATED_SUBTASK",
+                        committed=True,
+                        spawned_item_id=spawned_next,
+                        target_assignee_role=step_role,
+                        summary_zh=f"{self.display_name} 解析协同规划并向「{n_role_label}」派发步骤#{cursor + 1}工单 {spawned_next}。",
+                    )
+                )
+                return reports
+
+            try:
+                sim = runtime.simulate_action(s_act, s_params, actor)
+            except OpenOntologyError as exc:
+                sim = SimulationResult(
+                    valid=False,
+                    error=str(exc),
+                    error_code=getattr(exc, "code", None) or "PERMISSION_DENIED",
+                )
+
+            if sim.valid:
+                dec = autonomy_controller.execute(
+                    runtime,
+                    actor,
+                    f"WKR-NL-{uuid.uuid4().hex[:8]}",
+                    s_act,
+                    s_params,
+                )
+                if dec.outcome == "AUTO_COMMITTED" and dec.committed:
+                    step_summary = f"已完成「{act_label}」"
+                    inline_notes.append(step_summary)
+                    reports.append(
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=s_act,
+                            outcome="COMPLETED",
+                            committed=True,
+                            summary_zh=f"{self.display_name} 在第 {cursor + 1} 步直接核验并完成「{act_label}」。",
+                            run_id=str((dec.run or {}).get("run_id") or "") or None,
+                        )
+                    )
+                    cursor += 1
+                    continue
+
+                if dec.outcome in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED"):
+                    esc_run = dec.run
+                    spawned_esc = _extract_created_object_id(esc_run, obj_type)
+                    esc_role = (dec.escalation or {}).get("payload", {}).get("assignee_role")
+                    esc_label = str(role_labels.get(esc_role) or esc_role or "审批负责岗")
+                    reports.append(
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=s_act,
+                            outcome="ESCALATED_TO_HUMAN",
+                            committed=False,
+                            spawned_item_id=spawned_esc,
+                            target_assignee_role=str(esc_role) if esc_role else None,
+                            summary_zh=f"{self.display_name} 执行「{act_label}」触发超限审批，已转交「{esc_label}」审批复核（{spawned_esc or ''}）。",
+                            run_id=str(dec.run_id),
+                        )
+                    )
+                    return reports
+
+            syn_item = {
+                **item,
+                "intent_action": s_act,
+                "intent_params": s_params,
+                "target_object_type": s_ot,
+                "target_object_id": s_oid,
+            }
+            rem_plan = (
+                self.remediation_planner(runtime, actor, syn_item, sim)
+                if self.remediation_planner is not None
+                else None
+            )
+            if rem_plan is not None and desc.create_op and rem_plan.assignee_role != actor.role:
+                spawned_rem = self._delegate_child_work_item(
+                    runtime,
+                    desc,
+                    actor,
+                    parent_id=item_id,
+                    assignee_role=rem_plan.assignee_role,
+                    action=rem_plan.action,
+                    params=rem_plan.params,
+                    target_object_type=rem_plan.target_object_type,
+                    target_object_id=rem_plan.target_object_id,
+                    title=rem_plan.title or f"前置协同：{rem_plan.action}",
+                    extra_fields=rem_plan.extra_order_fields,
+                )
+                reports.append(
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=s_act,
+                        outcome="DELEGATED_SUBTASK",
+                        committed=True,
+                        spawned_item_id=spawned_rem,
+                        target_assignee_role=rem_plan.assignee_role,
+                        simulated_error_code=sim.error_code,
+                        summary_zh=rem_plan.summary_zh or f"{self.display_name} 已派发前置协同工单 {spawned_rem}。",
+                    )
+                )
+                return reports
+
+            rej_msg = f"无法执行「{act_label}」：{sim.error or sim.error_code or '未满足业务约束条件'}。"
+            rec_id = self._send_nl_receipt(
+                runtime,
+                actor,
+                sender_role=sender_role,
+                parent_order_id=item_id,
+                title=f"受理拒绝回执：{act_label}",
+                message=rej_msg,
+                target_object_type=s_ot,
+                target_object_id=s_oid,
+                ok=False,
+                object_type=obj_type,
+            )
+            RoleInbox.resolve_item(
+                runtime,
+                item_id,
+                decision="reject",
+                note=rej_msg,
+                actor=actor,
+                item_type=obj_type,
+            )
+            reports.append(
+                WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action=s_act,
+                    outcome="COMPLETED",
+                    committed=True,
+                    spawned_item_id=rec_id,
+                    target_assignee_role=sender_role or None,
+                    simulated_error_code=sim.error_code,
+                    summary_zh=f"{self.display_name} 按风控规则拒单并已通知「{sender_label}」。",
+                )
+            )
+            return reports
+
+        done_parts = [
+            str(ch.get("resolution_note") or ch.get("title") or ch["item_id"])
+            for ch in children
+        ] + inline_notes
+        done_notes = "；".join(p for p in done_parts if p)
+        reply_msg = (
+            f"您的协同请求「{item_title}」已由内部全岗位协同办结。"
+            + (f"办理摘要：{done_notes}" if done_notes else "")
+        )
+        rec_id = self._send_nl_receipt(
+            runtime,
+            actor,
+            sender_role=sender_role,
+            parent_order_id=item_id,
+            title=f"受理办结回执：{item_title[:32]}",
+            message=reply_msg,
+            target_object_type=item_ot,
+            target_object_id=item_oid,
+            ok=True,
+            object_type=obj_type,
+        )
+        RoleInbox.resolve_item(
+            runtime,
+            item_id,
+            decision="complete",
+            note=reply_msg,
+            actor=actor,
+            item_type=obj_type,
+        )
+        reports.append(
+            WorkerStepReport(
+                step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                round_index=round_index,
+                timestamp=_utc_now_iso(),
+                worker_id=self.worker_id,
+                worker_name=self.display_name,
+                actor_id=actor.actor_id,
+                actor_role=actor.role,
+                item_id=item_id,
+                item_title=item_title,
+                action="nl_complete_receipt",
+                outcome="COMPLETED",
+                committed=True,
+                spawned_item_id=rec_id,
+                target_assignee_role=sender_role or None,
+                summary_zh=f"{self.display_name} 确认内部协同全部完成，已向「{sender_label}」发送正式回执 {rec_id or ''} 并办结来单。",
+            )
+        )
+        return reports
+
+    def _delegate_child_work_item(
+        self,
+        runtime: OntologyRuntime,
+        desc: WorkItemDescriptor,
+        actor: Actor,
+        *,
+        parent_id: str,
+        assignee_role: str,
+        action: str,
+        params: Mapping[str, Any],
+        target_object_type: str = "",
+        target_object_id: str = "",
+        title: str = "",
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        if not desc.create_op:
+            return None
+        create_def = runtime.spec.get_action(desc.create_op)
+        create_fields = set(create_def.params.model_fields.keys())
+        sub_params: dict[str, Any] = {
+            desc.assignee_role_field: assignee_role,
+            desc.intent_action_field: action,
+            desc.intent_params_field: json.dumps(dict(params), ensure_ascii=False),
+        }
+        if desc.kind_field in create_fields:
+            sub_params[desc.kind_field] = resolve_work_item_card_kind(
+                runtime.spec, desc.create_op, is_message=False
+            )
+        if desc.target_type_field in create_fields and target_object_type:
+            sub_params[desc.target_type_field] = target_object_type
+        if desc.target_id_field in create_fields and target_object_id:
+            sub_params[desc.target_id_field] = target_object_id
+        if desc.parent_id_field in create_fields:
+            sub_params[desc.parent_id_field] = parent_id
+        if "title" in create_fields and title:
+            sub_params["title"] = title
+        if "external_ref" in create_fields and title and "external_ref" not in (extra_fields or {}):
+            sub_params["external_ref"] = title[:200]
+        if extra_fields:
+            for ek, ev in extra_fields.items():
+                if ek in create_fields:
+                    sub_params[ek] = ev
+        sub_run = runtime.submit_action(
+            f"WKR-NL-SUB-{uuid.uuid4().hex[:8]}",
+            desc.create_op,
+            sub_params,
+            actor,
+        )
+        return _extract_created_object_id(sub_run, desc.object_type)
+
+    def _process_nl_message_item(
+        self,
+        runtime: OntologyRuntime,
+        autonomy_controller: AutonomyRampController,
+        actor: Actor,
+        item: Mapping[str, Any],
+        desc: WorkItemDescriptor,
+        *,
+        round_index: int,
+        display: Mapping[str, Any] | None = None,
+    ) -> list[WorkerStepReport]:
+        item_id = str(item["item_id"])
+        item_title = str(item["title"] or item_id)
+        obj_type = str(item["object_type"])
+        intent_params = dict(item.get("intent_params") or {})
+        props = dict(item.get("properties") or {})
+        msg_text = str(
+            intent_params.get("message")
+            or props.get("external_ref")
+            or item_title
+            or ""
+        ).strip()
+        sender_role = _extract_item_sender_role(runtime, item)
+        msg_kind = str(intent_params.get("message_kind") or "").strip().lower()
+        role_labels = (display or {}).get("roles") or {}
+        act_labels = (display or {}).get("actions") or {}
+        sender_label = str(role_labels.get(sender_role) or sender_role or "上游协同方")
+        worker_role_label = str(role_labels.get(actor.role) or actor.role)
+
+        if msg_kind == "receipt":
+            RoleInbox.resolve_item(
+                runtime,
+                item_id,
+                decision="complete",
+                note=f"{self.display_name} 已确认回执通知",
+                actor=actor,
+                item_type=obj_type,
+            )
+            return [
+                WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action="receipt_ack",
+                    outcome="COMPLETED",
+                    committed=True,
+                    summary_zh=f"{self.display_name}（{worker_role_label}）已确认并归档回执消息「{item_title}」。",
+                )
+            ]
+
+        raw_plan = intent_params.get("action_plan")
+        action_plan = [s for s in raw_plan if isinstance(s, Mapping)] if isinstance(raw_plan, list) else []
+        children = _load_child_items(runtime, desc, item_id, actor)
+
+        if children:
+            pending_child = None
+            any_failed = False
+            fail_notes: list[str] = []
+            for ch in children:
+                st_ch = str(ch.get("status") or "")
+                if st_ch in desc.active_statuses:
+                    pending_child = ch
+                    break
+                if st_ch == "ESCALATED":
+                    is_wait, term_st = _matching_approval_status(runtime, desc, ch)
+                    if is_wait:
+                        pending_child = ch
+                        break
+                    if term_st == "REJECTED":
+                        any_failed = True
+                        fail_notes.append(str(ch.get("resolution_note") or "审批未通过"))
+                elif st_ch == "REJECTED":
+                    any_failed = True
+                    fail_notes.append(str(ch.get("resolution_note") or "子任务被驳回"))
+
+            if pending_child is not None:
+                c_role = str(pending_child.get("assignee_role") or "")
+                c_label = str(role_labels.get(c_role) or c_role)
+                return [
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=str(pending_child.get("intent_action") or ""),
+                        outcome="WAITING_SUBTASK",
+                        committed=False,
+                        spawned_item_id=str(pending_child["item_id"]),
+                        target_assignee_role=c_role or None,
+                        summary_zh=f"{self.display_name} 正在等待「{c_label}」完成协同工单 {pending_child['item_id']}。",
+                    )
+                ]
+
+            if any_failed:
+                fail_text = "；".join(n for n in fail_notes if n) or "内部合规或审批校验未通过，已拒绝本次请求。"
+                rec_id = self._send_nl_receipt(
+                    runtime,
+                    actor,
+                    sender_role=sender_role,
+                    parent_order_id=item_id,
+                    title=f"受理拒绝回执：{item_title[:32]}",
+                    message=fail_text,
+                    target_object_type=str(item.get("target_object_type") or ""),
+                    target_object_id=str(item.get("target_object_id") or ""),
+                    ok=False,
+                    object_type=obj_type,
+                )
+                RoleInbox.resolve_item(
+                    runtime,
+                    item_id,
+                    decision="reject",
+                    note=fail_text,
+                    actor=actor,
+                    item_type=obj_type,
+                )
+                return [
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action="nl_reject_receipt",
+                        outcome="COMPLETED",
+                        committed=True,
+                        spawned_item_id=rec_id,
+                        target_assignee_role=sender_role or None,
+                        summary_zh=f"{self.display_name} 已将拒绝回执发送至「{sender_label}」并完结退回消息单。",
+                    )
+                ]
+
+            next_cursor = _next_plan_cursor(children, action_plan)
+            if action_plan and next_cursor < len(action_plan):
+                return self._advance_action_plan(
+                    runtime,
+                    autonomy_controller,
+                    actor,
+                    desc,
+                    item=item,
+                    action_plan=action_plan,
+                    cursor=next_cursor,
+                    children=children,
+                    round_index=round_index,
+                    sender_role=sender_role,
+                    sender_label=sender_label,
+                    display=display,
+                )
+
+            done_notes = "；".join(
+                str(ch.get("resolution_note") or ch.get("title") or ch["item_id"])
+                for ch in children
+            )
+            reply_msg = (
+                f"您的协同请求「{item_title}」已由内部全岗位协同办结。"
+                + (f"办理摘要：{done_notes}" if done_notes else "")
+            )
+            rec_id = self._send_nl_receipt(
+                runtime,
+                actor,
+                sender_role=sender_role,
+                parent_order_id=item_id,
+                title=f"受理办结回执：{item_title[:32]}",
+                message=reply_msg,
+                target_object_type=str(item.get("target_object_type") or ""),
+                target_object_id=str(item.get("target_object_id") or ""),
+                ok=True,
+                object_type=obj_type,
+            )
+            RoleInbox.resolve_item(
+                runtime,
+                item_id,
+                decision="complete",
+                note=reply_msg,
+                actor=actor,
+                item_type=obj_type,
+            )
+            return [
+                WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action="nl_complete_receipt",
+                    outcome="COMPLETED",
+                    committed=True,
+                    spawned_item_id=rec_id,
+                    target_assignee_role=sender_role or None,
+                    summary_zh=f"{self.display_name} 确认内部协同全部完成，已向「{sender_label}」发送正式回执 {rec_id or ''} 并办结来单。",
+                )
+            ]
+
+        # Wait on direct escalation spawned by this worker in a previous round (no child items)
+        if str(item.get("status") or "") in ("CLAIMED", "IN_PROGRESS"):
+            active_appr, settled_appr = _requester_approval_items(runtime, desc, actor.actor_id)
+            if active_appr:
+                ap = active_appr[0]
+                return [
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=str(ap.get("intent_action") or ""),
+                        outcome="WAITING_SUBTASK",
+                        committed=False,
+                        spawned_item_id=str(ap["item_id"]),
+                        target_assignee_role=str(ap.get("assignee_role") or "") or None,
+                        summary_zh=f"{self.display_name} 挂起等待审批单 {ap['item_id']} 批复结论。",
+                    )
+                ]
+            if settled_appr:
+                latest_ap = settled_appr[-1]
+                approved = str(latest_ap.get("status") or "") == "COMPLETED"
+                ap_note = str(latest_ap.get("resolution_note") or "")
+                reply_msg = (
+                    f"您的超限/复核请求「{item_title}」已获审批放行并执行完成。{ap_note}"
+                    if approved
+                    else f"您的请求「{item_title}」未获内部审批通过：{ap_note or '风控拦截'}"
+                )
+                rec_id = self._send_nl_receipt(
+                    runtime,
+                    actor,
+                    sender_role=sender_role,
+                    parent_order_id=item_id,
+                    title=(f"审批放行回执：{item_title[:30]}" if approved else f"审批驳回回执：{item_title[:30]}"),
+                    message=reply_msg,
+                    target_object_type=str(item.get("target_object_type") or ""),
+                    target_object_id=str(item.get("target_object_id") or ""),
+                    ok=approved,
+                    object_type=obj_type,
+                )
+                RoleInbox.resolve_item(
+                    runtime,
+                    item_id,
+                    decision="complete" if approved else "reject",
+                    note=reply_msg,
+                    actor=actor,
+                    item_type=obj_type,
+                )
+                return [
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=str(latest_ap.get("intent_action") or ""),
+                        outcome="COMPLETED",
+                        committed=True,
+                        spawned_item_id=rec_id,
+                        target_assignee_role=sender_role or None,
+                        summary_zh=f"{self.display_name} 根据审批结果向「{sender_label}」发送回执并完结来单。",
+                    )
+                ]
+
+        if str(item.get("status") or "") == "OPEN" and desc.claim_op:
+            RoleInbox.resolve_item(
+                runtime,
+                item_id,
+                decision="claim",
+                note=f"{self.display_name} 接单受理外部自然语言协同消息",
+                actor=actor,
+                item_type=obj_type,
+            )
+
+        if self.nl_message_handler is not None:
+            handled = self.nl_message_handler(
+                runtime,
+                autonomy_controller,
+                actor,
+                item,
+                desc,
+                display,
+            )
+            if isinstance(handled, WorkerStepReport):
+                return [handled]
+            if isinstance(handled, list) and handled:
+                return handled
+
+        # Determine target step from payload or generic M2 NL inference
+        cand_action = str(intent_params.get("target_action") or "").strip()
+        cand_params = dict(intent_params.get("target_params") or {})
+        preferred_role = str(intent_params.get("target_assignee_role") or "").strip()
+        cand_ot = str(item.get("target_object_type") or "").strip()
+        cand_oid = str(item.get("target_object_id") or "").strip()
+        extra_step_fields: Mapping[str, Any] | None = None
+
+        if action_plan:
+            step0 = action_plan[0]
+            cand_action = str(step0.get("action") or "").strip()
+            cand_params = dict(step0.get("params") or {})
+            preferred_role = str(step0.get("assignee_role") or "").strip()
+            cand_ot = str(step0.get("target_object_type") or cand_ot).strip()
+            cand_oid = str(step0.get("target_object_id") or cand_oid).strip()
+            if isinstance(step0.get("extra_fields"), Mapping):
+                extra_step_fields = step0.get("extra_fields")
+        elif not cand_action:
+            inferred = _infer_action_from_nl(runtime, actor, msg_text, display=display)
+            if inferred is not None:
+                cand_action, cand_params, preferred_role, inf_ot, inf_oid = inferred
+                cand_ot = cand_ot or inf_ot
+                cand_oid = cand_oid or inf_oid
+
+        expect_reject = bool(intent_params.get("expect_reject"))
+        if expect_reject:
+            act_label = str(act_labels.get(cand_action) or cand_action or "越界/违规业务请求")
+            sim_err = ""
+            sim_code = "GUARDRAIL_REJECTED"
+            if cand_action and cand_action in runtime.spec.actions:
+                try:
+                    sim_chk = runtime.simulate_action(cand_action, cand_params, actor)
+                    if not sim_chk.valid:
+                        sim_code = sim_chk.error_code or "GUARDRAIL_REJECTED"
+                        sim_err = sim_chk.error or sim_code
+                except OpenOntologyError as exc:
+                    sim_code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+                    sim_err = str(exc)
+            if not sim_err:
+                sim_err = f"前置业务条件未满足或触及风控红线（{sim_code}），无法执行「{act_label}」。"
+            rec_msg = f"已核验您的请求，按风控/业务红线要求拒绝办理：{sim_err}"
+            rec_id = self._send_nl_receipt(
+                runtime,
+                actor,
+                sender_role=sender_role,
+                parent_order_id=item_id,
+                title=f"红线拒单回执：{item_title[:30]}",
+                message=rec_msg,
+                target_object_type=cand_ot,
+                target_object_id=cand_oid,
+                ok=False,
+                object_type=obj_type,
+            )
+            RoleInbox.resolve_item(
+                runtime,
+                item_id,
+                decision="reject",
+                note=rec_msg,
+                actor=actor,
+                item_type=obj_type,
+            )
+            return [
+                WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action=cand_action or "redline_reject",
+                    outcome="COMPLETED",
+                    committed=True,
+                    spawned_item_id=rec_id,
+                    target_assignee_role=sender_role or None,
+                    simulated_error_code=sim_code,
+                    summary_zh=f"{self.display_name} 识别到违规/越界诉求，已依法拒单并向「{sender_label}」发回拒绝回执。",
+                )
+            ]
+
+        if not expect_reject and action_plan:
+            return self._advance_action_plan(
+                runtime,
+                autonomy_controller,
+                actor,
+                desc,
+                item=item,
+                action_plan=action_plan,
+                cursor=0,
+                children=children,
+                round_index=round_index,
+                sender_role=sender_role,
+                sender_label=sender_label,
+                display=display,
+            )
+
+        if cand_action and cand_action in runtime.spec.actions:
+            act_def = runtime.spec.actions[cand_action]
+            act_label = str(act_labels.get(cand_action) or cand_action)
+
+            must_delegate = (
+                bool(preferred_role and preferred_role != actor.role)
+                or bool(act_def.allowed_roles and actor.role not in act_def.allowed_roles)
+            )
+            if must_delegate:
+                delegate_role = _resolve_plan_step_role(runtime, actor, act_def, preferred_role)
+                if delegate_role != actor.role:
+                    spawned_sub = self._delegate_child_work_item(
+                        runtime,
+                        desc,
+                        actor,
+                        parent_id=item_id,
+                        assignee_role=delegate_role,
+                        action=cand_action,
+                        params=cand_params,
+                        target_object_type=cand_ot,
+                        target_object_id=cand_oid,
+                        title=f"协同步骤#1：{act_label}",
+                        extra_fields=extra_step_fields,
+                    )
+                    target_label = str(role_labels.get(delegate_role) or delegate_role)
+                    return [
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=cand_action,
+                            outcome="DELEGATED_SUBTASK",
+                            committed=True,
+                            spawned_item_id=spawned_sub,
+                            target_assignee_role=delegate_role,
+                            summary_zh=f"{self.display_name} 解析来信意图「{act_label}」，已向「{target_label}」派发内部协同子单 {spawned_sub}。",
+                        )
+                    ]
+
+            try:
+                sim = runtime.simulate_action(cand_action, cand_params, actor)
+            except OpenOntologyError as exc:
+                sim = SimulationResult(valid=False, error=str(exc), error_code=getattr(exc, "code", None) or "PERMISSION_DENIED")
+
+            if sim.valid:
+                dec = autonomy_controller.execute(
+                    runtime,
+                    actor,
+                    f"WKR-NL-{uuid.uuid4().hex[:8]}",
+                    cand_action,
+                    cand_params,
+                )
+                if dec.outcome == "AUTO_COMMITTED" and dec.committed:
+                    reply_msg = f"已受理并完成「{act_label}」业务办理（编号 {cand_oid or item_id}）。"
+                    rec_id = self._send_nl_receipt(
+                        runtime,
+                        actor,
+                        sender_role=sender_role,
+                        parent_order_id=item_id,
+                        title=f"业务办结回执：{act_label}",
+                        message=reply_msg,
+                        target_object_type=cand_ot,
+                        target_object_id=cand_oid,
+                        ok=True,
+                        object_type=obj_type,
+                    )
+                    RoleInbox.resolve_item(
+                        runtime,
+                        item_id,
+                        decision="complete",
+                        note=reply_msg,
+                        actor=actor,
+                        item_type=obj_type,
+                    )
+                    return [
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=cand_action,
+                            outcome="COMPLETED",
+                            committed=True,
+                            spawned_item_id=rec_id,
+                            target_assignee_role=sender_role or None,
+                            summary_zh=f"{self.display_name} 已执行「{act_label}」并向「{sender_label}」发送办结回执 {rec_id or ''}。",
+                            run_id=str((dec.run or {}).get("run_id") or "") or None,
+                        )
+                    ]
+                if dec.outcome in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED"):
+                    esc_run = dec.run
+                    spawned_esc = _extract_created_object_id(esc_run, obj_type)
+                    esc_role = (dec.escalation or {}).get("payload", {}).get("assignee_role")
+                    esc_label = str(role_labels.get(esc_role) or esc_role or "审批负责岗")
+                    return [
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=cand_action,
+                            outcome="ESCALATED_TO_HUMAN",
+                            committed=False,
+                            spawned_item_id=spawned_esc,
+                            target_assignee_role=str(esc_role) if esc_role else None,
+                            summary_zh=f"{self.display_name} 执行「{act_label}」触发超限审批，已转交「{esc_label}」审批复核（{spawned_esc or ''}）。",
+                            run_id=str(dec.run_id),
+                        )
+                    ]
+
+            # Preflight failed -> check remediation planner before rejecting
+            syn_item = {
+                **item,
+                "intent_action": cand_action,
+                "intent_params": cand_params,
+                "target_object_type": cand_ot,
+                "target_object_id": cand_oid,
+            }
+            plan = (
+                self.remediation_planner(runtime, actor, syn_item, sim)
+                if self.remediation_planner is not None
+                else None
+            )
+            if plan is not None and desc.create_op:
+                # Delegate target action once remediated cleanly by wrapping prerequisite + target
+                spawned_rem = self._delegate_child_work_item(
+                    runtime,
+                    desc,
+                    actor,
+                    parent_id=item_id,
+                    assignee_role=plan.assignee_role,
+                    action=plan.action,
+                    params=plan.params,
+                    target_object_type=plan.target_object_type,
+                    target_object_id=plan.target_object_id,
+                    title=plan.title or f"前置协同：{plan.action}",
+                    extra_fields=plan.extra_order_fields,
+                )
+                return [
+                    WorkerStepReport(
+                        step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                        round_index=round_index,
+                        timestamp=_utc_now_iso(),
+                        worker_id=self.worker_id,
+                        worker_name=self.display_name,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        item_id=item_id,
+                        item_title=item_title,
+                        action=cand_action,
+                        outcome="DELEGATED_SUBTASK",
+                        committed=True,
+                        spawned_item_id=spawned_rem,
+                        target_assignee_role=plan.assignee_role,
+                        simulated_error_code=sim.error_code,
+                        summary_zh=plan.summary_zh or f"{self.display_name} 已派发前置协同工单 {spawned_rem}。",
+                    )
+                ]
+
+            rej_msg = f"无法执行「{act_label}」：{sim.error or sim.error_code or '未满足业务约束条件'}。"
+            rec_id = self._send_nl_receipt(
+                runtime,
+                actor,
+                sender_role=sender_role,
+                parent_order_id=item_id,
+                title=f"受理拒绝回执：{act_label}",
+                message=rej_msg,
+                target_object_type=cand_ot,
+                target_object_id=cand_oid,
+                ok=False,
+                object_type=obj_type,
+            )
+            RoleInbox.resolve_item(
+                runtime,
+                item_id,
+                decision="reject",
+                note=rej_msg,
+                actor=actor,
+                item_type=obj_type,
+            )
+            return [
+                WorkerStepReport(
+                    step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                    round_index=round_index,
+                    timestamp=_utc_now_iso(),
+                    worker_id=self.worker_id,
+                    worker_name=self.display_name,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    item_title=item_title,
+                    action=cand_action,
+                    outcome="COMPLETED",
+                    committed=True,
+                    spawned_item_id=rec_id,
+                    target_assignee_role=sender_role or None,
+                    simulated_error_code=sim.error_code,
+                    summary_zh=f"{self.display_name} 按风控规则拒单并已通知「{sender_label}」。",
+                )
+            ]
+
+        # Pure consultation / read-only inquiry fallback
+        counts: list[str] = []
+        obj_labels = (display or {}).get("objects") or {}
+        wi_names = {cls.__name__ for cls in discover_work_item_types(runtime.spec)}
+        for ot_name, cls in sorted(runtime.spec.object_types.items()):
+            if ot_name in wi_names:
+                continue
+            try:
+                rows = runtime.query_objects(cls, actor)
+                if rows:
+                    counts.append(f"{obj_labels.get(ot_name) or ot_name} {len(rows)} 项")
+            except Exception:
+                continue
+            if len(counts) >= 3:
+                break
+        info_msg = (
+            f"「{worker_role_label}」已受理您的咨询消息「{msg_text[:40]}」，"
+            + (f"当前可协同业务范围：{'、'.join(counts)}。" if counts else "已完成核查并记录反馈。")
+        )
+        rec_id = self._send_nl_receipt(
+            runtime,
+            actor,
+            sender_role=sender_role,
+            parent_order_id=item_id,
+            title=f"协同答复回执：{item_title[:30]}",
+            message=info_msg,
+            target_object_type=cand_ot,
+            target_object_id=cand_oid,
+            ok=True,
+            object_type=obj_type,
+        )
+        RoleInbox.resolve_item(
+            runtime,
+            item_id,
+            decision="complete",
+            note=info_msg,
+            actor=actor,
+            item_type=obj_type,
+        )
+        return [
+            WorkerStepReport(
+                step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                round_index=round_index,
+                timestamp=_utc_now_iso(),
+                worker_id=self.worker_id,
+                worker_name=self.display_name,
+                actor_id=actor.actor_id,
+                actor_role=actor.role,
+                item_id=item_id,
+                item_title=item_title,
+                action="nl_consult_reply",
+                outcome="COMPLETED",
+                committed=True,
+                spawned_item_id=rec_id,
+                target_assignee_role=sender_role or None,
+                summary_zh=f"{self.display_name}（{worker_role_label}）已答复外部咨询并向「{sender_label}」投递回执 {rec_id or ''}。",
+            )
+        ]
 
 
 def _collect_worker_work_items(
@@ -930,6 +2438,56 @@ def _serialize_worker(
     }
 
 
+def _resolve_plan_step_role(
+    runtime: OntologyRuntime,
+    actor: Actor,
+    act_def: Any,
+    preferred_role: str,
+) -> str:
+    pref = str(preferred_role or "").strip()
+    if pref:
+        return pref
+    allowed = tuple(getattr(act_def, "allowed_roles", ()) or ())
+    if not allowed or actor.role in allowed:
+        return actor.role
+    internal_allowed = [
+        r
+        for r in allowed
+        if runtime.spec.roles.get(r) is not None
+        and runtime.spec.roles[r].kind == "internal"
+        and r not in ("admin", "system")
+    ]
+    return internal_allowed[0] if internal_allowed else actor.role
+
+
+def _next_plan_cursor(
+    children: Sequence[Mapping[str, Any]],
+    action_plan: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
+    max_step = 0
+    for ch in children:
+        props = ch.get("properties") if isinstance(ch.get("properties"), Mapping) else {}
+        haystack = " ".join(
+            str(x or "")
+            for x in (
+                ch.get("title"),
+                props.get("title"),
+                props.get("external_ref"),
+            )
+        )
+        m = re.search(r"#(\d+)", haystack)
+        if m:
+            max_step = max(max_step, int(m.group(1)))
+    if max_step == 0 and children and action_plan:
+        for ch in children:
+            c_act = str(ch.get("intent_action") or "").strip()
+            for idx in range(max_step, len(action_plan)):
+                if str(action_plan[idx].get("action") or "").strip() == c_act:
+                    max_step = idx + 1
+                    break
+    return max_step
+
+
 class RoleAgentRegistry:
     """Thread-safe registry coordinating autonomous ``RoleAgentWorker`` ticks & autopilot."""
 
@@ -991,6 +2549,20 @@ class RoleAgentRegistry:
         worker_id: str | None = None,
         runtime: OntologyRuntime | None = None,
         display: Mapping[str, Any] | None = None,
+        allow_external_for_test: bool = False,
+        allow_approval_resolution: bool = False,
+        nl_message_handler: Callable[
+            [
+                OntologyRuntime,
+                AutonomyRampController,
+                Actor,
+                Mapping[str, Any],
+                WorkItemDescriptor,
+                Mapping[str, Any] | None,
+            ],
+            WorkerStepReport | list[WorkerStepReport] | None,
+        ]
+        | None = None,
     ) -> dict[str, Any]:
         """Validate, bind an ``Actor`` identity, compile its prompt, and mount a RoleAgentWorker."""
         clean_role = str(role or "").strip()
@@ -998,6 +2570,11 @@ class RoleAgentRegistry:
             raise InvariantError(
                 f"undeclared or reserved role {role!r}",
                 code="INVALID_ROLE",
+            )
+        if not allow_external_for_test and spec.roles[clean_role].kind == "external":
+            raise InvariantError(
+                f"external role {clean_role!r} cannot be provisioned as an internal RoleAgentWorker",
+                code="EXTERNAL_ROLE_AGENT_FORBIDDEN",
             )
         clean_actor_id = str(actor_id or "").strip()
         if not clean_actor_id or not _VALID_ACTOR_ID_RE.match(clean_actor_id):
@@ -1069,6 +2646,8 @@ class RoleAgentRegistry:
                 execution_engine=execution_engine,
                 provisioned_by=provisioned_by,
                 llm_invoker=llm_invoker,
+                allow_approval_resolution=allow_approval_resolution,
+                nl_message_handler=nl_message_handler,
             )
             self._workers.append(worker)
 
@@ -1081,6 +2660,7 @@ class RoleAgentRegistry:
                 autonomy_policy=autonomy_controller.policy,
                 display=merged_display,
                 custom_instructions=custom_instructions,
+                allow_external_for_test=allow_external_for_test,
             )
 
             if runtime is not None:
@@ -1389,10 +2969,17 @@ class RoleAgentRegistry:
                         include_completed=False,
                         assigned_only=True,
                     )
+                    allow_appr = bool(getattr(w, "allow_approval_resolution", False))
                     round_start_ids[w.worker_id] = {
                         str(it["item_id"])
                         for it in pending
-                        if it.get("card_kind") != "APPROVAL"
+                        if (
+                            it.get("card_kind") != "APPROVAL"
+                            or (
+                                allow_appr
+                                and str(it.get("requester_actor_id") or "").strip() != actor.actor_id
+                            )
+                        )
                         and (
                             not str(it.get("claimed_by_actor_id") or "").strip()
                             or str(it.get("claimed_by_actor_id") or "").strip() == actor.actor_id

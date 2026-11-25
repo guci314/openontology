@@ -52,7 +52,13 @@ from open_ontology.org_authority import (
 )
 
 try:
-    from .std_core_ontology import STD_ROLES, build_std_core_blueprint, spec as std_core_spec
+    from .std_core_ontology import (
+        STD_EXTERNAL_ROLE_TARGETS,
+        STD_ROLES,
+        STD_WINDOW_ROLES,
+        build_std_core_blueprint,
+        spec as std_core_spec,
+    )
     from .std_crm_ontology import build_std_crm_blueprint, spec as std_crm_spec
     from .std_h2r_ontology import build_std_h2r_blueprint, spec as std_h2r_spec
     from .std_o2c_ontology import build_std_o2c_blueprint, spec as std_o2c_spec
@@ -60,7 +66,13 @@ try:
     from .std_p2p_ontology import build_std_p2p_blueprint, spec as std_p2p_spec
     from .std_r2r_ontology import build_std_r2r_blueprint, spec as std_r2r_spec
 except ImportError:  # pragma: no cover - script execution fallback
-    from examples.std_core_ontology import STD_ROLES, build_std_core_blueprint, spec as std_core_spec
+    from examples.std_core_ontology import (
+        STD_EXTERNAL_ROLE_TARGETS,
+        STD_ROLES,
+        STD_WINDOW_ROLES,
+        build_std_core_blueprint,
+        spec as std_core_spec,
+    )
     from examples.std_crm_ontology import build_std_crm_blueprint, spec as std_crm_spec
     from examples.std_h2r_ontology import build_std_h2r_blueprint, spec as std_h2r_spec
     from examples.std_o2c_ontology import build_std_o2c_blueprint, spec as std_o2c_spec
@@ -108,6 +120,8 @@ _DOMAIN_BP_BUILDERS: dict[str, Any] = {
 
 DEFAULT_ENTERPRISE_ROLE_RANK: dict[str, int] = {
     "system": 0,
+    "external_customer": 1,
+    "external_supplier": 1,
     "ai_agent": 5,
     "shopfloor": 10,
     "buyer": 10,
@@ -209,7 +223,13 @@ def build_enterprise_standard_spec(
     unified = OntologySpec(extends=parents)
     for role_name, role_desc in STD_ROLES:
         if role_name not in unified.roles:
-            unified.role(role_name, role_desc)
+            unified.role(
+                role_name,
+                role_desc,
+                kind="external" if role_name in STD_EXTERNAL_ROLE_TARGETS else "internal",
+                accepts_external=(role_name in STD_WINDOW_ROLES),
+                allowed_target_roles=STD_EXTERNAL_ROLE_TARGETS.get(role_name, ()),
+            )
     unified.update_display(
         {
             "ontologies": {

@@ -23,7 +23,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomy import AutonomyMode
 from .builder_workspace import BUILDER_LIVE_EDIT_DISABLED
-from .inbox import RoleInbox, discover_work_item_types, infer_work_item_descriptor
+from .inbox import (
+    RoleInbox,
+    assert_external_actor_boundary,
+    discover_work_item_types,
+    infer_work_item_descriptor,
+)
 from .spec import Actor, ObjectNotFoundError, OpenOntologyError, PermissionDeniedError
 from .sql_shell import OntologySqlShell
 
@@ -85,6 +90,9 @@ _CUSTOMER_ERROR_MAP: dict[str, str] = {
     "EMERGENCY_HALTED": "系统已开启全员一键急停（熔断保护），数字员工已暂停办理业务，请等待恢复后再试。",
     "REJECT_REASON_REQUIRED": "请填写驳回原因，您的反馈将用于改进数字员工业务规则。",
     "DISPATCH_ACTION_NOT_ALLOWED": "该派单入口仅允许下发预设任务或创建待办工单，不能直接跳过策略执行业务动作。",
+    "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN": "外部角色无权直接执行内部业务修改动作，请通过对外窗口收件箱发起协作申请。",
+    "EXTERNAL_TARGET_ROLE_FORBIDDEN": "外部协同消息仅允许投递给指定的对外前台窗口岗位，不能直接发送至内部后台岗位。",
+    "EXTERNAL_ROLE_AGENT_FORBIDDEN": "系统边界外部角色不支持招募为内部常驻数字员工。",
 }
 
 
@@ -970,6 +978,7 @@ def create_surfaces_router(service: Any) -> APIRouter:
                         dispatch_actor = actor
 
             rid = (payload.run_id or "").strip() or f"ORD-{uuid.uuid4().hex[:10].upper()}"
+            assert_external_actor_boundary(service.runtime.spec, dispatch_actor, act_name)
             run = service.runtime.submit_action(rid, act_name, act_params, dispatch_actor)
             service.notify_workers()
             order_id: str | None = None

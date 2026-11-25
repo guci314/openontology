@@ -702,6 +702,7 @@ _FORBIDDEN_IN_RUNTIME_MODULES: frozenset[str] = frozenset(
         "role_agent",
         "role_agent_chat",
         "fde_copilot",
+        "simulation_test",
         "psycopg",
         "psycopg2",
     }
@@ -878,6 +879,7 @@ def test_gate6_runtime_oblivious_to_design_time() -> None:
             "role_agent",
             "role_agent_chat",
             "fde_copilot",
+            "simulation_test",
         ]
     )
     probe_code = (

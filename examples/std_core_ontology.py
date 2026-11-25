@@ -35,7 +35,9 @@ except ImportError:
     )
 
 __all__ = [
+    "STD_EXTERNAL_ROLE_TARGETS",
     "STD_ROLES",
+    "STD_WINDOW_ROLES",
     "STD_WORK_CARD_OPENERS",
     "STD_WORK_CARD_RESOLVERS",
     "FulfillmentEventKind",
@@ -80,7 +82,18 @@ STD_ROLES: tuple[tuple[str, str], ...] = (
     ("hr_admin", "组织人事专员：负责部门架构维护、岗位管理与员工入转调离"),
     ("hr_director", "人力总监：负责越权授权审批、高阶岗位定编与组织权限治理"),
     ("system", "系统只读角色：用于内部诊断与不变量视图"),
+    ("external_customer", "外部客户：系统边界外往来客户方，仅通过销售与客服前台窗口发起协同消息"),
+    ("external_supplier", "外部供应商：系统边界外供应伙伴方，仅通过采购与仓储前台窗口发起协同消息"),
 )
+
+STD_WINDOW_ROLES: frozenset[str] = frozenset(
+    {"sales_rep", "support_agent", "buyer", "warehouse"}
+)
+
+STD_EXTERNAL_ROLE_TARGETS: dict[str, tuple[str, ...]] = {
+    "external_customer": ("sales_rep", "support_agent"),
+    "external_supplier": ("buyer", "warehouse"),
+}
 
 STD_WORK_CARD_OPENERS: tuple[str, ...] = (
     "ai_agent",
@@ -98,21 +111,32 @@ STD_WORK_CARD_OPENERS: tuple[str, ...] = (
     "plant_manager",
     "chief_accountant",
     "hr_admin",
+    "hr_director",
     "steward",
     "admin",
+    "external_customer",
+    "external_supplier",
 )
 
 STD_WORK_CARD_RESOLVERS: tuple[str, ...] = (
     "steward",
+    "sales_rep",
     "sales_manager",
+    "support_agent",
+    "buyer",
     "procurement_manager",
+    "finance",
     "finance_director",
+    "production_planner",
     "plant_manager",
     "chief_accountant",
     "hr_director",
     "warehouse",
     "ops",
+    "ai_agent",
     "admin",
+    "external_customer",
+    "external_supplier",
 )
 
 _TRADE_COMMITMENT_TRANSITIONS: dict[str, tuple[str, ...]] = {
@@ -132,7 +156,13 @@ _FULFILLMENT_EVENT_TRANSITIONS: dict[str, tuple[str, ...]] = {
 spec = OntologySpec(extends=(business_spec,))
 
 for _role_name, _role_desc in STD_ROLES:
-    spec.role(_role_name, _role_desc)
+    spec.role(
+        _role_name,
+        _role_desc,
+        kind="external" if _role_name in STD_EXTERNAL_ROLE_TARGETS else "internal",
+        accepts_external=(_role_name in STD_WINDOW_ROLES),
+        allowed_target_roles=STD_EXTERNAL_ROLE_TARGETS.get(_role_name, ()),
+    )
 
 
 @spec.object_type
@@ -235,6 +265,13 @@ spec.update_display(
     {
         "ontologies": {
             "std_core_ontology": "企业标准核心底座本体（REA五原语常识细腰）",
+        },
+        "roles": {
+            "external_customer": "外部客户",
+            "external_supplier": "外部供应商",
+        },
+        "statuses": {
+            "MESSAGE": "外部协同消息",
         },
         "objects": {
             "AccountingEntity": "法人核算主体",

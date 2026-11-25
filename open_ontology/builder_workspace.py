@@ -213,6 +213,9 @@ class AddRoleOp(BaseModel):
     name: str
     label_zh: str
     description: str = ""
+    kind: Literal["internal", "external"] = "internal"
+    accepts_external: bool = False
+    allowed_target_roles: list[str] = Field(default_factory=list)
 
 
 class SetFieldMaskingOp(BaseModel):
@@ -374,7 +377,15 @@ class BuilderWorkspace:
                     description=action_label_zh,
                     touched_object_types=(parsed.object_type,),
                 )(setter)
-                allowed_roles = tuple(spec_now.roles.keys()) if spec_now.roles else ()
+                allowed_roles = (
+                    tuple(
+                        r
+                        for r, rd in spec_now.roles.items()
+                        if rd.kind != "external"
+                    )
+                    if spec_now.roles
+                    else ()
+                )
                 ov.add_action(
                     action_name,
                     edit_function=action_name,
@@ -558,16 +569,44 @@ class BuilderWorkspace:
                 raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
             if not _SNAKE_IDENT_RE.match(rname) or keyword.iskeyword(rname):
                 raise InvariantError(f"invalid role name {parsed.name!r}", code="INVALID_PARAMETER")
+            if parsed.kind == "external" and parsed.accepts_external:
+                raise InvariantError(
+                    "external role cannot set accepts_external=True",
+                    code="INVALID_PARAMETER",
+                )
+            clean_targets = list(
+                dict.fromkeys(str(t).strip() for t in parsed.allowed_target_roles if str(t).strip())
+            )
+            if parsed.kind == "external":
+                for tgt in clean_targets:
+                    tdef = spec_now.roles.get(tgt)
+                    if tdef is None or tdef.kind != "internal" or not tdef.accepts_external:
+                        raise InvariantError(
+                            f"external role {rname!r} allowed_target_roles entry {tgt!r} must be an internal accepts_external=True role",
+                            code="EXTERNAL_TARGET_ROLE_FORBIDDEN",
+                        )
+            else:
+                clean_targets = []
             desc = parsed.description.strip() or label_zh
-            ov.add_role(rname, desc)
+            ov.add_role(
+                rname,
+                desc,
+                kind=parsed.kind,
+                accepts_external=bool(parsed.accepts_external),
+                allowed_target_roles=tuple(clean_targets),
+            )
             ov.update_display({"roles": {rname: label_zh}})
+            suffix = "（外部角色）" if parsed.kind == "external" else ("（对外窗口）" if parsed.accepts_external else "")
             return {
                 "op_id": f"OP-{prior_ops_count + 1:03d}",
                 "op": "add_role",
                 "name": rname,
                 "label_zh": label_zh,
                 "description": desc,
-                "summary": f"新增岗位角色「{label_zh}」（{rname}）",
+                "kind": parsed.kind,
+                "accepts_external": bool(parsed.accepts_external),
+                "allowed_target_roles": clean_targets,
+                "summary": f"新增岗位角色「{label_zh}」{suffix}（{rname}）",
             }
 
         if isinstance(parsed, SetFieldMaskingOp):
@@ -803,7 +842,9 @@ class BuilderWorkspace:
                     lines.append("    ov.add_action(")
                     lines.append(f"        {act_name!r},")
                     lines.append(f"        edit_function={act_name!r},")
-                    lines.append("        allowed_roles=tuple(ov._spec.roles.keys()),")
+                    lines.append(
+                        "        allowed_roles=tuple(r for r, rd in ov._spec.roles.items() if rd.kind != 'external'),"
+                    )
                     lines.append("        affects_source=False,")
                     lines.append(f"        description={act_label!r},")
                     lines.append(f"        touched_object_types=({ot_name!r},),")
@@ -867,7 +908,17 @@ class BuilderWorkspace:
                     "})"
                 )
             elif kind == "add_role":
-                lines.append(f"    ov.add_role({op['name']!r}, {op['description']!r})")
+                r_kind = str(op.get("kind") or "internal")
+                r_accepts = bool(op.get("accepts_external", False))
+                r_targets = tuple(op.get("allowed_target_roles") or ())
+                if r_kind == "internal" and not r_accepts and not r_targets:
+                    lines.append(f"    ov.add_role({op['name']!r}, {op['description']!r})")
+                else:
+                    lines.append(
+                        f"    ov.add_role({op['name']!r}, {op['description']!r}, "
+                        f"kind={r_kind!r}, accepts_external={r_accepts!r}, "
+                        f"allowed_target_roles={r_targets!r})"
+                    )
                 lines.append(f"    ov.update_display({{'roles': {{{op['name']!r}: {op['label_zh']!r}}}}})")
             elif kind == "set_field_masking":
                 ot_name = op["object_type"]

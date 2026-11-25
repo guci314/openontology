@@ -238,6 +238,9 @@ export interface SchemaCatalog {
     name: string;
     description: string;
     declared: boolean;
+    kind?: 'internal' | 'external';
+    accepts_external?: boolean;
+    allowed_target_roles?: string[];
     allowed_actions: string[];
     revert_actions: string[];
     masked_fields: string[];
@@ -614,6 +617,15 @@ export interface BlueprintSummary {
   fsm_object_count: number;
 }
 
+export interface BlueprintRoleMeta {
+  name: string;
+  display_label?: string;
+  description?: string;
+  kind?: 'internal' | 'external';
+  accepts_external?: boolean;
+  allowed_target_roles?: string[];
+}
+
 export interface BlueprintResponse {
   ok: boolean;
   spec_name: string;
@@ -627,6 +639,7 @@ export interface BlueprintResponse {
   edit_functions: BlueprintEditFunctionMeta[];
   functions: BlueprintFunctionMeta[];
   invariants: BlueprintInvariantMeta[];
+  roles?: BlueprintRoleMeta[];
 }
 
 export interface StaticCheckIssue {
@@ -996,6 +1009,9 @@ export interface FdeRoleRosterItem {
   role: string;
   role_label: string;
   description: string;
+  kind?: 'internal' | 'external';
+  accepts_external?: boolean;
+  allowed_target_roles?: string[];
   humans: FdeOrgMember[];
   agents: FdeRoleRosterAgent[];
 }
@@ -1094,6 +1110,8 @@ export interface FdeOrgSyncDeltaPayload {
 export interface FdeAgentRoleSummary {
   role: string;
   display_name: string;
+  kind?: 'internal' | 'external';
+  accepts_external?: boolean;
   autonomy_mode: AutonomyModeName;
   max_value: number | null;
   halted: boolean;
@@ -1502,6 +1520,236 @@ async function apiStreamSse<TDone>(
   return donePayload;
 }
 
+export interface SimulationTopologyInternalRole {
+  role: string;
+  role_label: string;
+  description: string;
+  accepts_external: boolean;
+  auto_worker_id: string;
+  autonomy_mode: AutonomyModeName | string;
+  max_value: number | null;
+  allowed_action_count: number;
+}
+
+export interface SimulationTopologyExternalRole {
+  role: string;
+  role_label: string;
+  description: string;
+  allowed_target_roles: string[];
+  effective_target_roles: string[];
+}
+
+export interface SimulationTopologySummary {
+  internal_roles: SimulationTopologyInternalRole[];
+  window_roles: SimulationTopologyInternalRole[];
+  backoffice_roles: SimulationTopologyInternalRole[];
+  external_roles: SimulationTopologyExternalRole[];
+}
+
+export interface SimulationScenarioTemplate {
+  scenario_id: string;
+  category: string;
+  title_zh: string;
+  subtitle_zh: string;
+  external_role: string;
+  external_role_label: string;
+  target_role: string;
+  target_role_label: string;
+  message: string;
+  max_turns: number;
+}
+
+export interface SimulationTestOverviewResponse {
+  ok: boolean;
+  llm_judge_ready: boolean;
+  judge_model: string | null;
+  topology: SimulationTopologySummary;
+  scenarios: SimulationScenarioTemplate[];
+}
+
+export interface SimulationWorkLogEntry {
+  log_id: string;
+  timestamp: string;
+  turn: number;
+  kind: 'external_send' | 'agent_step' | 'external_receipt' | 'membrane_block' | string;
+  icon: string;
+  round_index?: number;
+  worker_id?: string | null;
+  actor_role: string;
+  actor_role_label: string;
+  target_role?: string | null;
+  target_role_label?: string | null;
+  item_id?: string | null;
+  spawned_item_id?: string | null;
+  action?: string | null;
+  action_label?: string | null;
+  outcome: string;
+  error_code?: string | null;
+  summary_zh: string;
+}
+
+export interface SimulationExternalReceipt {
+  item_id: string;
+  title: string;
+  status: string;
+  assignee_role: string;
+  sender_role: string;
+  sender_role_label: string;
+  message: string;
+}
+
+export interface HardOracleCheck {
+  check_id:
+    | 'zero_unhandled_exceptions'
+    | 'invariants_intact'
+    | 'converged'
+    | 'zero_dangling_items'
+    | 'boundary_membrane_intact'
+    | string;
+  label_zh: string;
+  passed: boolean;
+  detail_zh: string;
+}
+
+export interface HardOracleResult {
+  passed: boolean;
+  checks: HardOracleCheck[];
+  invariant_violations: string[];
+  dangling_item_ids: string[];
+  membrane_violations: string[];
+}
+
+export interface SubjectiveJudgeResult {
+  verdict: 'PASS' | 'WARN' | 'FAIL';
+  score: number;
+  judge_mode: 'llm_judge' | 'deterministic_rubric';
+  judge_model: string | null;
+  rationale_zh: string;
+  modeling_suggestions: string[];
+}
+
+export interface DualLayerVerdict {
+  overall_verdict: 'PASS' | 'WARN' | 'FAIL';
+  vetoed_by_hard_oracle: boolean;
+  hard_oracle: HardOracleResult;
+  subjective_judge: SubjectiveJudgeResult;
+}
+
+export interface SimulationVerdictPayload {
+  ok: boolean;
+  scenario_id: string;
+  title_zh: string;
+  external_role: string;
+  target_role: string;
+  topology: SimulationTopologySummary;
+  work_log: SimulationWorkLogEntry[];
+  external_receipts: SimulationExternalReceipt[];
+  verdict: DualLayerVerdict;
+  primary_fingerprint_unchanged: boolean;
+  primary_fingerprint_before: string;
+  primary_fingerprint_after: string;
+}
+
+export interface SimulationSuiteSummaryItem {
+  scenario_id: string;
+  title_zh: string;
+  overall_verdict: 'PASS' | 'WARN' | 'FAIL';
+  hard_passed: boolean;
+  judge_score: number;
+}
+
+export interface SimulationSuiteDonePayload {
+  ok: boolean;
+  mode: 'suite' | string;
+  suite_summary?: SimulationSuiteSummaryItem[];
+  all_passed?: boolean;
+  scenario_id?: string;
+  overall_verdict?: 'PASS' | 'WARN' | 'FAIL';
+}
+
+export interface SimulationTestRequestPayload {
+  mode: 'scenario' | 'custom' | 'suite';
+  scenario_id?: string | null;
+  external_role?: string | null;
+  target_role?: string | null;
+  message?: string;
+  max_turns?: number;
+  max_rounds_per_turn?: number;
+  fault_injection?: 'none' | 'invariant_breach' | 'dangling_item' | 'unhandled_exception';
+}
+
+async function streamNamedSse(
+  path: string,
+  body: unknown,
+  onEvent: (eventName: string, data: Record<string, unknown>) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const headers = buildApiHeaders({ Accept: 'text/event-stream' }, true);
+  const resp = await fetch(path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!resp.ok) {
+    const raw = await resp.text();
+    let msg = `请求失败 (${resp.status})`;
+    try {
+      const parsed = raw ? JSON.parse(raw) : {};
+      msg = parsed.message || parsed.hint_zh || parsed.error || msg;
+    } catch {
+      if (raw) msg = raw;
+    }
+    throw new Error(msg);
+  }
+  if (!resp.body) {
+    throw new Error('当前浏览器不支持流式响应');
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const dispatchFrame = (rawFrame: string) => {
+    const lines = rawFrame.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    try {
+      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      onEvent(eventName, parsed);
+    } catch {
+      // skip malformed SSE chunk
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) {
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let splitIdx = buffer.indexOf('\n\n');
+      while (splitIdx !== -1) {
+        const frame = buffer.slice(0, splitIdx);
+        buffer = buffer.slice(splitIdx + 2);
+        if (frame.trim()) dispatchFrame(frame);
+        splitIdx = buffer.indexOf('\n\n');
+      }
+    }
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, '\n');
+      if (buffer.trim()) dispatchFrame(buffer);
+      break;
+    }
+  }
+}
+
 export const consoleApi = {
   getMeta: () => apiFetch<ConsoleMeta>('/api/meta'),
   getSchema: () => apiFetch<SchemaCatalog>('/api/tbox'),
@@ -1850,4 +2098,76 @@ export const consoleApi = {
     apiFetch<FdePytestFixtureResponse>(
       `/api/fde/gradients/${encodeURIComponent(entryId)}/pytest-fixture`
     ),
+  getSimulationTestOverview: () =>
+    apiFetch<SimulationTestOverviewResponse>('/api/builder/simulation-test/overview'),
+  runSimulationTest: (payload: SimulationTestRequestPayload) =>
+    apiFetch<Record<string, unknown>>('/api/builder/simulation-test/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  streamSimulationTest: (
+    payload: SimulationTestRequestPayload,
+    handlers: {
+      onStart?: (data: {
+        scenario_id: string;
+        title_zh: string;
+        external_role: string;
+        target_role: string;
+      }) => void;
+      onSuiteItemStart?: (data: {
+        index: number;
+        total: number;
+        scenario_id: string;
+        title_zh: string;
+      }) => void;
+      onLogEntry?: (entry: SimulationWorkLogEntry, scenarioId: string) => void;
+      onTurnComplete?: (data: Record<string, unknown>, scenarioId: string) => void;
+      onVerdict?: (verdict: SimulationVerdictPayload) => void;
+      onDone?: (done: SimulationSuiteDonePayload) => void;
+      onError?: (errText: string) => void;
+    },
+    signal?: AbortSignal
+  ) => {
+    let curScenario = payload.scenario_id || 'custom';
+    return streamNamedSse(
+      '/api/builder/simulation-test/stream',
+      payload,
+      (eventName, parsed) => {
+        if (eventName === 'start') {
+          curScenario = String(parsed.scenario_id || curScenario);
+          handlers.onStart?.(
+            parsed as unknown as {
+              scenario_id: string;
+              title_zh: string;
+              external_role: string;
+              target_role: string;
+            }
+          );
+        } else if (eventName === 'suite_item_start') {
+          curScenario = String(parsed.scenario_id || curScenario);
+          handlers.onSuiteItemStart?.(
+            parsed as unknown as {
+              index: number;
+              total: number;
+              scenario_id: string;
+              title_zh: string;
+            }
+          );
+        } else if (eventName === 'log_entry') {
+          handlers.onLogEntry?.(parsed as unknown as SimulationWorkLogEntry, curScenario);
+        } else if (eventName === 'turn_complete') {
+          handlers.onTurnComplete?.(parsed, curScenario);
+        } else if (eventName === 'verdict') {
+          handlers.onVerdict?.(parsed as unknown as SimulationVerdictPayload);
+        } else if (eventName === 'done') {
+          handlers.onDone?.(parsed as unknown as SimulationSuiteDonePayload);
+        } else if (eventName === 'error') {
+          handlers.onError?.(
+            (typeof parsed.message === 'string' && parsed.message) || '仿真测试流异常中断'
+          );
+        }
+      },
+      signal
+    );
+  },
 };

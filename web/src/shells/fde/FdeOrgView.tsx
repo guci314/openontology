@@ -253,27 +253,41 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
           </div>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
             {roleRoster.map((rr) => {
-              const noPersonnel = rr.humans.length === 0 && rr.agents.length === 0;
+              const isExternal = rr.kind === 'external';
+              const isWindow = Boolean(rr.accepts_external);
+              const noPersonnel = !isExternal && rr.humans.length === 0 && rr.agents.length === 0;
               return (
                 <div
                   key={rr.role}
                   data-testid={`fde-roster-role-${rr.role}`}
                   className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 text-xs ${
-                    noPersonnel
-                      ? 'border-amber-200 bg-amber-50/40'
-                      : 'border-slate-200/90 bg-slate-50/50'
+                    isExternal
+                      ? 'border-amber-200/90 bg-amber-50/25'
+                      : noPersonnel
+                        ? 'border-amber-200 bg-amber-50/40'
+                        : 'border-slate-200/90 bg-slate-50/50'
                   }`}
                 >
                   <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold text-slate-900">{rr.role_label}</span>
-                        <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                        <span className="font-mono text-[10px] text-slate-400">
                           {rr.role}
                         </span>
+                        {isExternal && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900 ring-1 ring-amber-200">
+                            外部角色
+                          </span>
+                        )}
+                        {isWindow && (
+                          <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-900 ring-1 ring-teal-200">
+                            对外窗口
+                          </span>
+                        )}
                       </div>
                       <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200">
-                        {rr.humans.length} 人 · {rr.agents.length} Agent
+                        {isExternal ? '边界协作方' : `${rr.humans.length} 人 · ${rr.agents.length} Agent`}
                       </span>
                     </div>
                     {rr.description && (
@@ -356,10 +370,20 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
                       </div>
                     ))}
 
-                    {noPersonnel && (
-                      <div className="rounded-lg border border-dashed border-amber-300 bg-white/70 px-2.5 py-1.5 text-[11px] text-amber-800">
-                        暂无人类成员与岗位 Agent 上岗
+                    {isExternal ? (
+                      <div className="rounded-lg border border-dashed border-amber-300 bg-amber-50/50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                        系统边界外部角色（仅通过对外窗口收件箱协同
+                        {rr.allowed_target_roles && rr.allowed_target_roles.length > 0
+                          ? `：${rr.allowed_target_roles.join(', ')}`
+                          : ''}
+                        ，无需内部定编）
                       </div>
+                    ) : (
+                      noPersonnel && (
+                        <div className="rounded-lg border border-dashed border-amber-300 bg-white/70 px-2.5 py-1.5 text-[11px] text-amber-800">
+                          暂无人类成员与岗位 Agent 上岗
+                        </div>
+                      )
                     )}
                   </div>
                 </div>
@@ -454,7 +478,7 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
                   className="rounded-lg border border-slate-200 bg-white px-2 py-1.5"
                 >
                   {schema.roles
-                    .filter((r) => r.name !== 'system')
+                    .filter((r) => r.name !== 'system' && r.kind !== 'external')
                     .map((r) => (
                       <option key={r.name} value={r.name}>
                         {r.name}

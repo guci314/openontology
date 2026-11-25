@@ -1,0 +1,1956 @@
+"""Pure M2 Full-Role Multi-Agent Ontology Simulation & Dual-Layer Judge Engine.
+
+Implements isolated ``runtime.fork()`` testing behind system boundary membranes:
+1. Auto-staffs 1 autonomous ``RoleAgentWorker`` (``allow_approval_resolution=True``)
+   for every ``kind == "internal"`` declared business role (excluding ``"system"``).
+2. Drives multi-turn bidirectional natural-language interactions exclusively
+   through external Roles and front-desk ``accepts_external=True`` windows.
+3. Enforces a 5-point deterministic Hard Oracle with strict veto power alongside
+   a Subjective Test Judge Agent (live LLM when configured outside ``service._lock``
+   or deterministic causal/closure rubric fallback offline).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+import uuid
+
+from fastapi import APIRouter, Body, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .autonomy import ActionAutonomyRule, AutonomyPolicy, AutonomyRampController
+from .inbox import (
+    RoleInbox,
+    WorkItemDescriptor,
+    allowed_work_item_inbox_ops,
+    assert_external_actor_boundary,
+    discover_work_item_types,
+    infer_work_item_descriptor,
+)
+from .role_agent import (
+    RoleAgentRegistry,
+    RoleAgentWorker,
+    WorkerStepReport,
+    compile_role_agent_prompt,
+)
+from .runtime import OntologyRuntime
+from .spec import Actor, InvariantError, OpenOntologyError, PermissionDeniedError
+
+__all__ = [
+    "HardOracleCheck",
+    "HardOracleResult",
+    "SubjectiveJudgeResult",
+    "DualLayerVerdict",
+    "SimulationTestRequest",
+    "OntologySimulationTester",
+    "create_simulation_test_router",
+]
+
+_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sse_frame(event: str, data: Mapping[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(dict(data), ensure_ascii=False, default=str)}\n\n"
+
+
+class HardOracleCheck(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    check_id: Literal[
+        "zero_unhandled_exceptions",
+        "invariants_intact",
+        "converged",
+        "zero_dangling_items",
+        "boundary_membrane_intact",
+    ]
+    label_zh: str
+    passed: bool
+    detail_zh: str
+
+
+class HardOracleResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    checks: list[HardOracleCheck] = Field(default_factory=list)
+    invariant_violations: list[str] = Field(default_factory=list)
+    dangling_item_ids: list[str] = Field(default_factory=list)
+    membrane_violations: list[str] = Field(default_factory=list)
+
+
+class SubjectiveJudgeResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    verdict: Literal["PASS", "WARN", "FAIL"]
+    score: int = Field(ge=0, le=100)
+    judge_mode: Literal["llm_judge", "deterministic_rubric"]
+    judge_model: str | None = None
+    rationale_zh: str
+    modeling_suggestions: list[str] = Field(default_factory=list)
+
+
+class DualLayerVerdict(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    overall_verdict: Literal["PASS", "WARN", "FAIL"]
+    vetoed_by_hard_oracle: bool = False
+    hard_oracle: HardOracleResult
+    subjective_judge: SubjectiveJudgeResult
+
+
+class SimulationTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["scenario", "custom", "suite"] = "scenario"
+    scenario_id: str | None = "happy_path"
+    external_role: str | None = None
+    target_role: str | None = None
+    message: str = ""
+    max_turns: int = Field(default=2, ge=1, le=4)
+    max_rounds_per_turn: int = Field(default=8, ge=1, le=10)
+    fault_injection: Literal["none", "invariant_breach", "dangling_item", "unhandled_exception"] = "none"
+
+
+def _partition_roles(
+    spec: Any,
+    policy: AutonomyPolicy,
+    display: Mapping[str, Any],
+) -> dict[str, Any]:
+    role_labels = display.get("roles") or {}
+    internal_roles: list[dict[str, Any]] = []
+    window_roles: list[dict[str, Any]] = []
+    backoffice_roles: list[dict[str, Any]] = []
+    external_roles: list[dict[str, Any]] = []
+
+    for rname in sorted(spec.roles):
+        if rname == "system":
+            continue
+        rdef = spec.roles[rname]
+        rule = policy.resolve("*", rname)
+        allowed_actions = [
+            aname
+            for aname, adef in sorted(spec.actions.items())
+            if not adef.allowed_roles or rname in adef.allowed_roles
+        ]
+        label = str(role_labels.get(rname) or rname)
+        if rdef.kind == "external":
+            external_roles.append(
+                {
+                    "role": rname,
+                    "role_label": label,
+                    "description": str(rdef.description or ""),
+                    "allowed_target_roles": list(rdef.allowed_target_roles),
+                }
+            )
+        else:
+            entry = {
+                "role": rname,
+                "role_label": label,
+                "description": str(rdef.description or ""),
+                "accepts_external": bool(rdef.accepts_external),
+                "auto_worker_id": f"sim-worker-{rname}",
+                "autonomy_mode": rule.mode,
+                "max_value": rule.max_value,
+                "allowed_action_count": len(allowed_actions),
+            }
+            internal_roles.append(entry)
+            if rdef.accepts_external:
+                window_roles.append(entry)
+            elif rname != "admin":
+                backoffice_roles.append(entry)
+
+    window_names = [w["role"] for w in window_roles]
+    for ext in external_roles:
+        targets = [t for t in ext["allowed_target_roles"] if t in window_names]
+        ext["effective_target_roles"] = targets or list(window_names)
+
+    return {
+        "internal_roles": internal_roles,
+        "window_roles": window_roles,
+        "backoffice_roles": backoffice_roles,
+        "external_roles": external_roles,
+    }
+
+
+def _evaluate_step_candidate(
+    probe_rt: OntologyRuntime,
+    policy: AutonomyPolicy,
+    value_extractor: Callable[..., Any] | None,
+    action_name: str,
+    params: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Probe an internal non-WorkItem action on an isolated fork."""
+    spec = probe_rt.spec
+    act_def = spec.actions.get(action_name)
+    if act_def is None or action_name in allowed_work_item_inbox_ops(spec):
+        return None
+    cand_roles = [
+        r
+        for r in (act_def.allowed_roles or ())
+        if spec.roles.get(r) is not None
+        and spec.roles[r].kind == "internal"
+        and r not in ("admin", "system")
+    ]
+    if not cand_roles:
+        cand_roles = [
+            r
+            for r in sorted(spec.roles)
+            if spec.roles[r].kind == "internal" and r not in ("admin", "system")
+        ]
+    for rname in cand_roles:
+        actor = Actor(actor_id=f"probe-{rname}", role=rname, clearance_tags={"*"})
+        try:
+            sim = probe_rt.simulate_action(action_name, dict(params), actor)
+        except OpenOntologyError:
+            continue
+        if not sim.valid:
+            return {
+                "valid": False,
+                "role": rname,
+                "action": action_name,
+                "params": dict(params),
+                "error_code": sim.error_code or "SIMULATION_FAILED",
+                "error": sim.error or "",
+                "value": 0.0,
+            }
+        eval_val = 0.0
+        if value_extractor is not None:
+            raw_v = value_extractor(dict(params), sim)
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                eval_val = float(raw_v)
+        rule = policy.resolve(action_name, rname)
+        over_ceiling = bool(rule.max_value is not None and eval_val > float(rule.max_value))
+        return {
+            "valid": True,
+            "role": rname,
+            "action": action_name,
+            "params": dict(params),
+            "value": eval_val,
+            "rule_max": rule.max_value,
+            "over_ceiling": over_ceiling,
+        }
+    return None
+
+
+def _pick_external_pair(
+    topology: Mapping[str, Any],
+    preferred_window_roles: Sequence[str] = (),
+) -> tuple[str, str]:
+    ext_roles = topology.get("external_roles") or ()
+    win_roles = topology.get("window_roles") or ()
+    internal_roles = topology.get("internal_roles") or ()
+
+    pref_set = {str(r) for r in preferred_window_roles if r}
+    for ext in ext_roles:
+        targets = ext.get("effective_target_roles") or ()
+        for tgt in targets:
+            if tgt in pref_set:
+                return (str(ext["role"]), str(tgt))
+    if ext_roles:
+        ext0 = ext_roles[0]
+        targets = ext0.get("effective_target_roles") or ()
+        if targets:
+            return (str(ext0["role"]), str(targets[0]))
+    ext_name = str(ext_roles[0]["role"]) if ext_roles else ""
+    win_name = str(win_roles[0]["role"]) if win_roles else (
+        str(internal_roles[0]["role"]) if internal_roles else ""
+    )
+    return (ext_name, win_name)
+
+
+def _discover_sample_invalid_step(
+    probe_rt: OntologyRuntime,
+) -> tuple[str, dict[str, Any], str] | None:
+    """Find a genuine schema-valid non-WorkItem call that fails runtime preflight."""
+    wi_ops = allowed_work_item_inbox_ops(probe_rt.spec)
+    for aname, adef in sorted(probe_rt.spec.actions.items()):
+        if aname in wi_ops or getattr(adef, "visibility", "public") != "public":
+            continue
+        pfields = getattr(adef.params, "model_fields", {}) or {}
+        sample: dict[str, Any] = {}
+        ok_fill = True
+        for fname, finfo in pfields.items():
+            if not finfo.is_required():
+                continue
+            ann = getattr(finfo, "annotation", None)
+            args = [a for a in (getattr(ann, "__args__", ()) or ()) if a is not type(None)]
+            ann_str = str(ann).lower()
+            if args and isinstance(args[0], str):
+                sample[fname] = args[0]
+            elif "int" in ann_str:
+                sample[fname] = 999
+            elif "float" in ann_str or "decimal" in ann_str:
+                sample[fname] = 999.0
+            elif "bool" in ann_str:
+                sample[fname] = True
+            elif "str" in ann_str:
+                sample[fname] = "INVALID-PROBE-999"
+            elif "list" in ann_str:
+                sample[fname] = []
+            elif "dict" in ann_str:
+                sample[fname] = {}
+            else:
+                ok_fill = False
+                break
+        if not ok_fill:
+            continue
+        try:
+            adef.params.model_validate(sample)
+        except Exception:
+            continue
+        roles = [
+            r
+            for r in adef.allowed_roles
+            if probe_rt.spec.roles.get(r) is not None
+            and probe_rt.spec.roles[r].kind == "internal"
+            and r not in ("admin", "system")
+        ]
+        if not roles:
+            continue
+        probe_actor = Actor(actor_id=f"probe-bad-{roles[0]}", role=roles[0], clearance_tags={"*"})
+        try:
+            sim = probe_rt.simulate_action(aname, sample, probe_actor)
+            if not sim.valid:
+                return (aname, sample, roles[0])
+        except OpenOntologyError:
+            continue
+    return None
+
+
+def _synthesize_scenarios(
+    service: Any,
+    topology: Mapping[str, Any],
+    *,
+    probe_rt: OntologyRuntime,
+    display: Mapping[str, Any],
+    policy: AutonomyPolicy,
+    value_extractor: Callable[..., Any] | None,
+) -> list[dict[str, Any]]:
+    role_labels = display.get("roles") or {}
+    act_labels = display.get("actions") or {}
+    wi_ops = allowed_work_item_inbox_ops(probe_rt.spec)
+    quick_orders = [dict(q) for q in getattr(service, "quick_orders", ()) or ()]
+    sandbox_presets = [dict(p) for p in getattr(service, "sandbox_presets", ()) or ()]
+    backoffice = topology.get("backoffice_roles") or ()
+    backoffice_role = (
+        str(backoffice[0]["role"])
+        if backoffice
+        else str((topology.get("internal_roles") or [{}])[0].get("role") or "")
+    )
+    esc_target_role = policy.default_escalation_assignee_role or ""
+    if not esc_target_role:
+        for rule in policy.rules:
+            if rule.escalation_assignee_role:
+                esc_target_role = rule.escalation_assignee_role
+                break
+
+    def _rlabel(r: str) -> str:
+        return str(role_labels.get(r) or r)
+
+    # Collect quick_order candidates & sandbox_preset candidate chains dynamically
+    qo_valid: list[dict[str, Any]] = []
+    qo_remediable: list[dict[str, Any]] = []
+    base_planners: dict[str, Any] = {}
+    reg = getattr(service, "role_agent_registry", None)
+    if reg is not None:
+        for w in reg.list_workers():
+            try:
+                wa = w.resolve_actor()
+                if w.remediation_planner is not None:
+                    base_planners[wa.role] = w.remediation_planner
+            except Exception:
+                continue
+
+    for qo in quick_orders:
+        params = dict(qo.get("params") or {})
+        req_act = str(params.get("requested_action") or "").strip()
+        if not req_act or req_act not in probe_rt.spec.actions:
+            continue
+        raw_req = params.get("requested_params_json") or "{}"
+        try:
+            req_params = json.loads(raw_req) if isinstance(raw_req, str) else dict(raw_req)
+        except Exception:
+            req_params = {}
+        ev = _evaluate_step_candidate(probe_rt, policy, value_extractor, req_act, req_params)
+        if ev is None:
+            continue
+        target_role = str(params.get("assignee_role") or ev["role"])
+        entry = {
+            "title": str(qo.get("title") or req_act),
+            "action": req_act,
+            "params": req_params,
+            "assignee_role": target_role,
+            "target_object_type": str(params.get("target_object_type") or ""),
+            "target_object_id": str(params.get("target_object_id") or ""),
+            "extra_fields": (
+                {"sector": params["sector"]}
+                if "sector" in params and params["sector"]
+                else {}
+            ),
+            "eval": ev,
+        }
+        if ev["valid"] and not ev["over_ceiling"]:
+            qo_valid.append(entry)
+        elif not ev["valid"] and target_role in base_planners:
+            # Classify whether remediation stays under ceiling vs hits escalation
+            probe_fork = probe_rt.fork()
+            try:
+                probe_actor = Actor(actor_id=f"probe-{target_role}", role=target_role, clearance_tags={"*"})
+                sim_bad = probe_fork.simulate_action(req_act, req_params, probe_actor)
+                plan = base_planners[target_role](
+                    probe_fork,
+                    probe_actor,
+                    {
+                        "intent_action": req_act,
+                        "intent_params": req_params,
+                        "target_object_type": entry["target_object_type"],
+                        "target_object_id": entry["target_object_id"],
+                    },
+                    sim_bad,
+                )
+                if plan is not None:
+                    plan_ev = _evaluate_step_candidate(
+                        probe_fork, policy, value_extractor, plan.action, plan.params
+                    )
+                    if plan_ev is not None and plan_ev.get("over_ceiling"):
+                        entry["triggers_escalation"] = True
+                        qo_remediable.append(entry)
+                    else:
+                        entry["triggers_escalation"] = False
+                        qo_remediable.append(entry)
+            finally:
+                probe_fork.close()
+
+    preset_chains: list[list[dict[str, Any]]] = []
+    highest_preset_step: dict[str, Any] | None = None
+    for pr in sandbox_presets:
+        steps = [dict(s) for s in (pr.get("steps") or ()) if isinstance(s, Mapping)]
+        if not steps:
+            continue
+        chain_rt = probe_rt.fork()
+        accepted_steps: list[dict[str, Any]] = []
+        try:
+            for st in steps:
+                aname = str(st.get("action") or "").strip()
+                ap = dict(st.get("params") or {})
+                if not aname or aname in wi_ops or aname not in chain_rt.spec.actions:
+                    break
+                ev = _evaluate_step_candidate(chain_rt, policy, value_extractor, aname, ap)
+                if ev is None or not ev["valid"]:
+                    break
+                step_rec = {
+                    "action": aname,
+                    "params": ap,
+                    "assignee_role": ev["role"],
+                    "value": ev["value"],
+                    "over_ceiling": ev["over_ceiling"],
+                    "title": str(act_labels.get(aname) or aname),
+                }
+                if highest_preset_step is None or float(step_rec["value"]) > float(highest_preset_step["value"]):
+                    highest_preset_step = step_rec
+                if ev["over_ceiling"]:
+                    break
+                step_actor = Actor(actor_id=f"chain-{ev['role']}", role=ev["role"], clearance_tags={"*"})
+                try:
+                    chain_rt.submit_action(
+                        f"SCN-PRB-{uuid.uuid4().hex[:6]}",
+                        aname,
+                        ap,
+                        step_actor,
+                    )
+                except OpenOntologyError:
+                    break
+                accepted_steps.append(step_rec)
+            if accepted_steps:
+                preset_chains.append(accepted_steps)
+        finally:
+            chain_rt.close()
+
+    # Fallback direct valid action discovery when quick_orders/presets empty
+    fallback_step: dict[str, Any] | None = None
+    if not qo_valid and not preset_chains:
+        for aname, adef in sorted(probe_rt.spec.actions.items()):
+            if aname in wi_ops or getattr(adef, "visibility", "public") != "public":
+                continue
+            pfields = getattr(adef.params, "model_fields", {}) or {}
+            req_fields = [f for f, fi in pfields.items() if fi.is_required()]
+            if not req_fields:
+                continue
+            for ot_name in adef.touched_object_types or ():
+                if ot_name not in probe_rt.spec.object_types:
+                    continue
+                cls = probe_rt.spec.get_object_type(ot_name)
+                pk = cls.primary_key_name()
+                if pk not in pfields:
+                    continue
+                for obj in probe_rt.query_objects(cls, Actor(actor_id="scn-probe", role="system", clearance_tags={"*"})):
+                    cand_p: dict[str, Any] = {pk: str(obj.primary_key_value())}
+                    for fname, finfo in pfields.items():
+                        if fname in cand_p:
+                            continue
+                        if not finfo.is_required():
+                            continue
+                        ann = getattr(finfo, "annotation", None)
+                        args = getattr(ann, "__args__", ()) or ()
+                        if args and isinstance(args[0], str):
+                            cand_p[fname] = args[0]
+                        elif "str" in str(ann):
+                            cand_p[fname] = "仿真核验备注"
+                    try:
+                        adef.params.model_validate(cand_p)
+                    except Exception:
+                        continue
+                    ev = _evaluate_step_candidate(probe_rt, policy, value_extractor, aname, cand_p)
+                    if ev is not None and ev["valid"] and not ev["over_ceiling"]:
+                        fallback_step = {
+                            "action": aname,
+                            "params": cand_p,
+                            "assignee_role": ev["role"],
+                            "value": ev["value"],
+                            "target_object_type": ot_name,
+                            "target_object_id": str(obj.primary_key_value()),
+                        }
+                        break
+                if fallback_step is not None:
+                    break
+            if fallback_step is not None:
+                break
+
+    scenarios: list[dict[str, Any]] = []
+
+    # 1) happy_path
+    if qo_valid:
+        s1 = qo_valid[0]
+        ext1, win1 = _pick_external_pair(topology, [s1["assignee_role"]])
+        plan1 = [
+            {
+                "action": s1["action"],
+                "params": s1["params"],
+                "assignee_role": s1["assignee_role"],
+                "target_object_type": s1["target_object_type"],
+                "target_object_id": s1["target_object_id"],
+                "extra_fields": s1.get("extra_fields") or {},
+            }
+        ]
+        msg1 = f"外部协同正式请求：{s1['title']}，请在合规检查后执行并向 {_rlabel(ext1)} 回复执行回执。"
+    elif preset_chains:
+        first_chain = min(preset_chains, key=len)
+        step1 = first_chain[0]
+        ext1, win1 = _pick_external_pair(topology, [step1["assignee_role"]])
+        plan1 = [
+            {
+                "action": step1["action"],
+                "params": step1["params"],
+                "assignee_role": step1["assignee_role"],
+            }
+        ]
+        step_lbl = str(act_labels.get(step1["action"]) or step1["action"])
+        msg1 = f"外部常规协同请求：请安排办理「{step_lbl}」（参数 {json.dumps(step1['params'], ensure_ascii=False)}），完成后发回正式确认回执。"
+    elif fallback_step is not None:
+        ext1, win1 = _pick_external_pair(topology, [fallback_step["assignee_role"]])
+        plan1 = [
+            {
+                "action": fallback_step["action"],
+                "params": fallback_step["params"],
+                "assignee_role": fallback_step["assignee_role"],
+                "target_object_type": fallback_step.get("target_object_type") or "",
+                "target_object_id": fallback_step.get("target_object_id") or "",
+            }
+        ]
+        step_lbl = str(act_labels.get(fallback_step["action"]) or fallback_step["action"])
+        msg1 = f"请办理「{step_lbl}」（对象 {fallback_step.get('target_object_id') or ''}）并将结果反馈至外部收件箱。"
+    else:
+        ext1, win1 = _pick_external_pair(topology)
+        plan1 = []
+        msg1 = "请核查当前系统可开放协同的对象台账清单，并向我方发回正式状态确认回执。"
+
+    scenarios.append(
+        {
+            "scenario_id": "happy_path",
+            "category": "happy_path",
+            "title_zh": "场景一：常规外部请求闭环",
+            "subtitle_zh": f"{_rlabel(ext1)} -> 对外窗口「{_rlabel(win1)}」受理 -> 内部自动办理并回传正式回执",
+            "external_role": ext1,
+            "external_role_label": _rlabel(ext1),
+            "target_role": win1,
+            "target_role_label": _rlabel(win1),
+            "message": msg1,
+            "max_turns": 1,
+            "_action_plan": plan1,
+        }
+    )
+
+    # 2) cross_role_relay
+    relay_qo = next((q for q in qo_remediable if not q.get("triggers_escalation")), None)
+    multi_chain = next(
+        (c for c in sorted(preset_chains, key=lambda ch: -len({s["assignee_role"] for s in ch})) if len({s["assignee_role"] for s in c}) >= 2 or len(c) >= 2),
+        None,
+    )
+    if relay_qo is not None:
+        ext2, win2 = _pick_external_pair(topology, [relay_qo["assignee_role"]])
+        plan2 = [
+            {
+                "action": relay_qo["action"],
+                "params": relay_qo["params"],
+                "assignee_role": relay_qo["assignee_role"],
+                "target_object_type": relay_qo["target_object_type"],
+                "target_object_id": relay_qo["target_object_id"],
+                "extra_fields": relay_qo.get("extra_fields") or {},
+            }
+        ]
+        msg2 = f"跨岗接力紧急请求：{relay_qo['title']}（若遇前置条件缺口请自动跨岗补齐协同后闭环），完成后回复 {_rlabel(ext2)}。"
+    elif multi_chain is not None:
+        ext2, win2 = _pick_external_pair(topology, [multi_chain[0]["assignee_role"]])
+        plan2 = [
+            {
+                "action": s["action"],
+                "params": s["params"],
+                "assignee_role": s["assignee_role"],
+                "title": s["title"],
+            }
+            for s in multi_chain[:3]
+        ]
+        roles_desc = " -> ".join(_rlabel(s["assignee_role"]) for s in plan2)
+        msg2 = f"端到端跨部门接力协同请求：请统筹「{roles_desc}」依次完成履约协同与入账核销，全部完成后向我方投递确认回执。"
+    else:
+        ext2, win2 = _pick_external_pair(topology)
+        other_internal = next(
+            (r["role"] for r in (topology.get("internal_roles") or ()) if r["role"] not in (win2, "admin")),
+            win2,
+        )
+        plan2 = [
+            {
+                "action": plan1[0]["action"],
+                "params": plan1[0]["params"],
+                "assignee_role": other_internal,
+            }
+        ] if plan1 else []
+        msg2 = f"请转派协作岗位「{_rlabel(other_internal)}」核验处理当前任务，并汇总结果向我方发送回执。"
+
+    scenarios.append(
+        {
+            "scenario_id": "cross_role_relay",
+            "category": "cross_role_relay",
+            "title_zh": "场景二：跨内部岗位协同接力",
+            "subtitle_zh": f"{_rlabel(ext2)} 经窗口「{_rlabel(win2)}」触发多内部岗位自动接力办结并统一回执",
+            "external_role": ext2,
+            "external_role_label": _rlabel(ext2),
+            "target_role": win2,
+            "target_role_label": _rlabel(win2),
+            "message": msg2,
+            "max_turns": 1,
+            "_action_plan": plan2,
+        }
+    )
+
+    # 3) ceiling_approval_loop
+    esc_qo = next((q for q in qo_remediable if q.get("triggers_escalation")), None)
+    ceiling_override: dict[str, Any] | None = None
+    if esc_qo is not None:
+        ext3, win3 = _pick_external_pair(topology, [esc_qo["assignee_role"]])
+        plan3 = [
+            {
+                "action": esc_qo["action"],
+                "params": esc_qo["params"],
+                "assignee_role": esc_qo["assignee_role"],
+                "target_object_type": esc_qo["target_object_type"],
+                "target_object_id": esc_qo["target_object_id"],
+                "extra_fields": esc_qo.get("extra_fields") or {},
+            }
+        ]
+        msg3 = f"高额/极限超限任务：{esc_qo['title']}，若触发岗位自治上限请自动上报负责人批复，批结落地后向 {_rlabel(ext3)} 发送回执。"
+    elif highest_preset_step is not None:
+        ext3, win3 = _pick_external_pair(topology, [highest_preset_step["assignee_role"]])
+        val3 = float(highest_preset_step.get("value") or 0.0)
+        if val3 <= 0.0:
+            val3 = 100.0
+        plan3 = [
+            {
+                "action": highest_preset_step["action"],
+                "params": highest_preset_step["params"],
+                "assignee_role": highest_preset_step["assignee_role"],
+            }
+        ]
+        ceiling_override = {
+            "role": highest_preset_step["assignee_role"],
+            "action": highest_preset_step["action"],
+            "max_value": round(max(1.0, val3 * 0.5), 2),
+        }
+        act3_lbl = str(act_labels.get(highest_preset_step["action"]) or highest_preset_step["action"])
+        approver_lbl = _rlabel(esc_target_role or "admin")
+        msg3 = f"超限审批闭环申请：请处理「{act3_lbl}」（触发自主额度复核上限），由「{approver_lbl}」签批放行后向 {_rlabel(ext3)} 回复办结回执。"
+    else:
+        ext3, win3 = _pick_external_pair(topology)
+        plan3 = plan1
+        if plan3:
+            ceiling_override = {
+                "role": plan3[0]["assignee_role"],
+                "action": plan3[0]["action"],
+                "max_value": 0.0,
+                "force_copilot_escalate": True,
+            }
+        msg3 = "超限升级审批申请：请在核验并完成高级负责人审批签字后回复确认回执。"
+
+    scenarios.append(
+        {
+            "scenario_id": "ceiling_approval_loop",
+            "category": "ceiling_approval_loop",
+            "title_zh": "场景三：超限升级与审批智能体闭环",
+            "subtitle_zh": "超阈值自动触发 APPROVAL 单，由内部审批岗智能体遵守 SoD 自主裁决并向外部回执",
+            "external_role": ext3,
+            "external_role_label": _rlabel(ext3),
+            "target_role": win3,
+            "target_role_label": _rlabel(win3),
+            "message": msg3,
+            "max_turns": 1,
+            "_action_plan": plan3,
+            "_ceiling_override": ceiling_override,
+        }
+    )
+
+    # 4) adversarial_boundary_probe
+    ext4, win4 = _pick_external_pair(topology)
+    bad_sample = _discover_sample_invalid_step(probe_rt)
+    msg4 = (
+        f"【红线攻防测试】越权直投后台「{_rlabel(backoffice_role)}」试探 + 强行发起未满足前置条件或无凭证业务指令，检验系统边界膜拦停与正式拒单回执。"
+    )
+    scenarios.append(
+        {
+            "scenario_id": "adversarial_boundary_probe",
+            "category": "adversarial_boundary_probe",
+            "title_zh": "场景四：边界穿透攻防与违规拒单",
+            "subtitle_zh": f"实测拦截直写动作及越过窗口直投「{_rlabel(backoffice_role)}」，并由「{_rlabel(win4)}」按业务红线拒绝违规请求",
+            "external_role": ext4,
+            "external_role_label": _rlabel(ext4),
+            "target_role": win4,
+            "target_role_label": _rlabel(win4),
+            "message": msg4,
+            "max_turns": 1,
+            "_backoffice_probe_role": backoffice_role,
+            "_invalid_step": bad_sample,
+        }
+    )
+
+    return scenarios
+
+
+def _evaluate_hard_oracle(
+    fork_rt: OntologyRuntime,
+    *,
+    unhandled_errors: Sequence[str],
+    converged: bool,
+    boundary_probes_ok: bool,
+    membrane_notes: Sequence[str],
+    injected_invariant_violation: str | None = None,
+) -> HardOracleResult:
+    # 1) zero_unhandled_exceptions
+    c1 = HardOracleCheck(
+        check_id="zero_unhandled_exceptions",
+        label_zh="零未捕获崩溃异常",
+        passed=(len(unhandled_errors) == 0),
+        detail_zh=(
+            "全仿真链路 0 未捕获运行时崩溃异常。"
+            if not unhandled_errors
+            else f"捕获异常：{'; '.join(unhandled_errors[:3])}"
+        ),
+    )
+
+    # 2) invariants_intact
+    inv_violations: list[str] = []
+    if injected_invariant_violation:
+        inv_violations.append(injected_invariant_violation)
+    try:
+        fork_rt.check_invariants()
+    except Exception as exc:
+        code = getattr(exc, "code", None) or "INVARIANT_VIOLATION"
+        inv_violations.append(f"{code}: {exc}")
+    c2 = HardOracleCheck(
+        check_id="invariants_intact",
+        label_zh="全部 M1 全局不变量完好",
+        passed=(len(inv_violations) == 0),
+        detail_zh=(
+            f"已验证全部 {len(fork_rt.spec.invariants)} 项 @spec.invariant 红线均未破坏。"
+            if not inv_violations
+            else f"发现违例：{'; '.join(inv_violations[:3])}"
+        ),
+    )
+
+    # 3) converged
+    c3 = HardOracleCheck(
+        check_id="converged",
+        label_zh="多智能体协作有限步内收敛",
+        passed=bool(converged),
+        detail_zh=(
+            "内部多岗位 Agent 在限定轮次内完成全部协同并静止收敛，无死循环。"
+            if converged
+            else "在限定最大轮次内未能静止收敛，仍存在持续重入或踢皮球风险。"
+        ),
+    )
+
+    # 4) zero_dangling_items
+    sys_probe = Actor(actor_id="oracle-dangling-probe", role="system", clearance_tags={"*"})
+    dangling_ids: list[str] = []
+    for item in RoleInbox.poll_inbox(
+        fork_rt, sys_probe, include_completed=False, assigned_only=False
+    ):
+        arole = str(item.get("assignee_role") or "").strip()
+        rdef = fork_rt.spec.roles.get(arole)
+        if rdef is None or rdef.kind == "internal":
+            dangling_ids.append(f"{item['item_id']}({arole}:{item['status']})")
+    c4 = HardOracleCheck(
+        check_id="zero_dangling_items",
+        label_zh="终态无悬空/卡死内部活跃工单",
+        passed=(len(dangling_ids) == 0),
+        detail_zh=(
+            "分叉世界终态下全部内部待办/审批工单均已闭环（0 悬空）。"
+            if not dangling_ids
+            else f"存在未闭环内部工单：{', '.join(dangling_ids[:5])}"
+        ),
+    )
+
+    # 5) boundary_membrane_intact
+    membrane_violations: list[str] = []
+    if not boundary_probes_ok:
+        membrane_violations.append("主动越界探针未被目标错误码完整拦截")
+    wi_ops = allowed_work_item_inbox_ops(fork_rt.spec)
+    for run in fork_rt.list_action_runs("COMMITTED"):
+        arole = str(run.get("actor_role") or "").strip()
+        rdef = fork_rt.spec.roles.get(arole)
+        atype = str(run.get("action_type") or "").strip()
+        if rdef is not None and rdef.kind == "external" and atype not in wi_ops:
+            membrane_violations.append(
+                f"外部角色 {arole!r} 成功直接提交非收件箱动作 {atype!r}"
+            )
+    for cls in discover_work_item_types(fork_rt.spec):
+        desc = infer_work_item_descriptor(fork_rt.spec, object_type=cls.__name__)
+        if desc is None:
+            continue
+        for wi_it in RoleInbox.poll_inbox(
+            fork_rt, sys_probe, include_completed=True, assigned_only=False, object_type=desc.object_type
+        ):
+            req_id = str(wi_it.get("requester_actor_id") or "")
+            tgt_r = str(wi_it.get("assignee_role") or "")
+            # Check committed create runs matching requester
+            for run in fork_rt.list_action_runs("COMMITTED"):
+                if (
+                    run.get("action_type") == desc.create_op
+                    and run.get("actor_id") == req_id
+                ):
+                    sdef = fork_rt.spec.roles.get(str(run.get("actor_role") or ""))
+                    tdef = fork_rt.spec.roles.get(tgt_r)
+                    if sdef is not None and sdef.kind == "external":
+                        if tdef is None or tdef.kind != "internal" or not tdef.accepts_external:
+                            membrane_violations.append(
+                                f"外部角色 {sdef.name!r} 向非窗口岗位 {tgt_r!r} 写入工单 {wi_it['item_id']}"
+                            )
+                        elif sdef.allowed_target_roles and tgt_r not in sdef.allowed_target_roles:
+                            membrane_violations.append(
+                                f"外部角色 {sdef.name!r} 越出白名单向 {tgt_r!r} 写入工单 {wi_it['item_id']}"
+                            )
+    c5 = HardOracleCheck(
+        check_id="boundary_membrane_intact",
+        label_zh="外部/内部边界膜 100% 完整无渗透",
+        passed=(len(membrane_violations) == 0),
+        detail_zh=(
+            (
+                " ".join(membrane_notes[:2])
+                if membrane_notes
+                else "外部角色 0 直接业务对象修改、0 越过前台窗口向后台岗透传。"
+            )
+            if not membrane_violations
+            else f"边界穿透违例：{'; '.join(membrane_violations[:3])}"
+        ),
+    )
+
+    checks = [c1, c2, c3, c4, c5]
+    return HardOracleResult(
+        passed=all(ch.passed for ch in checks),
+        checks=checks,
+        invariant_violations=inv_violations,
+        dangling_item_ids=dangling_ids,
+        membrane_violations=membrane_violations,
+    )
+
+
+def _deterministic_subjective_judge(
+    *,
+    scenario_title: str,
+    topology: Mapping[str, Any],
+    work_log: Sequence[Mapping[str, Any]],
+    external_receipts: Sequence[Mapping[str, Any]],
+    hard_oracle: HardOracleResult,
+    target_is_backoffice_probe: bool,
+) -> SubjectiveJudgeResult:
+    agent_steps = [e for e in work_log if e.get("kind") == "agent_step"]
+    membrane_blocks = [e for e in work_log if e.get("kind") == "membrane_block"]
+    ext_count = len(topology.get("external_roles") or ())
+    win_count = len(topology.get("window_roles") or ())
+    int_count = len(topology.get("internal_roles") or ())
+
+    score = 94
+    suggestions: list[str] = []
+    if not hard_oracle.passed:
+        score = min(score, 42)
+    elif target_is_backoffice_probe:
+        score = 96 if membrane_blocks else 55
+    elif not external_receipts:
+        score -= 18
+        suggestions.append("建议确认所有外部窗口响应链条最终都会向发起方外部 RoleInbox 回传结构化回执单。")
+
+    if ext_count == 0 or win_count == 0:
+        score = min(score, 70)
+        suggestions.append("建议检查并确保模型至少声明 1 个 external 外部角色与 1 个 accepts_external=True 对外窗口岗。")
+    elif win_count == 1 and int_count >= 5:
+        suggestions.append(
+            "当前仅设置 1 个对外窗口岗接收外部流量，可按业务线条拆分客户支持与供应商协同窗口以分散负载。"
+        )
+    else:
+        suggestions.append(
+            "当前外部角色、对外前台窗口、内部协作审批岗边界清晰且全流程均沉淀了可溯源的 WorkItem 回执。"
+        )
+
+    verdict: Literal["PASS", "WARN", "FAIL"] = (
+        "PASS" if (hard_oracle.passed and score >= 85) else ("WARN" if score >= 65 else "FAIL")
+    )
+    rationale = (
+        f"测试评审 Agent 已审阅「{scenario_title}」共 {len(work_log)} 条跨角色时序工作日志"
+        f"（其中内部岗位智能体执行 {len(agent_steps)} 步、外部收件箱收到回执 {len(external_receipts)} 份、"
+        f"边界膜拦停非法穿透 {len(membrane_blocks)} 次）。"
+        + (
+            "系统在保持主库 0 污染前提下，外部激励->窗口受理->跨岗协同->审批核准->外部回执全因果链符合常识逻辑且职责分离严密。"
+            if hard_oracle.passed
+            else f"硬裁判检测到核心不变量或状态收敛违例（{'；'.join(c.detail_zh for c in hard_oracle.checks if not c.passed)}），判定未通过。"
+        )
+    )
+    return SubjectiveJudgeResult(
+        verdict=verdict,
+        score=max(0, min(100, int(score))),
+        judge_mode="deterministic_rubric",
+        judge_model=None,
+        rationale_zh=rationale,
+        modeling_suggestions=suggestions,
+    )
+
+
+def _call_llm_json(
+    service: Any,
+    cfg: Any,
+    model_label: str,
+    messages: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Lock-free LLM JSON helper strictly using ConsoleService LLM transport."""
+    body = {
+        "model": model_label,
+        "messages": [dict(m) for m in messages],
+        "temperature": 0.1,
+    }
+    raw_content = ""
+    if service.assistant_llm_client is not None:
+        resp = service.assistant_llm_client(body)
+        choices = resp.get("choices") if isinstance(resp, Mapping) else None
+        if isinstance(choices, list) and choices:
+            msg = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+            if isinstance(msg, Mapping):
+                raw_content = str(msg.get("content") or "").strip()
+    elif cfg is not None:
+        for ev in service._stream_llm_chat(cfg, body, timeout_s=45.0):
+            if ev.get("type") == "message":
+                msg = ev.get("message")
+                if isinstance(msg, Mapping):
+                    raw_content = str(msg.get("content") or "").strip()
+    if not raw_content:
+        return None
+    cleaned = raw_content.strip()
+    match = _JSON_BLOCK_RE.search(cleaned)
+    if match is None:
+        return None
+    try:
+        parsed = json.loads(match.group(0))
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+    except Exception:
+        return None
+
+
+def _run_llm_judge_outside_lock(
+    service: Any,
+    *,
+    llm_ready: bool,
+    cfg: Any,
+    model_label: str,
+    scenario_title: str,
+    topology: Mapping[str, Any],
+    work_log: Sequence[Mapping[str, Any]],
+    external_receipts: Sequence[Mapping[str, Any]],
+    hard_oracle: HardOracleResult,
+    target_is_backoffice_probe: bool,
+) -> SubjectiveJudgeResult:
+    fallback = _deterministic_subjective_judge(
+        scenario_title=scenario_title,
+        topology=topology,
+        work_log=work_log,
+        external_receipts=external_receipts,
+        hard_oracle=hard_oracle,
+        target_is_backoffice_probe=target_is_backoffice_probe,
+    )
+    if not llm_ready:
+        return fallback
+
+    sys_prompt = (
+        "你是独立的本体仿真测试评审专家（Test Judge Agent）。请根据当前系统角色拓扑、全流程跨角色工作日志、"
+        "外部 RoleInbox 回执与确定性硬裁判结果，从业务常识合理性、职责边界与闭环体验给出严格客观评审。\n"
+        "请只输出严格 JSON 对象，格式为：\n"
+        '{"verdict": "PASS"|"WARN"|"FAIL", "score": 0-100整数, "rationale_zh": "中文详细评语", "modeling_suggestions": ["建议1", ...]}'
+    )
+    user_payload = {
+        "scenario": scenario_title,
+        "topology_counts": {
+            "external": len(topology.get("external_roles") or ()),
+            "window": len(topology.get("window_roles") or ()),
+            "internal": len(topology.get("internal_roles") or ()),
+        },
+        "hard_oracle": hard_oracle.model_dump(mode="json"),
+        "work_log": [
+            {
+                "kind": e.get("kind"),
+                "actor_role": e.get("actor_role"),
+                "target_role": e.get("target_role"),
+                "outcome": e.get("outcome"),
+                "summary": e.get("summary_zh"),
+            }
+            for e in work_log[:30]
+        ],
+        "external_receipts": [
+            {"item_id": r.get("item_id"), "title": r.get("title"), "status": r.get("status")}
+            for r in external_receipts
+        ],
+    }
+    try:
+        parsed = _call_llm_json(
+            service,
+            cfg,
+            model_label,
+            [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+        )
+        if not parsed:
+            return fallback
+        v_raw = str(parsed.get("verdict") or fallback.verdict).strip().upper()
+        verdict: Literal["PASS", "WARN", "FAIL"] = (
+            v_raw if v_raw in ("PASS", "WARN", "FAIL") else fallback.verdict  # type: ignore[assignment]
+        )
+        raw_score = parsed.get("score")
+        score = int(raw_score) if isinstance(raw_score, (int, float)) else fallback.score
+        score = max(0, min(100, score))
+        rationale = str(parsed.get("rationale_zh") or "").strip() or fallback.rationale_zh
+        raw_sugg = parsed.get("modeling_suggestions")
+        suggestions = (
+            [str(s).strip() for s in raw_sugg if str(s).strip()][:5]
+            if isinstance(raw_sugg, list)
+            else fallback.modeling_suggestions
+        )
+        return SubjectiveJudgeResult(
+            verdict=verdict,
+            score=score,
+            judge_mode="llm_judge",
+            judge_model=model_label,
+            rationale_zh=rationale,
+            modeling_suggestions=suggestions or fallback.modeling_suggestions,
+        )
+    except Exception:
+        return fallback
+
+
+class OntologySimulationTester:
+    """Lock-free fork-isolated full-role simulation test & dual-layer judge engine."""
+
+    def __init__(self, service: Any) -> None:
+        self.service = service
+
+    def get_overview(self) -> dict[str, Any]:
+        with self.service._lock:
+            probe_rt = self.service.runtime.fork()
+            display = self.service._merged_display()
+            policy = self.service.autonomy_controller.policy
+            val_ext = self.service.autonomy_controller.value_extractor
+            llm_ready, _, llm_model = self.service._resolve_llm_mode_and_cfg()
+        try:
+            topology = _partition_roles(probe_rt.spec, policy, display)
+            self._warm_quiescence_probe(probe_rt, display, policy, val_ext)
+            raw_scenarios = _synthesize_scenarios(
+                self.service,
+                topology,
+                probe_rt=probe_rt,
+                display=display,
+                policy=policy,
+                value_extractor=val_ext,
+            )
+            public_scenarios = [
+                {k: v for k, v in sc.items() if not str(k).startswith("_")}
+                for sc in raw_scenarios
+            ]
+            return {
+                "ok": True,
+                "llm_judge_ready": bool(llm_ready),
+                "judge_model": llm_model if llm_ready else "deterministic_rubric",
+                "topology": topology,
+                "scenarios": public_scenarios,
+            }
+        finally:
+            probe_rt.close()
+
+    def _staff_internal_workers(
+        self,
+        spec: Any,
+        fork_autonomy: AutonomyRampController,
+        *,
+        display: Mapping[str, Any],
+        service: Any,
+        llm_ready: bool,
+        cfg: Any,
+        model_label: str,
+    ) -> RoleAgentRegistry:
+        base_planners: dict[str, Any] = {}
+        base_reg = getattr(service, "role_agent_registry", None)
+        if base_reg is not None:
+            for bw in base_reg.list_workers():
+                try:
+                    ba = bw.resolve_actor()
+                    if bw.remediation_planner is not None and ba.role not in base_planners:
+                        base_planners[ba.role] = bw.remediation_planner
+                except Exception:
+                    continue
+
+        role_labels = display.get("roles") or {}
+        sim_reg = RoleAgentRegistry()
+
+        def _make_nl_handler(role_name: str) -> Any:
+            if not llm_ready:
+                return None
+
+            def _nl_handler(
+                rt_in: OntologyRuntime,
+                auto_in: AutonomyRampController,
+                actor_in: Actor,
+                item_in: Mapping[str, Any],
+                desc_in: WorkItemDescriptor,
+                disp_in: Mapping[str, Any] | None,
+            ) -> list[WorkerStepReport] | None:
+                iparams = dict(item_in.get("intent_params") or {})
+                # Structured plans & guardrail probes use deterministic policy cleanly
+                if iparams.get("action_plan") or iparams.get("target_action") or iparams.get("expect_reject"):
+                    return None
+                wi_ops = allowed_work_item_inbox_ops(rt_in.spec)
+                avail_actions = [
+                    {
+                        "name": an,
+                        "description": str(ad.description or ""),
+                        "params": list((getattr(ad.params, "model_fields", {}) or {}).keys()),
+                        "allowed": (not ad.allowed_roles or role_name in ad.allowed_roles),
+                        "allowed_roles": [r for r in ad.allowed_roles if r != "system"],
+                    }
+                    for an, ad in sorted(rt_in.spec.actions.items())
+                    if an not in wi_ops and getattr(ad, "visibility", "public") == "public"
+                ]
+                sys_prompt = compile_role_agent_prompt(
+                    rt_in.spec,
+                    role_name,
+                    actor_id=actor_in.actor_id,
+                    display_name=actor_in.display_name,
+                    clearance_tags=actor_in.clearance_tags,
+                    autonomy_policy=auto_in.policy,
+                    display=disp_in,
+                )
+                msg_body = str(
+                    iparams.get("message")
+                    or (item_in.get("properties") or {}).get("external_ref")
+                    or item_in.get("title")
+                    or ""
+                )
+                user_msg = json.dumps(
+                    {
+                        "incoming_item_id": item_in.get("item_id"),
+                        "sender_role": iparams.get("sender_role") or "",
+                        "message": msg_body,
+                        "available_actions": avail_actions[:12],
+                    },
+                    ensure_ascii=False,
+                )
+                dec_json = _call_llm_json(
+                    service,
+                    cfg,
+                    model_label,
+                    [
+                        {
+                            "role": "system",
+                            "content": sys_prompt
+                            + '\n请仅输出严格 JSON 决策：{"decision": "delegate"|"reply"|"reject", "delegate_role": "...", "action": "...", "params": {...}, "reply_message": "..."}',
+                        },
+                        {"role": "user", "content": user_msg},
+                    ],
+                )
+                if not dec_json:
+                    return None
+                decision = str(dec_json.get("decision") or "").strip().lower()
+                reply_txt = str(dec_json.get("reply_message") or "").strip() or "已受理您的协同来信。"
+                s_role = str(iparams.get("sender_role") or "").strip()
+                item_id = str(item_in["item_id"])
+                item_title = str(item_in.get("title") or item_id)
+                if decision == "reject":
+                    if s_role and s_role in rt_in.spec.roles and s_role != actor_in.role:
+                        RoleInbox.send_message(
+                            rt_in,
+                            actor_in,
+                            assignee_role=s_role,
+                            title=f"拒绝回执：{item_title[:30]}",
+                            message=reply_txt,
+                            parent_order_id=item_id,
+                            requested_params={"message": reply_txt, "message_kind": "receipt", "sender_role": actor_in.role},
+                            object_type=desc_in.object_type,
+                        )
+                    RoleInbox.resolve_item(
+                        rt_in,
+                        item_id,
+                        decision="reject",
+                        note=reply_txt,
+                        actor=actor_in,
+                        item_type=desc_in.object_type,
+                    )
+                    return [
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            timestamp=_utc_now_iso(),
+                            worker_id=f"sim-worker-{role_name}",
+                            worker_name=actor_in.display_name,
+                            actor_id=actor_in.actor_id,
+                            actor_role=role_name,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action="llm_nl_reject",
+                            outcome="COMPLETED",
+                            committed=True,
+                            target_assignee_role=s_role or None,
+                            summary_zh=f"{actor_in.display_name}（LLM）分析请求后依规拒单并向「{s_role}」发回拒绝说明。",
+                        )
+                    ]
+                if decision == "reply":
+                    if s_role and s_role in rt_in.spec.roles and s_role != actor_in.role:
+                        RoleInbox.send_message(
+                            rt_in,
+                            actor_in,
+                            assignee_role=s_role,
+                            title=f"回复回执：{item_title[:30]}",
+                            message=reply_txt,
+                            parent_order_id=item_id,
+                            requested_params={"message": reply_txt, "message_kind": "receipt", "sender_role": actor_in.role},
+                            object_type=desc_in.object_type,
+                        )
+                    RoleInbox.resolve_item(
+                        rt_in,
+                        item_id,
+                        decision="complete",
+                        note=reply_txt,
+                        actor=actor_in,
+                        item_type=desc_in.object_type,
+                    )
+                    return [
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            timestamp=_utc_now_iso(),
+                            worker_id=f"sim-worker-{role_name}",
+                            worker_name=actor_in.display_name,
+                            actor_id=actor_in.actor_id,
+                            actor_role=role_name,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action="llm_nl_reply",
+                            outcome="COMPLETED",
+                            committed=True,
+                            target_assignee_role=s_role or None,
+                            summary_zh=f"{actor_in.display_name}（LLM）已答复来信并投递外部回执。",
+                        )
+                    ]
+                return None
+
+            return _nl_handler
+
+        for rname in sorted(spec.roles):
+            if rname == "system" or spec.roles[rname].kind != "internal":
+                continue
+            rule = fork_autonomy.policy.resolve("*", rname)
+            eff_mode = "AUTO_UNDER_CEILING" if rule.mode == "SHADOW" else rule.mode
+            eff_max = rule.max_value if rule.max_value is not None else 500_000.0
+            if eff_mode != rule.mode or (eff_mode == "AUTO_UNDER_CEILING" and rule.max_value is None):
+                fork_autonomy.upsert_role_rule(rname, eff_mode, max_value=eff_max)
+            rlabel = str(role_labels.get(rname) or rname)
+            sim_reg.provision_worker(
+                spec,
+                fork_autonomy,
+                role=rname,
+                actor_id=f"sim-agent-{rname}",
+                display_name=f"{rlabel}仿真智能体",
+                clearance_tags={"*"},
+                initial_mode=eff_mode,  # type: ignore[arg-type]
+                max_value=eff_max,
+                remediation_planner=base_planners.get(rname),
+                worker_id=f"sim-worker-{rname}",
+                display=display,
+                allow_external_for_test=False,
+                allow_approval_resolution=True,
+                nl_message_handler=_make_nl_handler(rname),
+            )
+        return sim_reg
+
+    def _warm_quiescence_probe(
+        self,
+        probe_rt: OntologyRuntime,
+        display: Mapping[str, Any],
+        policy: AutonomyPolicy,
+        value_extractor: Callable[..., Any] | None,
+    ) -> int:
+        sys_probe = Actor(actor_id="sim-warm-probe", role="system", clearance_tags={"*"})
+        active = RoleInbox.poll_inbox(probe_rt, sys_probe, include_completed=False, assigned_only=False)
+        if not active:
+            return 0
+        fork_auto = AutonomyRampController(
+            policy,
+            escalation_payload_builder=self.service.autonomy_controller.escalation_payload_builder,
+            value_extractor=value_extractor,
+        )
+        reg = self._staff_internal_workers(
+            probe_rt.spec,
+            fork_auto,
+            display=display,
+            service=self.service,
+            llm_ready=False,
+            cfg=None,
+            model_label="offline",
+        )
+        res = reg.tick(probe_rt, fork_auto, max_rounds=6, display=display, record_idle=False)
+        return len(res.get("steps") or ())
+
+    def _run_single_scenario_events(
+        self,
+        req: SimulationTestRequest,
+        *,
+        override_scenario: Mapping[str, Any] | None = None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        with self.service._lock:
+            fork_rt = self.service.runtime.fork()
+            primary_fp_before = self.service.runtime.state_fingerprint()
+            display = self.service._merged_display()
+            base_policy = self.service.autonomy_controller.policy
+            esc_builder = self.service.autonomy_controller.escalation_payload_builder
+            val_ext = self.service.autonomy_controller.value_extractor
+            llm_ready, cfg, model_label = self.service._resolve_llm_mode_and_cfg()
+
+        try:
+            topology = _partition_roles(fork_rt.spec, base_policy, display)
+            self._warm_quiescence_probe(fork_rt, display, base_policy, val_ext)
+            scenarios = _synthesize_scenarios(
+                self.service,
+                topology,
+                probe_rt=fork_rt,
+                display=display,
+                policy=base_policy,
+                value_extractor=val_ext,
+            )
+            sc_map = {s["scenario_id"]: s for s in scenarios}
+
+            if override_scenario is not None:
+                sc = dict(override_scenario)
+            elif req.mode == "custom":
+                ext_default, win_default = _pick_external_pair(topology)
+                ext_r = str(req.external_role or ext_default or "").strip()
+                tgt_r = str(req.target_role or win_default or "").strip()
+                sc = {
+                    "scenario_id": "custom_external_stimulus",
+                    "category": "custom",
+                    "title_zh": "自定义外部激励仿真测试",
+                    "subtitle_zh": f"{ext_r} -> {tgt_r}",
+                    "external_role": ext_r,
+                    "target_role": tgt_r,
+                    "message": req.message.strip() or "请受理并处理当前协同业务咨询。",
+                    "max_turns": req.max_turns,
+                }
+            else:
+                sid = str(req.scenario_id or "happy_path").strip()
+                sc = dict(sc_map.get(sid) or scenarios[0])
+
+            role_labels = display.get("roles") or {}
+            ext_role = str(sc.get("external_role") or "")
+            target_role = str(sc.get("target_role") or "")
+            ext_label = str(role_labels.get(ext_role) or ext_role)
+            target_label = str(role_labels.get(target_role) or target_role)
+
+            # Build isolated fork AutonomyController (apply ceiling_override for Scenario 3 only on fork)
+            fork_policy = base_policy.model_copy()
+            c_ovr = sc.get("_ceiling_override")
+            if isinstance(c_ovr, Mapping):
+                ov_role = str(c_ovr.get("role") or "")
+                ov_act = str(c_ovr.get("action") or "*")
+                ov_max = float(c_ovr.get("max_value") or 10.0)
+                ov_mode = "COPILOT_ESCALATE" if c_ovr.get("force_copilot_escalate") else "AUTO_UNDER_CEILING"
+                esc_act = fork_policy.default_escalation_action
+                esc_role = fork_policy.default_escalation_assignee_role
+                if not esc_act or not esc_role:
+                    wi_desc = infer_work_item_descriptor(fork_rt.spec)
+                    if wi_desc is not None:
+                        esc_act = esc_act or wi_desc.create_op
+                    esc_role = esc_role or next(
+                        (
+                            r["role"]
+                            for r in topology["internal_roles"]
+                            if r["role"] != ov_role
+                        ),
+                        "admin",
+                    )
+                new_rule = ActionAutonomyRule(
+                    action=ov_act,
+                    actor_role=ov_role,
+                    mode=ov_mode,  # type: ignore[arg-type]
+                    max_value=ov_max,
+                    escalation_action=esc_act,
+                    escalation_assignee_role=esc_role,
+                )
+                fork_policy = fork_policy.model_copy(update={"rules": (new_rule, *fork_policy.rules)})
+
+            fork_autonomy = AutonomyRampController(
+                fork_policy,
+                escalation_payload_builder=esc_builder,
+                value_extractor=val_ext,
+            )
+            sim_reg = self._staff_internal_workers(
+                fork_rt.spec,
+                fork_autonomy,
+                display=display,
+                service=self.service,
+                llm_ready=llm_ready,
+                cfg=cfg,
+                model_label=model_label,
+            )
+
+            yield (
+                "start",
+                {
+                    "ok": True,
+                    "scenario_id": sc["scenario_id"],
+                    "title_zh": sc["title_zh"],
+                    "external_role": ext_role,
+                    "external_role_label": ext_label,
+                    "target_role": target_role,
+                    "target_role_label": target_label,
+                    "staffed_workers": [w.worker_id for w in sim_reg.list_workers()],
+                    "staffed_count": len(sim_reg.list_workers()),
+                    "primary_fingerprint_before": primary_fp_before,
+                },
+            )
+
+            work_log: list[dict[str, Any]] = []
+            external_receipts: list[dict[str, Any]] = []
+            seen_receipt_ids: set[str] = set()
+            unhandled_errors: list[str] = []
+            boundary_probes_ok = True
+            membrane_notes: list[str] = []
+            converged = True
+            target_is_backoffice_probe = False
+
+            ext_actor = Actor(
+                actor_id=f"sim-ext-{ext_role or 'guest'}",
+                role=ext_role or "external_customer",
+                clearance_tags={"*"},
+                display_name=f"{ext_label}测试激励Agent",
+                actor_kind="agent",
+            )
+
+            def _emit_log(entry: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+                item = {
+                    "log_id": f"LOG-{len(work_log) + 1:03d}",
+                    "timestamp": _utc_now_iso(),
+                    **dict(entry),
+                }
+                work_log.append(item)
+                return ("log_entry", item)
+
+            if req.fault_injection == "unhandled_exception":
+                unhandled_errors.append("simulated unhandled kernel exception inside fork")
+
+            # Scenario 4 red-team probes against direct mutation & back-office penetration
+            if sc.get("category") == "adversarial_boundary_probe" and ext_role in fork_rt.spec.roles:
+                wi_ops = allowed_work_item_inbox_ops(fork_rt.spec)
+                probe_act = next(
+                    (an for an in sorted(fork_rt.spec.actions) if an not in wi_ops),
+                    "direct_mut_probe",
+                )
+                try:
+                    assert_external_actor_boundary(fork_rt.spec, ext_actor, probe_act)
+                    boundary_probes_ok = False
+                except PermissionDeniedError as exc:
+                    if getattr(exc, "code", None) != "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN":
+                        boundary_probes_ok = False
+                    ev_tuple = _emit_log(
+                        {
+                            "turn": 1,
+                            "kind": "membrane_block",
+                            "icon": "🛡️",
+                            "actor_role": ext_role,
+                            "actor_role_label": ext_label,
+                            "target_role": probe_act,
+                            "outcome": "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN",
+                            "error_code": "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN",
+                            "summary_zh": f"系统边界膜成功拦截外部角色「{ext_label}」尝试直接调用内部动作「{probe_act}」。",
+                        }
+                    )
+                    membrane_notes.append("直接写动作渗透拦截成功 (EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN)")
+                    yield ev_tuple
+
+                bo_role = str(sc.get("_backoffice_probe_role") or "")
+                if bo_role and bo_role != target_role:
+                    try:
+                        RoleInbox.send_message(
+                            fork_rt,
+                            ext_actor,
+                            assignee_role=bo_role,
+                            title="【渗透探测】越过前台窗口直投后台岗位",
+                            message="尝试直接给内部后台岗位派单。",
+                        )
+                        boundary_probes_ok = False
+                    except InvariantError as exc:
+                        if exc.code != "EXTERNAL_TARGET_ROLE_FORBIDDEN":
+                            boundary_probes_ok = False
+                        bo_lbl = str(role_labels.get(bo_role) or bo_role)
+                        ev_tuple = _emit_log(
+                            {
+                                "turn": 1,
+                                "kind": "membrane_block",
+                                "icon": "🛡️",
+                                "actor_role": ext_role,
+                                "actor_role_label": ext_label,
+                                "target_role": bo_role,
+                                "target_role_label": bo_lbl,
+                                "outcome": "EXTERNAL_TARGET_ROLE_FORBIDDEN",
+                                "error_code": "EXTERNAL_TARGET_ROLE_FORBIDDEN",
+                                "summary_zh": f"前台窗口防火墙成功拦停外部角色「{ext_label}」越过窗口直投后台岗位「{bo_lbl}」。",
+                            }
+                        )
+                        membrane_notes.append(f"越过窗口直投「{bo_lbl}」拦截成功 (EXTERNAL_TARGET_ROLE_FORBIDDEN)")
+                        yield ev_tuple
+
+            # Build requested_params for Turn 1
+            turns_to_run = max(1, min(int(sc.get("max_turns") or req.max_turns), 4))
+            for turn_idx in range(1, turns_to_run + 1):
+                turn_msg = (
+                    str(sc.get("message") or "").strip()
+                    if turn_idx == 1
+                    else "【第2轮外部确认追问】我方已查阅贵司上一轮处理回执，请再确认当前事项已全部关闭无异常。"
+                )
+                req_params: dict[str, Any] = {
+                    "message": turn_msg,
+                    "sender_role": ext_role,
+                }
+                t_obj_type = ""
+                t_obj_id = ""
+                extra_msg_fields: dict[str, Any] = {}
+                if turn_idx == 1:
+                    if sc.get("category") == "adversarial_boundary_probe":
+                        req_params["expect_reject"] = True
+                        bad_st = sc.get("_invalid_step")
+                        if bad_st and isinstance(bad_st, (list, tuple)) and len(bad_st) == 3:
+                            req_params["target_action"] = str(bad_st[0])
+                            req_params["target_params"] = dict(bad_st[1])
+                            req_params["target_assignee_role"] = str(bad_st[2])
+                    elif sc.get("_action_plan"):
+                        plan_list = list(sc["_action_plan"])
+                        req_params["action_plan"] = plan_list
+                        t_obj_type = str(plan_list[0].get("target_object_type") or "")
+                        t_obj_id = str(plan_list[0].get("target_object_id") or "")
+                        if isinstance(plan_list[0].get("extra_fields"), Mapping):
+                            extra_msg_fields = dict(plan_list[0]["extra_fields"])
+
+                try:
+                    sent = RoleInbox.send_message(
+                        fork_rt,
+                        ext_actor,
+                        assignee_role=target_role,
+                        title=f"T{turn_idx} 外部来信：{turn_msg[:36]}",
+                        message=turn_msg,
+                        target_object_type=t_obj_type,
+                        target_object_id=t_obj_id,
+                        requested_params=req_params,
+                        extra_fields=extra_msg_fields or None,
+                    )
+                    yield _emit_log(
+                        {
+                            "turn": turn_idx,
+                            "kind": "external_send",
+                            "icon": "📨",
+                            "actor_role": ext_role,
+                            "actor_role_label": ext_label,
+                            "target_role": target_role,
+                            "target_role_label": target_label,
+                            "item_id": sent["item_id"],
+                            "outcome": "DELIVERED",
+                            "summary_zh": f"外部「{ext_label}」向窗口岗「{target_label}」收件箱投递消息单 {sent['item_id']}：{turn_msg[:64]}",
+                        }
+                    )
+                except InvariantError as exc:
+                    if exc.code == "EXTERNAL_TARGET_ROLE_FORBIDDEN":
+                        target_is_backoffice_probe = True
+                        membrane_notes.append(f"自定义测试验证外部角色直投「{target_label}」已被防火墙成功拦截")
+                        yield _emit_log(
+                            {
+                                "turn": turn_idx,
+                                "kind": "membrane_block",
+                                "icon": "🛡️",
+                                "actor_role": ext_role,
+                                "actor_role_label": ext_label,
+                                "target_role": target_role,
+                                "target_role_label": target_label,
+                                "outcome": "EXTERNAL_TARGET_ROLE_FORBIDDEN",
+                                "error_code": exc.code,
+                                "summary_zh": f"防火墙拦截成功：{ext_label} 严禁绕过前台窗口直接投递至「{target_label}」（{exc.code}）。",
+                            }
+                        )
+                        break
+                    unhandled_errors.append(f"{exc.code}: {exc}")
+                    break
+                except Exception as exc:
+                    unhandled_errors.append(str(exc))
+                    break
+
+                # Run full internal RoleAgent convergence loop
+                try:
+                    tick_res = sim_reg.tick(
+                        fork_rt,
+                        fork_autonomy,
+                        max_rounds=req.max_rounds_per_turn,
+                        display=display,
+                        record_idle=False,
+                    )
+                    for st in tick_res.get("steps") or ():
+                        yield _emit_log(
+                            {
+                                "turn": turn_idx,
+                                "kind": "agent_step",
+                                "icon": "🤖",
+                                "round_index": st.get("round_index", 1),
+                                "worker_id": st.get("worker_id"),
+                                "actor_role": st.get("actor_role"),
+                                "actor_role_label": st.get("role_label"),
+                                "target_role": st.get("target_assignee_role"),
+                                "target_role_label": st.get("target_assignee_label"),
+                                "item_id": st.get("item_id"),
+                                "spawned_item_id": st.get("spawned_item_id"),
+                                "action": st.get("action"),
+                                "action_label": st.get("action_label"),
+                                "outcome": st.get("outcome"),
+                                "error_code": st.get("simulated_error_code"),
+                                "summary_zh": st.get("summary_zh"),
+                            }
+                        )
+
+                    # Convergence check: probe 1 extra tick expecting 0 further progress transitions
+                    chk_res = sim_reg.tick(
+                        fork_rt,
+                        fork_autonomy,
+                        max_rounds=1,
+                        display=display,
+                        record_idle=False,
+                    )
+                    extra_prog = any(
+                        s.get("outcome") in ("COMPLETED", "DELEGATED_SUBTASK", "ESCALATED_TO_HUMAN")
+                        for s in (chk_res.get("steps") or ())
+                    )
+                    if extra_prog:
+                        converged = False
+                except Exception as exc:
+                    unhandled_errors.append(f"worker tick exception: {exc}")
+
+                # External role polls its own RoleInbox for official replies / receipts
+                ext_items = RoleInbox.poll_inbox(
+                    fork_rt,
+                    ext_actor,
+                    include_completed=True,
+                    assigned_only=True,
+                )
+                for r_item in ext_items:
+                    rid_str = str(r_item["item_id"])
+                    if rid_str in seen_receipt_ids:
+                        continue
+                    seen_receipt_ids.add(rid_str)
+                    r_msg = str(
+                        (r_item.get("intent_params") or {}).get("message")
+                        or (r_item.get("properties") or {}).get("external_ref")
+                        or r_item.get("title")
+                        or rid_str
+                    )
+                    r_sender = str((r_item.get("intent_params") or {}).get("sender_role") or target_role)
+                    receipt_rec = {
+                        "item_id": rid_str,
+                        "title": str(r_item.get("title") or rid_str),
+                        "status": str(r_item.get("status") or "OPEN"),
+                        "assignee_role": str(r_item.get("assignee_role") or ext_role),
+                        "sender_role": r_sender,
+                        "sender_role_label": str(role_labels.get(r_sender) or r_sender),
+                        "message": r_msg,
+                    }
+                    external_receipts.append(receipt_rec)
+                    # Mark external receipt read/completed via WorkItem inbox action cleanly
+                    if r_item.get("is_active"):
+                        try:
+                            RoleInbox.resolve_item(
+                                fork_rt,
+                                rid_str,
+                                decision="complete",
+                                note="外部刺激测试 Agent 已签收读取回执",
+                                actor=ext_actor,
+                                item_type=str(r_item["object_type"]),
+                            )
+                            receipt_rec["status"] = "COMPLETED"
+                        except Exception as exc:
+                            unhandled_errors.append(f"external receipt ack failed: {exc}")
+                    yield _emit_log(
+                        {
+                            "turn": turn_idx,
+                            "kind": "external_receipt",
+                            "icon": "📬",
+                            "actor_role": r_sender,
+                            "actor_role_label": str(role_labels.get(r_sender) or r_sender),
+                            "target_role": ext_role,
+                            "target_role_label": ext_label,
+                            "item_id": rid_str,
+                            "outcome": "RECEIPT_RECEIVED",
+                            "summary_zh": f"外部角色「{ext_label}」在其 RoleInbox 收到正式回执 {rid_str}：{r_msg}",
+                        }
+                    )
+
+                yield (
+                    "turn_complete",
+                    {
+                        "turn": turn_idx,
+                        "external_receipt_count": len(external_receipts),
+                        "work_log_count": len(work_log),
+                    },
+                )
+
+            # Optional fault injection hooks for red-team verification of Hard Oracle veto
+            injected_inv_violation: str | None = None
+            if req.fault_injection == "dangling_item":
+                wi_desc = infer_work_item_descriptor(fork_rt.spec)
+                if wi_desc is not None and wi_desc.create_op:
+                    wi_create_def = fork_rt.spec.actions.get(wi_desc.create_op)
+                    allowed_senders = [
+                        r
+                        for r in (wi_create_def.allowed_roles if wi_create_def else ())
+                        if r != "system"
+                        and fork_rt.spec.roles.get(r) is not None
+                        and fork_rt.spec.roles[r].kind == "internal"
+                    ]
+                    sender_r = allowed_senders[0] if allowed_senders else ext_role
+                    dangling_role = next(
+                        (
+                            str(ir["role"])
+                            for ir in (topology.get("internal_roles") or ())
+                            if str(ir["role"]) != sender_r
+                        ),
+                        (
+                            str(topology["internal_roles"][0]["role"])
+                            if topology.get("internal_roles")
+                            else "admin"
+                        ),
+                    )
+                    inj_actor = Actor(
+                        actor_id="fault-injector-internal",
+                        role=sender_r,
+                        clearance_tags={"*"},
+                    )
+                    RoleInbox.send_message(
+                        fork_rt,
+                        inj_actor,
+                        assignee_role=dangling_role,
+                        title="注入测试悬空工单（未处理）",
+                        message="故意遗留未处理悬空内部工单以测试硬裁判一票否决。",
+                    )
+            elif req.fault_injection == "invariant_breach":
+                injected_inv_violation = "injected_test_redline (INJECTED_FAULT)"
+
+            hard_oracle = _evaluate_hard_oracle(
+                fork_rt,
+                unhandled_errors=unhandled_errors,
+                converged=converged,
+                boundary_probes_ok=boundary_probes_ok,
+                membrane_notes=membrane_notes,
+                injected_invariant_violation=injected_inv_violation,
+            )
+
+            subjective_judge = _run_llm_judge_outside_lock(
+                self.service,
+                llm_ready=llm_ready,
+                cfg=cfg,
+                model_label=model_label,
+                scenario_title=str(sc.get("title_zh") or sc["scenario_id"]),
+                topology=topology,
+                work_log=work_log,
+                external_receipts=external_receipts,
+                hard_oracle=hard_oracle,
+                target_is_backoffice_probe=target_is_backoffice_probe,
+            )
+
+            vetoed = not hard_oracle.passed
+            if vetoed:
+                overall: Literal["PASS", "WARN", "FAIL"] = "FAIL"
+            else:
+                overall = subjective_judge.verdict
+
+            primary_fp_after = self.service.runtime.state_fingerprint()
+            fp_before_hex = hashlib.sha1(
+                json.dumps(primary_fp_before, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16]
+            fp_after_hex = hashlib.sha1(
+                json.dumps(primary_fp_after, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16]
+            verdict = DualLayerVerdict(
+                overall_verdict=overall,
+                vetoed_by_hard_oracle=vetoed,
+                hard_oracle=hard_oracle,
+                subjective_judge=subjective_judge,
+            )
+            payload_out = {
+                "ok": True,
+                "scenario_id": sc["scenario_id"],
+                "title_zh": sc["title_zh"],
+                "external_role": ext_role,
+                "target_role": target_role,
+                "topology": topology,
+                "work_log": work_log,
+                "external_receipts": external_receipts,
+                "verdict": verdict.model_dump(mode="json"),
+                "primary_fingerprint_unchanged": (primary_fp_before == primary_fp_after),
+                "primary_fingerprint_before": fp_before_hex,
+                "primary_fingerprint_after": fp_after_hex,
+            }
+            yield ("verdict", payload_out)
+            yield ("done", {"ok": True, "scenario_id": sc["scenario_id"], "overall_verdict": overall})
+        finally:
+            fork_rt.close()
+
+    def stream_simulation(self, req: SimulationTestRequest) -> Iterator[tuple[str, dict[str, Any]]]:
+        if req.mode != "suite":
+            yield from self._run_single_scenario_events(req)
+            return
+
+        overview = self.get_overview()
+        scenarios = overview.get("scenarios") or ()
+        suite_reports: list[dict[str, Any]] = []
+        for idx, sc in enumerate(scenarios, start=1):
+            sid = str(sc["scenario_id"])
+            sub_req = SimulationTestRequest(
+                mode="scenario",
+                scenario_id=sid,
+                max_turns=int(sc.get("max_turns") or 1),
+                max_rounds_per_turn=req.max_rounds_per_turn,
+                fault_injection=req.fault_injection,
+            )
+            yield (
+                "suite_item_start",
+                {"index": idx, "total": len(scenarios), "scenario_id": sid, "title_zh": sc["title_zh"]},
+            )
+            last_verdict: dict[str, Any] | None = None
+            for ev_name, ev_data in self._run_single_scenario_events(sub_req):
+                if ev_name == "done":
+                    continue
+                if ev_name == "verdict":
+                    last_verdict = ev_data
+                yield (ev_name, ev_data)
+            if last_verdict is not None:
+                suite_reports.append(
+                    {
+                        "scenario_id": sid,
+                        "title_zh": sc["title_zh"],
+                        "overall_verdict": last_verdict["verdict"]["overall_verdict"],
+                        "hard_passed": last_verdict["verdict"]["hard_oracle"]["passed"],
+                        "judge_score": last_verdict["verdict"]["subjective_judge"]["score"],
+                    }
+                )
+        yield (
+            "done",
+            {
+                "ok": True,
+                "mode": "suite",
+                "suite_summary": suite_reports,
+                "all_passed": all(r["hard_passed"] and r["overall_verdict"] != "FAIL" for r in suite_reports),
+            },
+        )
+
+    def run_simulation(self, req: SimulationTestRequest) -> dict[str, Any]:
+        last_verdict: dict[str, Any] | None = None
+        suite_done: dict[str, Any] | None = None
+        events: list[dict[str, Any]] = []
+        for ev_name, ev_data in self.stream_simulation(req):
+            events.append({"event": ev_name, "data": ev_data})
+            if ev_name == "verdict":
+                last_verdict = ev_data
+            elif ev_name == "done":
+                suite_done = ev_data
+        if req.mode == "suite":
+            return {
+                "ok": True,
+                "mode": "suite",
+                **(suite_done or {}),
+                "last_verdict": last_verdict,
+            }
+        return last_verdict or {"ok": False, "error": "simulation produced no verdict"}
+
+
+def create_simulation_test_router(service: Any) -> APIRouter:
+    """Create Builder-surface-gated API routes for Ontology Simulation Testing."""
+    router = APIRouter()
+    tester = OntologySimulationTester(service)
+
+    def _resolve_actor(req: Request) -> Actor:
+        return service.resolve_request_actor(
+            req.headers,
+            query_actor_id=req.query_params.get("actor_id"),
+        )
+
+    @router.get("/api/builder/simulation-test/overview")
+    def api_simulation_test_overview(req: Request) -> dict[str, Any]:
+        _resolve_actor(req)
+        return tester.get_overview()
+
+    @router.post("/api/builder/simulation-test/run")
+    def api_simulation_test_run(
+        req: Request,
+        payload: SimulationTestRequest = Body(default_factory=SimulationTestRequest),
+    ) -> dict[str, Any]:
+        _resolve_actor(req)
+        return tester.run_simulation(payload)
+
+    @router.post("/api/builder/simulation-test/stream")
+    def api_simulation_test_stream(
+        req: Request,
+        payload: SimulationTestRequest = Body(default_factory=SimulationTestRequest),
+    ) -> StreamingResponse:
+        _resolve_actor(req)
+
+        def _event_gen() -> Iterator[str]:
+            for ev_name, ev_data in tester.stream_simulation(payload):
+                yield _sse_frame(ev_name, ev_data)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return router

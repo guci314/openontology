@@ -430,6 +430,53 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
         </div>
       </div>
 
+      {/* External / Internal Window Role Boundary Overview */}
+      {activeBlueprint.roles && activeBlueprint.roles.length > 0 && (
+        <div
+          data-testid="blueprint-roles-strip"
+          className="rounded-xl border border-slate-200/80 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-900">
+              本体边界角色声明拓扑（外部角色 vs 对外窗口 vs 内部岗）
+            </span>
+            <span className="text-[11px] text-slate-500">
+              共 {activeBlueprint.roles.length} 个 Role · 外部{' '}
+              {activeBlueprint.roles.filter((r) => r.kind === 'external').length} 个 · 对外窗口{' '}
+              {activeBlueprint.roles.filter((r) => r.accepts_external).length} 个
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {activeBlueprint.roles.map((r) => (
+              <div
+                key={r.name}
+                data-testid={`blueprint-role-pill-${r.name}`}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                  r.kind === 'external'
+                    ? 'border-amber-200 bg-amber-50/70 text-amber-900'
+                    : r.accepts_external
+                      ? 'border-teal-200 bg-teal-50/70 text-teal-900'
+                      : 'border-slate-200 bg-slate-50/70 text-slate-700'
+                }`}
+              >
+                <span className="font-semibold">{r.display_label || r.name}</span>
+                <span className="font-mono text-[10px] opacity-70">{r.name}</span>
+                {r.kind === 'external' && (
+                  <span className="rounded bg-amber-200/70 px-1.5 py-0.5 text-[10px] font-bold text-amber-950">
+                    外部角色
+                  </span>
+                )}
+                {r.accepts_external && (
+                  <span className="rounded bg-teal-200/70 px-1.5 py-0.5 text-[10px] font-bold text-teal-950">
+                    对外窗口
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Deterministic Static Health Panel */}
       <StaticHealthPanel
         result={checkResult}

@@ -32,7 +32,7 @@ from typing import Any, Callable, Mapping, Sequence, TextIO
 
 from .autonomy import AutonomyRampController
 from .drivers import DeviceDriverRegistry
-from .inbox import RoleInbox
+from .inbox import RoleInbox, assert_external_actor_boundary
 from .osdk import AIPAgentExecutor
 from .runtime import OntologyRuntime
 from .spec import (
@@ -584,6 +584,9 @@ class OntologyMCPServer:
                         item_type=str(raw_it).strip() if raw_it else None,
                     )
                 elif tool_name == "submit_action" and self.autonomy_controller is not None:
+                    assert_external_actor_boundary(
+                        self.runtime.spec, actor, str(args.get("action") or "")
+                    )
                     executor._require_public_action(args["action"])
                     decision = self.autonomy_controller.execute(
                         self.runtime,
@@ -596,6 +599,10 @@ class OntologyMCPServer:
                     if decision.run is not None:
                         result["run"] = decision.run
                 else:
+                    if tool_name == "submit_action":
+                        assert_external_actor_boundary(
+                            self.runtime.spec, actor, str(args.get("action") or "")
+                        )
                     result = executor.dispatch(tool_name, args)
                 self.call_history.append(
                     {

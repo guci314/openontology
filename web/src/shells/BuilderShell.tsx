@@ -27,6 +27,7 @@ import { formatLocalTime } from '../shell/i18nErrorMap';
 import type { DomainViewPack } from '../shell/packRegistry';
 import { BlueprintPage } from '../shell/pages/BlueprintPage';
 import { SandboxPage } from '../shell/pages/SandboxPage';
+import { SimulationTestBench } from './builder/SimulationTestBench';
 
 const TRIAGE_STATUS_META: Record<
   GradientTriageStatus,
@@ -337,6 +338,7 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
   const isModelRoute = location.pathname.startsWith('/builder/model');
   const hasApp = enabledSurfaces.includes('app');
   const hasFde = enabledSurfaces.includes('fde');
+  const [thoughtLabTab, setThoughtLabTab] = useState<'all' | 'simtest' | 'sandbox'>('all');
 
   const navCls = ({ isActive }: { isActive: boolean }) =>
     `inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 xl:px-3 py-1.5 text-xs xl:text-sm font-medium transition ${
@@ -478,20 +480,56 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
             path="thought-lab"
             element={
               <div className="space-y-6" data-testid="builder-thought-lab-page">
-                <SandboxPage
-                  key={`builder-sandbox-${meta.actor.actor_id}`}
-                  meta={meta}
-                  schema={schema}
-                  pack={pack}
-                  activeSandboxId={activeSandboxId}
-                  sandboxSyncTick={sandboxSyncTick}
-                  onActiveSandboxChange={onActiveSandboxChange}
-                  pendingPresetId={pendingPresetId}
-                  onConsumePendingPreset={onConsumePendingPreset}
-                  pendingSandboxId={pendingSandboxId}
-                  onConsumePendingSandbox={onConsumePendingSandbox}
-                  onPromotedToPrimary={onPromotedToPrimary}
-                />
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white px-4 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+                    <FlaskConical className="h-4 w-4 text-indigo-600" />
+                    <span>Builder 思想实验与全模型仿真实验室</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100/80 p-1 text-xs">
+                    {(
+                      [
+                        ['all', '全视图（仿真测试台 + 反事实推演）'],
+                        ['simtest', '仅 M2 全模型闭环仿真'],
+                        ['sandbox', '仅单步沙盘与方案比对'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        data-testid={`thought-lab-tab-${key}`}
+                        onClick={() => setThoughtLabTab(key)}
+                        className={`rounded-lg px-3 py-1 font-medium transition ${
+                          thoughtLabTab === key
+                            ? 'bg-[#0F172A] text-white shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {(thoughtLabTab === 'all' || thoughtLabTab === 'simtest') && (
+                  <SimulationTestBench refreshTick={refreshTick} />
+                )}
+
+                {(thoughtLabTab === 'all' || thoughtLabTab === 'sandbox') && (
+                  <SandboxPage
+                    key={`builder-sandbox-${meta.actor.actor_id}`}
+                    meta={meta}
+                    schema={schema}
+                    pack={pack}
+                    activeSandboxId={activeSandboxId}
+                    sandboxSyncTick={sandboxSyncTick}
+                    onActiveSandboxChange={onActiveSandboxChange}
+                    pendingPresetId={pendingPresetId}
+                    onConsumePendingPreset={onConsumePendingPreset}
+                    pendingSandboxId={pendingSandboxId}
+                    onConsumePendingSandbox={onConsumePendingSandbox}
+                    onPromotedToPrimary={onPromotedToPrimary}
+                  />
+                )}
               </div>
             }
           />

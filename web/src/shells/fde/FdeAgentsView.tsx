@@ -136,8 +136,9 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
       if (firstHint && !sqlText) {
         setSqlText(`SELECT * FROM ${firstHint.table} LIMIT 5`);
       }
-      if (!provRole && res.agents.length > 0) {
-        setProvRole(res.agents[0].role);
+      const internalAgents = res.agents.filter((ag) => ag.kind !== 'external');
+      if (!provRole && internalAgents.length > 0) {
+        setProvRole(internalAgents[0].role);
       }
       if (!provUnitId && res.org_units && res.org_units.length > 0) {
         setProvUnitId(res.org_units[0].unit_id);
@@ -986,9 +987,19 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
               } ${actorByRole.has(ag.role) ? 'cursor-pointer hover:border-indigo-300' : ''}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-sm font-bold text-slate-900">{ag.display_name}</span>
-                  <span className="ml-2 font-mono text-[11px] text-slate-400">{ag.role}</span>
+                  <span className="font-mono text-[11px] text-slate-400">{ag.role}</span>
+                  {ag.kind === 'external' && (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900 ring-1 ring-amber-200">
+                      外部角色
+                    </span>
+                  )}
+                  {ag.accepts_external && (
+                    <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-900 ring-1 ring-teal-200">
+                      对外窗口
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
@@ -1276,6 +1287,15 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
               onSubmit={handleProvisionSubmit}
               className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs"
             >
+              {(agentsData?.agents || []).some((ag) => ag.kind === 'external') && (
+                <div
+                  data-testid="fde-provision-external-note"
+                  className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-[11px] text-amber-900"
+                >
+                  系统边界外部角色（external）已自动隐藏：外部角色属于系统外协作方，严禁招募为企业内部常驻岗位 Agent（EXTERNAL_ROLE_AGENT_FORBIDDEN），仅可在 Builder 仿真测试台中作为受控外部激励源使用。
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                 <label className="space-y-1">
                   <span className="font-semibold text-slate-700">目标业务岗位 (Role)</span>
@@ -1285,11 +1305,13 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
                     onChange={(e) => setProvRole(e.target.value)}
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-900"
                   >
-                    {(agentsData?.agents || []).map((ag) => (
-                      <option key={ag.role} value={ag.role}>
-                        {ag.display_name} ({ag.role})
-                      </option>
-                    ))}
+                    {(agentsData?.agents || [])
+                      .filter((ag) => ag.kind !== 'external')
+                      .map((ag) => (
+                        <option key={ag.role} value={ag.role}>
+                          {ag.display_name} ({ag.role})
+                        </option>
+                      ))}
                   </select>
                 </label>
 
