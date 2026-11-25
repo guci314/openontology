@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import {
   ConsoleMeta,
-  M1DraftResponse,
   SchemaCatalog,
   consoleApi,
   getActiveActorId,
@@ -39,7 +38,6 @@ const AppShell: React.FC = () => {
   >([]);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [expertOpen, setExpertOpen] = useState(false);
-  const [m1Draft, setM1Draft] = useState<M1DraftResponse | null>(null);
   const [pendingPresetId, setPendingPresetId] = useState<string | null>(null);
   const [pendingSandboxId, setPendingSandboxId] = useState<string | null>(null);
   const [activeSandboxId, setActiveSandboxId] = useState<string | null>(null);
@@ -104,7 +102,6 @@ const AppShell: React.FC = () => {
       setDrawerHistory([]);
       setAssistantOpen(false);
       setExpertOpen(false);
-      setM1Draft(null);
       setPendingPresetId(null);
       setPendingSandboxId(null);
       setActiveSandboxId(null);
@@ -113,36 +110,6 @@ const AppShell: React.FC = () => {
     },
     [loadBootstrap]
   );
-
-  const handleExportM1Draft = useCallback(() => {
-    if (!m1Draft?.draft_has_changes) return;
-    const blob = new Blob([JSON.stringify(m1Draft.draft_overlay, null, 2)], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `doal_overlay_${m1Draft.draft_id}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  }, [m1Draft]);
-
-  const handleDiscardM1Draft = useCallback(async () => {
-    if (m1Draft?.draft_id) {
-      await consoleApi.deleteBlueprintDraft(m1Draft.draft_id).catch(() => {});
-    }
-    setM1Draft(null);
-  }, [m1Draft]);
-
-  const handleApplyM1Draft = useCallback(async () => {
-    if (!m1Draft?.draft_id || !m1Draft.draft_has_changes) return;
-    await consoleApi.applyBlueprintDraft(m1Draft.draft_id);
-    setM1Draft(null);
-    setExpertOpen(false);
-    handleRefresh();
-  }, [m1Draft, handleRefresh]);
 
   const openRootObject = useCallback((entityType: string, recordId: string) => {
     setDrawerHistory([]);
@@ -226,11 +193,6 @@ const AppShell: React.FC = () => {
               meta={meta}
               pack={activePack}
               refreshTick={refreshTick}
-              draftState={m1Draft}
-              onOpenExpert={() => setExpertOpen(true)}
-              onExportDraft={handleExportM1Draft}
-              onApplyDraft={handleApplyM1Draft}
-              onDiscardDraft={handleDiscardM1Draft}
             />
           }
         />
@@ -311,11 +273,6 @@ const AppShell: React.FC = () => {
         key={`m1-${meta.actor.actor_id}`}
         open={expertOpen}
         meta={meta}
-        draftState={m1Draft}
-        onDraftUpdated={setM1Draft}
-        onExportDraft={handleExportM1Draft}
-        onApplyDraft={handleApplyM1Draft}
-        onDiscardDraft={handleDiscardM1Draft}
         onClose={() => setExpertOpen(false)}
       />
     </ShellLayout>

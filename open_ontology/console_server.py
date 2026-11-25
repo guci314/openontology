@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import socket
 import threading
+import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import urllib.error
 import urllib.request
@@ -648,9 +649,6 @@ def _default_openai_compatible_chat(
     return parsed
 
 
-_MAX_M1_DRAFTS = 32
-
-
 class _AssistantPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -664,24 +662,10 @@ class _M1ExpertChatPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     message: str = ""
-    draft_id: str | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
 
 
-@dataclass
-class _M1DraftSession:
-    """Isolated actor-owned M1 DOAL draft overlay session."""
-
-    draft_id: str
-    owner_actor_id: str
-    created_at: str
-    last_used_at: str
-    overlay: Any
-    escalations: list[dict[str, Any]] = field(default_factory=list)
-    last_proof: dict[str, Any] | None = None
-
-
-class _BlueprintProvePayload(BaseModel):
+class _BlueprintStaticCheckPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     force_refresh: bool = False
@@ -741,8 +725,7 @@ class ConsoleService:
         self.admin_roles = frozenset(admin_roles or _DEFAULT_ADMIN_ROLES)
         self._lock = threading.RLock()
         self._sandboxes: dict[str, _SandboxSession] = {}
-        self._m1_drafts: dict[str, _M1DraftSession] = {}
-        self._proof_cache: dict[tuple[str, bool], dict[str, Any]] = {}
+        self._static_check_cache: dict[str, dict[str, Any]] = {}
 
         self._demo_profiles: dict[str, DemoActorProfile] = {}
         self._demo_order: list[str] = []
@@ -799,7 +782,7 @@ class ConsoleService:
                 except Exception:
                     pass
             self._sandboxes.clear()
-            self._m1_drafts.clear()
+            self._static_check_cache.clear()
 
     def _infer_work_queue_binding(self) -> WorkQueueBinding | None:
         """Purely structural M2 detection of an active queue object schema."""
@@ -1708,223 +1691,341 @@ class ConsoleService:
         with self._lock:
             return self._build_blueprint_from_spec(self.runtime.spec, actor)
 
-    def _format_proof_report_dict(
-        self,
-        report: Any,
+    @staticmethod
+    def _compute_static_health_unlocked(
+        target_spec: Any,
+        blueprint_fingerprint: str,
         display: Mapping[str, Any],
-        declared_invs: Sequence[Mapping[str, Any]],
-        *,
-        cached: bool = False,
     ) -> dict[str, Any]:
+        """Deterministic zero-Z3 static health check over an OntologySpec."""
+        t0 = time.perf_counter()
         obj_labels = display.get("objects") or {}
-        act_labels = display.get("actions") or {}
-        inv_labels = display.get("invariants") or {}
+        ot_map = dict(target_spec.object_types)
+        declared_roles = set(target_spec.roles.keys())
 
-        deadlocked_actions = (
-            report.total_deadlock_count + report.conditional_deadlock_count
-        )
-        reachable_actions = sum(
-            1 for r in report.reachability if r.status == "REACHABLE"
-        )
-        total_invariants = len(report.invariant_preservation)
-        preserved_invariants = sum(
-            1
-            for p in report.invariant_preservation
-            if p.status in ("PROVED", "CONTRACT_PROVED")
-        )
-        violated_invariants = report.invariant_violation_count
-        exact_wp_proved_count = int(getattr(report, "exact_wp_proved_count", 0))
-        contract_proved_count = int(getattr(report, "contract_proved_count", 0))
-        vacuous_contract_count = int(getattr(report, "vacuous_contract_count", 0))
-        uncontracted_edit_function_count = int(
-            getattr(report, "uncontracted_edit_function_count", 0)
-        )
-        when_branch_checked_count = int(getattr(report, "when_branch_checked_count", 0))
-        when_branch_issue_count = int(getattr(report, "when_branch_issue_count", 0))
-        workflow_checked_count = int(getattr(report, "workflow_checked_count", 0))
-        workflow_live_count = int(getattr(report, "workflow_live_count", 0))
-        workflow_action_verified_count = int(
-            getattr(report, "workflow_action_verified_count", 0)
-        )
-        workflow_issue_count = int(getattr(report, "workflow_issue_count", 0))
-        total_classes = len(report.class_proofs)
-        satisfiable_classes = sum(
-            1 for c in report.class_proofs if c.status == "SATISFIABLE"
-        )
+        def _resolve_parent_name(cur_name: str, cur_cls: type[Any]) -> str | None:
+            ext = getattr(cur_cls, "__extends_type__", None)
+            if ext and ext != cur_name:
+                return str(ext)
+            for base in cur_cls.__mro__[1:]:
+                if base.__name__ in ot_map and base.__name__ != cur_name:
+                    return base.__name__
+            return None
 
-        frag_counts = dict(report.logic_fragment_counts)
-        total_frags = sum(frag_counts.values())
-        exact_frags = sum(
-            cnt
-            for frag, cnt in frag_counts.items()
-            if frag.startswith("EXACT_QF_LIA")
-            or frag.startswith("EXACT_QF_LRA")
-            or frag == "EXACT_GRAPH"
-        )
-        exact_linear_ratio = (
-            round(exact_frags / total_frags, 4) if total_frags > 0 else 1.0
-        )
+        # 1) Inheritance acyclicity & parent validity
+        inh_issues: list[dict[str, Any]] = []
+        for ot_name, cls in sorted(ot_map.items()):
+            seen: set[str] = {ot_name}
+            cur = _resolve_parent_name(ot_name, cls)
+            while cur:
+                if cur in seen:
+                    inh_issues.append(
+                        {
+                            "target": ot_name,
+                            "code": "INHERITANCE_CYCLE",
+                            "detail": f"{ot_name} inheritance chain contains cycle at {cur}",
+                        }
+                    )
+                    break
+                seen.add(cur)
+                if cur not in ot_map:
+                    inh_issues.append(
+                        {
+                            "target": ot_name,
+                            "code": "UNKNOWN_PARENT_TYPE",
+                            "detail": f"{ot_name} references unregistered parent {cur}",
+                        }
+                    )
+                    break
+                cur = _resolve_parent_name(cur, ot_map[cur])
 
-        class_proofs = [
-            {
-                **item.model_dump(mode="json"),
-                "display_label": str(obj_labels.get(item.object_type) or item.object_type),
-                "extends_display_label": (
-                    str(obj_labels.get(item.extends) or item.extends)
-                    if item.extends
-                    else None
-                ),
-                "unsat_core_labels": [
-                    str(inv_labels.get(n) or n) for n in item.unsat_core
-                ],
-            }
-            for item in report.class_proofs
-        ]
-        action_proofs = [
-            {
-                **item.model_dump(mode="json"),
-                "display_label": str(
-                    act_labels.get(item.action_name) or item.action_name
-                ),
-            }
-            for item in report.reachability
-        ]
-        invariant_proofs = [
-            {
-                **item.model_dump(mode="json"),
-                "display_label": str(
-                    act_labels.get(item.action_name) or item.action_name
-                ),
-                "checked_invariant_labels": [
-                    str(inv_labels.get(n) or n) for n in item.checked_invariants
-                ],
-                "violated_invariant_labels": [
-                    str(inv_labels.get(n) or n) for n in item.violated_invariants
-                ],
-            }
-            for item in report.invariant_preservation
-        ]
-        when_branch_proofs = [
-            {
-                **item.model_dump(mode="json"),
-                "display_label": str(
-                    act_labels.get(item.action_name) or item.action_name
-                ),
-            }
-            for item in getattr(report, "when_branch_proofs", ())
-        ]
-        workflow_liveness_proofs = [
-            {
-                **item.model_dump(mode="json"),
-                "display_label": str(obj_labels.get(item.object_type) or item.object_type),
-                "extends_display_label": (
-                    str(obj_labels.get(item.extends) or item.extends)
-                    if item.extends
-                    else None
-                ),
-                "terminal_witness_trace_labels": [
-                    str(act_labels.get(an) or an) for an in item.terminal_witness_trace
-                ],
-            }
-            for item in getattr(report, "workflow_liveness_proofs", ())
-        ]
-        redundant_rules = [
-            {
-                **item.model_dump(mode="json"),
-                "action_display_label": str(
-                    act_labels.get(item.action_name) or item.action_name
-                ),
-                "rule_display_label": str(
-                    inv_labels.get(item.rule_name) or item.rule_name
-                ),
-            }
-            for item in report.redundant_rules
-        ]
+        # 2) Subtype LSP monotonicity
+        lsp_issues: list[dict[str, Any]] = []
+        for ot_name, cls in sorted(ot_map.items()):
+            parent_name = _resolve_parent_name(ot_name, cls)
+            parent_cls = ot_map.get(parent_name) if parent_name else None
+            if parent_cls is None:
+                continue
+            if cls.primary_key_name() != parent_cls.primary_key_name():
+                lsp_issues.append(
+                    {
+                        "target": ot_name,
+                        "code": "LSP_PRIMARY_KEY_MISMATCH",
+                        "detail": f"{ot_name} pk={cls.primary_key_name()!r} != parent {parent_cls.__name__} pk={parent_cls.primary_key_name()!r}",
+                    }
+                )
+            missing_fields = set(parent_cls.model_fields.keys()) - set(cls.model_fields.keys())
+            if missing_fields:
+                lsp_issues.append(
+                    {
+                        "target": ot_name,
+                        "code": "LSP_DROPPED_FIELDS",
+                        "detail": f"{ot_name} dropped parent fields: {sorted(missing_fields)}",
+                    }
+                )
+            p_nn = set(getattr(parent_cls, "__non_negative_fields__", ()) or ())
+            c_nn = set(getattr(cls, "__non_negative_fields__", ()) or ())
+            if not p_nn.issubset(c_nn):
+                lsp_issues.append(
+                    {
+                        "target": ot_name,
+                        "code": "LSP_RELAXED_NON_NEGATIVE",
+                        "detail": f"{ot_name} relaxed non-negative fields: {sorted(p_nn - c_nn)}",
+                    }
+                )
+            p_trans = getattr(parent_cls, "__transitions__", None) or {}
+            c_trans = getattr(cls, "__transitions__", None) or {}
+            if p_trans and c_trans:
+                for src_st, dsts in c_trans.items():
+                    if src_st not in p_trans:
+                        lsp_issues.append(
+                            {
+                                "target": ot_name,
+                                "code": "LSP_WIDENED_FSM_STATE",
+                                "detail": f"{ot_name} introduced FSM state {src_st!r} absent from {parent_cls.__name__}",
+                            }
+                        )
+                    else:
+                        extra_dsts = set(dsts) - set(p_trans[src_st])
+                        if extra_dsts:
+                            lsp_issues.append(
+                                {
+                                    "target": ot_name,
+                                    "code": "LSP_WIDENED_FSM_EDGE",
+                                    "detail": f"{ot_name} widened transitions from {src_st!r}: {sorted(extra_dsts)}",
+                                }
+                            )
 
-        verdict = (
-            "PROVEN_CLEAN"
-            if (
-                report.ok
-                and deadlocked_actions == 0
-                and violated_invariants == 0
-                and vacuous_contract_count == 0
-                and when_branch_issue_count == 0
-                and workflow_issue_count == 0
-                and report.dead_class_count == 0
-                and report.dl_conflict_count == 0
-                and report.lsp_violation_count == 0
+        # 3) Semantic relation (ObjectProperty FK) target integrity
+        rel_issues: list[dict[str, Any]] = []
+        relation_count = 0
+        tbox = describe_tbox(target_spec)
+        for ot_desc in tbox.get("object_types", ()):
+            ot_name = ot_desc["name"]
+            for rel in ot_desc.get("relations", ()):
+                relation_count += 1
+                target_type = rel.get("target_type")
+                if target_type and target_type not in ot_map and target_type not in target_spec.abstract_types:
+                    rel_issues.append(
+                        {
+                            "target": f"{ot_name}.{rel.get('field')}",
+                            "code": "UNKNOWN_RELATION_TARGET",
+                            "detail": f"{ot_name}.{rel.get('field')} points to unknown type {target_type!r}",
+                        }
+                    )
+
+        # 4) FSM completeness & BFS terminal reachability
+        fsm_issues: list[dict[str, Any]] = []
+        fsm_checked = 0
+        fsm_live = 0
+        fsm_details: list[dict[str, Any]] = []
+        for ot_name, cls in sorted(ot_map.items()):
+            transitions = getattr(cls, "__transitions__", None) or {}
+            if not transitions:
+                continue
+            fsm_checked += 1
+            all_states = set(transitions.keys())
+            inits = tuple(getattr(cls, "__initial_statuses__", ()) or ())
+            if not inits:
+                st_field = getattr(cls, "__status_field__", None)
+                if st_field and st_field in cls.model_fields and isinstance(cls.model_fields[st_field].default, str):
+                    inits = (cls.model_fields[st_field].default,)
+            terminals = sorted(st for st, nxts in transitions.items() if not nxts)
+            ot_problems: list[str] = []
+
+            for st, nxts in transitions.items():
+                for nxt in nxts:
+                    if nxt not in all_states:
+                        ot_problems.append(f"transition {st!r}->{nxt!r} targets undeclared state")
+
+            for ini in inits:
+                if ini not in all_states:
+                    ot_problems.append(f"initial status {ini!r} not in transitions")
+
+            reachable: set[str] = set()
+            queue: list[str] = [s for s in inits if s in all_states]
+            while queue:
+                cur = queue.pop(0)
+                if cur in reachable:
+                    continue
+                reachable.add(cur)
+                for nxt in transitions.get(cur, ()):
+                    if nxt in all_states and nxt not in reachable:
+                        queue.append(nxt)
+
+            parent_name = _resolve_parent_name(ot_name, cls)
+            parent_states = (
+                set((getattr(ot_map[parent_name], "__transitions__", None) or {}).keys())
+                if parent_name and parent_name in ot_map
+                else set()
             )
-            else "ISSUES_FOUND"
-        )
+            orphans = (
+                sorted(s for s in (all_states - reachable) if s not in parent_states)
+                if inits
+                else []
+            )
+            if orphans:
+                ot_problems.append(f"unreachable states: {orphans}")
 
+            if terminals:
+                can_finish: set[str] = set(terminals)
+                changed = True
+                while changed:
+                    changed = False
+                    for st, nxts in transitions.items():
+                        if st not in can_finish and any(n in can_finish for n in nxts):
+                            can_finish.add(st)
+                            changed = True
+                traps = sorted(s for s in reachable if s not in can_finish)
+                if traps:
+                    ot_problems.append(f"dead-end trap states cannot reach terminal {terminals}: {traps}")
+
+            if ot_problems:
+                fsm_issues.append(
+                    {
+                        "target": ot_name,
+                        "display_label": obj_labels.get(ot_name) or ot_name,
+                        "code": "FSM_INTEGRITY_ISSUE",
+                        "detail": "; ".join(ot_problems),
+                    }
+                )
+            else:
+                fsm_live += 1
+            fsm_details.append(
+                {
+                    "object_type": ot_name,
+                    "display_label": obj_labels.get(ot_name) or ot_name,
+                    "initial_statuses": list(inits),
+                    "terminal_statuses": terminals,
+                    "state_count": len(all_states),
+                    "status": "PASS" if not ot_problems else "FAIL",
+                    "detail": "; ".join(ot_problems) if ot_problems else f"{len(all_states)} 状态可达终态 {terminals or ['cycle']}",
+                }
+            )
+
+        # 5) Action / EditFunction / Function / Role binding integrity
+        binding_issues: list[dict[str, Any]] = []
+        for act_name, act_def in sorted(target_spec.actions.items()):
+            if declared_roles and act_def.allowed_roles:
+                unknown_r = sorted(set(act_def.allowed_roles) - declared_roles)
+                if unknown_r:
+                    binding_issues.append(
+                        {
+                            "target": act_name,
+                            "code": "UNKNOWN_ACTION_ROLE",
+                            "detail": f"action {act_name!r} allows undeclared roles {unknown_r}",
+                        }
+                    )
+            if act_def.implementation_kind == "edit_function":
+                if not act_def.edit_function or act_def.edit_function not in target_spec.edit_functions:
+                    binding_issues.append(
+                        {
+                            "target": act_name,
+                            "code": "MISSING_EDIT_FUNCTION",
+                            "detail": f"action {act_name!r} missing registered edit_function {act_def.edit_function!r}",
+                        }
+                    )
+            for t_ot in act_def.touched_object_types or ():
+                if t_ot not in ot_map and t_ot not in target_spec.abstract_types:
+                    binding_issues.append(
+                        {
+                            "target": act_name,
+                            "code": "UNKNOWN_TOUCHED_TYPE",
+                            "detail": f"action {act_name!r} touches unknown object type {t_ot!r}",
+                        }
+                    )
+        for fn_name, fn_def in sorted(target_spec.functions.items()):
+            if not fn_def.read_only:
+                binding_issues.append(
+                    {
+                        "target": fn_name,
+                        "code": "NON_READONLY_FUNCTION",
+                        "detail": f"function {fn_name!r} must be read_only=True",
+                    }
+                )
+
+        checks = [
+            {
+                "id": "inheritance_acyclic",
+                "label": "继承体系无环性校验",
+                "status": "PASS" if not inh_issues else "FAIL",
+                "detail": (
+                    f"{len(ot_map)} 类实体继承链无环且父类定义完备"
+                    if not inh_issues
+                    else f"发现 {len(inh_issues)} 项继承结构异常"
+                ),
+                "issues": inh_issues,
+            },
+            {
+                "id": "lsp_monotonicity",
+                "label": "子类 Liskov 单调契约校验",
+                "status": "PASS" if not lsp_issues else "FAIL",
+                "detail": (
+                    "全部派生子类严格继承主键、必填字段、非负约束与状态机子集"
+                    if not lsp_issues
+                    else f"发现 {len(lsp_issues)} 项 LSP 破坏"
+                ),
+                "issues": lsp_issues,
+            },
+            {
+                "id": "relation_targets",
+                "label": "语义外键引用完整性",
+                "status": "PASS" if not rel_issues else "FAIL",
+                "detail": (
+                    f"{relation_count} 条结构化语义外键均指向已注册实体类型"
+                    if not rel_issues
+                    else f"发现 {len(rel_issues)} 条悬空外键"
+                ),
+                "issues": rel_issues,
+            },
+            {
+                "id": "fsm_liveness",
+                "label": "状态机完备性与 BFS 终态可达",
+                "status": "PASS" if not fsm_issues else "FAIL",
+                "detail": (
+                    f"{fsm_live}/{fsm_checked} 个状态机初态可达终态且无孤立/陷阱状态"
+                    if not fsm_issues
+                    else f"{len(fsm_issues)} 个状态机存在不可达或死胡同状态"
+                ),
+                "issues": fsm_issues,
+            },
+            {
+                "id": "action_bindings",
+                "label": "动作角色、原语与只读函数绑定校验",
+                "status": "PASS" if not binding_issues else "FAIL",
+                "detail": (
+                    f"{len(target_spec.actions)} 项治理动作、{len(target_spec.edit_functions)} 个写入原语与 {len(target_spec.functions)} 个只读函数绑定有效"
+                    if not binding_issues
+                    else f"发现 {len(binding_issues)} 项动作/角色绑定异常"
+                ),
+                "issues": binding_issues,
+            },
+        ]
+        failed_checks = sum(1 for c in checks if c["status"] != "PASS")
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        total_invariants = len(target_spec.invariants) + len(target_spec.transition_invariants)
         return {
             "ok": True,
-            "prover_available": True,
-            "cached": cached,
-            "verdict": verdict,
-            "elapsed_ms": report.elapsed_ms,
-            "blueprint_fingerprint": report.blueprint_fingerprint,
+            "cached": False,
+            "verdict": "HEALTHY" if failed_checks == 0 else "ISSUES_FOUND",
+            "elapsed_ms": elapsed_ms,
+            "blueprint_fingerprint": blueprint_fingerprint,
             "summary": {
-                "total_classes": total_classes,
-                "satisfiable_classes": satisfiable_classes,
-                "dead_class_count": report.dead_class_count,
-                "dl_conflict_count": report.dl_conflict_count,
-                "lsp_violation_count": report.lsp_violation_count,
-                "total_actions": report.total_actions_checked,
-                "reachable_actions": reachable_actions,
-                "deadlocked_actions": deadlocked_actions,
+                "total_checks": len(checks),
+                "passed_checks": len(checks) - failed_checks,
+                "failed_checks": failed_checks,
+                "total_classes": len(ot_map),
+                "fsm_checked_count": fsm_checked,
+                "fsm_live_count": fsm_live,
+                "total_actions": len(target_spec.actions),
+                "total_relations": relation_count,
                 "total_invariants": total_invariants,
-                "preserved_invariants": preserved_invariants,
-                "violated_invariants": violated_invariants,
-                "exact_wp_proved_count": exact_wp_proved_count,
-                "contract_proved_count": contract_proved_count,
-                "vacuous_contract_count": vacuous_contract_count,
-                "uncontracted_edit_function_count": uncontracted_edit_function_count,
-                "when_branch_checked_count": when_branch_checked_count,
-                "when_branch_issue_count": when_branch_issue_count,
-                "workflow_checked_count": workflow_checked_count,
-                "workflow_live_count": workflow_live_count,
-                "workflow_action_verified_count": workflow_action_verified_count,
-                "workflow_issue_count": workflow_issue_count,
-                "declared_invariant_count": len(declared_invs),
-                "redundant_rule_count": report.redundant_rule_count,
-                "exact_linear_ratio": exact_linear_ratio,
-                "fragment_counts": frag_counts,
             },
-            "class_proofs": class_proofs,
-            "action_proofs": action_proofs,
-            "invariant_proofs": invariant_proofs,
-            "when_branch_proofs": when_branch_proofs,
-            "workflow_liveness_proofs": workflow_liveness_proofs,
-            "redundant_rules": redundant_rules,
+            "checks": checks,
+            "fsm_details": fsm_details,
         }
 
-    def _prove_spec_unlocked(self, target_spec: Any) -> dict[str, Any]:
-        from .induction.prover import ProverUnavailableError, prove_blueprint
-
-        try:
-            report = prove_blueprint(target_spec, check_redundancy=True)
-        except ProverUnavailableError:
-            return {
-                "ok": True,
-                "prover_available": False,
-                "reason": "PROVER_UNAVAILABLE",
-                "message": "未安装可选形式化证明器依赖（核心运行态零影响）。",
-                "install_hint": "pip install 'open-ontology[prove]'",
-            }
-        with self._lock:
-            display = _merge_display(_load_base_display(), target_spec.display or {})
-            declared_invs = self._collect_invariants(display, spec_override=target_spec)
-            return self._format_proof_report_dict(report, display, declared_invs)
-
-    def _prove_draft_overlay(self, overlay: Any) -> dict[str, Any]:
-        from .induction.dsl import apply_overlay_to_spec
-
-        with self._lock:
-            preview_spec = apply_overlay_to_spec(self.runtime.spec, overlay)
-        return self._prove_spec_unlocked(preview_spec)
-
-    def prove_current_blueprint(
+    def run_static_check(
         self,
         actor: Actor,
         *,
@@ -1934,18 +2035,15 @@ class ConsoleService:
         with self._lock:
             display = self._merged_display()
             _, _, _, bp_fp = self._export_runtime_blueprint(display)
-            cache_key = (bp_fp, True)
-            if not force_refresh and cache_key in self._proof_cache:
-                cached_payload = copy.deepcopy(self._proof_cache[cache_key])
+            if not force_refresh and bp_fp in self._static_check_cache:
+                cached_payload = copy.deepcopy(self._static_check_cache[bp_fp])
                 cached_payload["cached"] = True
                 return cached_payload
-            live_spec = self.runtime.spec
-
-        result = self._prove_spec_unlocked(live_spec)
-        if result.get("prover_available"):
-            with self._lock:
-                self._proof_cache[cache_key] = copy.deepcopy(result)
-        return result
+            result = self._compute_static_health_unlocked(
+                self.runtime.spec, bp_fp, display
+            )
+            self._static_check_cache[bp_fp] = copy.deepcopy(result)
+            return result
 
     def list_objects(
         self,
@@ -4170,347 +4268,22 @@ class ConsoleService:
             "rls_scope": sorted(actor.clearance_tags),
         }
 
-    # -- M1 Isolated DOAL Drafts & Ontology Expert Agent -------------------
-    def _create_m1_draft(self, actor: Actor) -> _M1DraftSession:
-        from .induction.dsl import CustomerOverlaySpec
-
-        while len(self._m1_drafts) >= _MAX_M1_DRAFTS:
-            oldest_id = min(
-                self._m1_drafts,
-                key=lambda k: self._m1_drafts[k].last_used_at,
-            )
-            self._m1_drafts.pop(oldest_id, None)
-        now = _utc_now_iso()
-        did = f"M1D-{uuid.uuid4().hex[:8].upper()}"
-        display = self._merged_display()
-        _, _, _, _ = self._export_runtime_blueprint(display)
-        ov = CustomerOverlaySpec(
-            overlay_id=f"overlay_{did.lower()}",
-            description="交互式 M1 DOAL 扩展草稿",
-        )
-        sess = _M1DraftSession(
-            draft_id=did,
-            owner_actor_id=actor.actor_id,
-            created_at=now,
-            last_used_at=now,
-            overlay=ov,
-        )
-        self._m1_drafts[did] = sess
-        return sess
-
-    def _require_m1_draft(self, draft_id: str, actor: Actor) -> _M1DraftSession:
-        sess = self._m1_drafts.get(draft_id)
-        if sess is None:
-            raise ObjectNotFoundError(f"M1 draft {draft_id!r} not found")
-        if sess.owner_actor_id != actor.actor_id and actor.role not in self.admin_roles:
-            raise PermissionDeniedError(
-                f"actor {actor.actor_id!r} cannot access M1 draft {draft_id!r}"
-            )
-        sess.last_used_at = _utc_now_iso()
-        return sess
-
-    @staticmethod
-    def _overlay_has_changes(overlay: Any) -> bool:
-        return any(
-            bool(getattr(overlay, attr, None))
-            for attr in (
-                "add_roles",
-                "add_object_types",
-                "derive_object_types",
-                "add_disjoint_types",
-                "add_fields",
-                "add_relations",
-                "update_transitions",
-                "add_actions",
-                "update_actions",
-                "add_action_preconditions",
-                "restrict_allowed_roles",
-                "update_revert_roles",
-                "add_invariants",
-                "add_views",
-                "update_views",
-                "migrations",
-            )
-        )
-
-    @staticmethod
-    def _clean_overlay_export_dict(overlay: Any) -> dict[str, Any]:
-        dumped = overlay.model_dump(mode="json", exclude_defaults=True)
-        dumped.setdefault("overlay_id", str(getattr(overlay, "overlay_id", "")))
-        return dumped
-
-    @staticmethod
-    def _expr_to_zh(node: Any, display: Mapping[str, Any]) -> str:
-        field_labels = display.get("fields") or {}
-        if isinstance(node, Mapping):
-            if set(node.keys()) == {"lit"}:
-                return json.dumps(node["lit"], ensure_ascii=False)
-            if set(node.keys()) == {"ref"}:
-                ref_s = str(node["ref"])
-                parts = ref_s.split(".")
-                if len(parts) >= 2 and parts[0] in ("obj", "param"):
-                    prefix = "对象" if parts[0] == "obj" else "参数"
-                    fname = ".".join(parts[1:])
-                    flbl = field_labels.get(parts[1]) or parts[1]
-                    if len(parts) == 2 and flbl != parts[1]:
-                        return f"{prefix}.{flbl}({fname})"
-                return ref_s
-            op = str(node.get("op") or "")
-            if op == "and":
-                return " 且 ".join(
-                    ConsoleService._expr_to_zh(a, display) for a in (node.get("args") or ())
-                )
-            if op == "or":
-                return "(" + " 或 ".join(
-                    ConsoleService._expr_to_zh(a, display) for a in (node.get("args") or ())
-                ) + ")"
-            if op == "not":
-                return f"非({ConsoleService._expr_to_zh(node.get('arg'), display)})"
-            op_map = {
-                "eq": "=",
-                "ne": "!=",
-                "lt": "<",
-                "le": "<=",
-                "gt": ">",
-                "ge": ">=",
-                "add": "+",
-                "sub": "-",
-                "mul": "*",
-                "div": "/",
-                "in": "属于",
-                "not_in": "不属于",
-            }
-            if op in op_map:
-                l_s = ConsoleService._expr_to_zh(node.get("left"), display)
-                r_s = ConsoleService._expr_to_zh(node.get("right"), display)
-                return f"({l_s} {op_map[op]} {r_s})"
-            if op in ("exists", "not_exists", "count_eq", "count_ge", "count_le"):
-                ot = node.get("object_type", "")
-                where_s = (
-                    ConsoleService._expr_to_zh(node.get("where"), display)
-                    if node.get("where")
-                    else "任意"
-                )
-                return f"{op}({ot}: {where_s})"
-            return json.dumps(node, ensure_ascii=False)
-        return json.dumps(node, ensure_ascii=False)
-
-    @classmethod
-    def _render_doal_clauses_zh(
-        cls,
-        overlay: Any,
-        display: Mapping[str, Any],
-    ) -> list[str]:
-        obj_labels = {**(display.get("objects") or {}), **((overlay.display or {}).get("objects") or {})}
-        field_labels = {**(display.get("fields") or {}), **((overlay.display or {}).get("fields") or {})}
-        act_labels = {**(display.get("actions") or {}), **((overlay.display or {}).get("actions") or {})}
-        clauses: list[str] = []
-
-        for ot in (*overlay.add_object_types, *overlay.derive_object_types):
-            lbl = obj_labels.get(ot.name) or ot.display_label or ot.name
-            ext = f"继承自 {obj_labels.get(ot.extends) or ot.extends}" if ot.extends else "独立根类型"
-            f_parts = []
-            for fld in ot.fields:
-                flags = []
-                if fld.non_negative:
-                    flags.append("非负")
-                if fld.required:
-                    flags.append("必填")
-                flbl = field_labels.get(fld.name) or fld.name
-                f_parts.append(
-                    f"{flbl}({fld.name}:{fld.field_type}" + (f",{','.join(flags)}" if flags else "") + ")"
-                )
-            rel_parts = []
-            for rel in ot.relations:
-                bound = f"[{rel.min_cardinality},{rel.max_cardinality if rel.max_cardinality is not None else '∞'}]"
-                rel_parts.append(f"{rel.field}->{rel.target_type} {bound}")
-            detail = "；".join(
-                p
-                for p in (
-                    ext,
-                    f"字段: {', '.join(f_parts)}" if f_parts else "",
-                    f"关系: {', '.join(rel_parts)}" if rel_parts else "",
-                    f"状态机分支: {len(ot.transitions)} 态" if ot.transitions else "",
-                )
-                if p
-            )
-            clauses.append(f"新增实体「{lbl}({ot.name})」：{detail}")
-
-        for ot_name, flds in overlay.add_fields.items():
-            olbl = obj_labels.get(ot_name) or ot_name
-            f_desc = ", ".join(
-                f"{f.name}:{f.field_type}" + ("[非负]" if f.non_negative else "")
-                for f in flds
-            )
-            clauses.append(f"单调扩展「{olbl}({ot_name})」新增字段：{f_desc}")
-
-        for ot_name, rels in overlay.add_relations.items():
-            olbl = obj_labels.get(ot_name) or ot_name
-            r_desc = ", ".join(
-                f"{r.field}->{r.target_type}[{r.min_cardinality},{r.max_cardinality if r.max_cardinality is not None else '∞'}]"
-                for r in rels
-            )
-            clauses.append(f"单调扩展「{olbl}({ot_name})」新增关系：{r_desc}")
-
-        for ot_name, trans in overlay.update_transitions.items():
-            olbl = obj_labels.get(ot_name) or ot_name
-            clauses.append(f"收窄实体「{olbl}({ot_name})」状态机跃迁为：{json.dumps(trans, ensure_ascii=False)}")
-
-        for a, b in overlay.add_disjoint_types:
-            clauses.append(f"声明本体互斥公理：{a} ⊓ {b} = ⊥（实例不可交叉重叠）")
-
-        for act in overlay.add_actions:
-            albl = act_labels.get(act.name) or act.display_label or act.name
-            pres = [
-                f"{p.code}({cls._expr_to_zh(p.must_hold, display)})"
-                for p in act.preconditions
-            ]
-            muts = []
-            for m in act.mutations:
-                assigns = ", ".join(
-                    f"{k} := {cls._expr_to_zh(v, display)}"
-                    for k, v in m.set_fields.items()
-                )
-                guard = f"当({cls._expr_to_zh(m.when, display)}) " if m.when is not None else ""
-                muts.append(f"{guard}{m.op} {m.object_type} [{assigns}]")
-            clauses.append(
-                f"新增 Rule 动作「{albl}({act.name})」[角色:{','.join(act.allowed_roles)}]："
-                + (f"前置=[{'; '.join(pres)}]，" if pres else "")
-                + f"变更=[{'; '.join(muts)}]"
-            )
-
-        for inv in overlay.add_invariants:
-            guard = f"当({cls._expr_to_zh(inv.when, display)}) " if inv.when is not None else ""
-            clauses.append(
-                f"新增红线不变量「{inv.name}[{inv.code}]」作用于 {inv.target_type}："
-                f"{guard}必须满足 {cls._expr_to_zh(inv.must_hold, display)}"
-            )
-
-        return clauses
-
-    @staticmethod
-    def _coerce_field_spec_dict(raw: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:
-        d = dict(raw)
-        disp_lbl = str(d.pop("display_label", "") or "").strip() or None
-        if "field_type" not in d and "type" in d:
-            d["field_type"] = d.pop("type")
-        ft_map = {"integer": "int", "number": "float", "string": "str", "boolean": "bool"}
-        raw_ft = str(d.get("field_type") or "str").strip().lower()
-        d["field_type"] = ft_map.get(raw_ft, raw_ft)
-        allowed_keys = {
-            "name",
-            "field_type",
-            "default",
-            "required",
-            "primary_key",
-            "auto_id",
-            "owned",
-            "masked_roles",
-            "non_negative",
-            "description",
-        }
-        return {k: v for k, v in d.items() if k in allowed_keys}, disp_lbl
-
-    @staticmethod
-    def _coerce_relation_spec_dict(raw: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:
-        d = dict(raw)
-        disp_lbl = str(d.pop("display_label", "") or "").strip() or None
-        if "target_type" not in d and "target" in d:
-            d["target_type"] = d.pop("target")
-        if "field" not in d and "name" in d:
-            d["field"] = d.pop("name")
-        allowed_keys = {
-            "field",
-            "target_type",
-            "multiple",
-            "owned",
-            "required",
-            "min_cardinality",
-            "max_cardinality",
-            "description",
-        }
-        return {k: v for k, v in d.items() if k in allowed_keys}, disp_lbl
-
-    @staticmethod
-    def _coerce_invariant_rule_dict(
-        raw: Mapping[str, Any],
-        *,
-        default_id_param: str | None = None,
-    ) -> dict[str, Any]:
-        d = dict(raw)
-        name_s = str(d.get("name") or "rule").strip()
-        if not d.get("code"):
-            d["code"] = re.sub(r"[^A-Z0-9_]", "_", name_s.upper()).strip("_") or "RULE_VIOLATION"
-        if default_id_param and not d.get("id_param"):
-            d["id_param"] = default_id_param
-        allowed_keys = {"name", "code", "target_type", "id_param", "when", "must_hold", "description"}
-        return {k: v for k, v in d.items() if k in allowed_keys}
-
-    @staticmethod
-    def _coerce_mutation_spec_dict(
-        raw: Mapping[str, Any],
-        *,
-        pk_lookup: Mapping[str, str],
-    ) -> dict[str, Any]:
-        d = dict(raw)
-        ot_n = str(d.get("object_type") or "").strip()
-        if not d.get("id_param") and ot_n in pk_lookup:
-            d["id_param"] = pk_lookup[ot_n]
-        allowed_keys = {"op", "object_type", "id_param", "target_ref", "when", "set_fields"}
-        return {k: v for k, v in d.items() if k in allowed_keys}
-
-    def _merged_draft_display(self, overlay: Any) -> dict[str, Any]:
-        base_disp = self._merged_display()
-        extra = getattr(overlay, "display", None) or {}
-        return _merge_display(base_disp, extra)
-
-    def _validate_candidate_overlay(self, candidate: Any) -> Any:
-        from .induction.dsl import apply_overlay_to_spec
-
-        return apply_overlay_to_spec(self.runtime.spec, candidate)
-
-    def _build_draft_bundle(
-        self,
-        draft: _M1DraftSession,
-        actor: Actor,
-        *,
-        proof_report: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        from .induction.dsl import apply_overlay_to_spec
-
-        has_changes = self._overlay_has_changes(draft.overlay)
-        preview_spec = apply_overlay_to_spec(self.runtime.spec, draft.overlay)
-        preview_bp = self._build_blueprint_from_spec(
-            preview_spec,
-            actor,
-            draft_overlay=draft.overlay if has_changes else None,
-        )
-        disp = self._merged_draft_display(draft.overlay)
-        clauses_zh = self._render_doal_clauses_zh(draft.overlay, disp)
-        resolved_proof = proof_report if proof_report is not None else draft.last_proof
-        return {
-            "draft_id": draft.draft_id,
-            "draft_overlay": self._clean_overlay_export_dict(draft.overlay),
-            "draft_has_changes": has_changes,
-            "draft_clauses_zh": clauses_zh,
-            "preview_blueprint": preview_bp,
-            "proof_report": resolved_proof,
-            "escalations": list(draft.escalations),
-        }
-
+    # -- M1 Read-Only Code-First Ontology Advisor --------------------------
     @staticmethod
     def _build_m1_expert_tools() -> list[dict[str, Any]]:
-        """Declare strictly declarative DOAL M1 modeling + Z3 + escalation tools."""
         return [
             {
                 "type": "function",
                 "function": {
                     "name": "inspect_m1_blueprint",
-                    "description": "查看当前基座模型及草稿中所有的实体、子类继承、字段、关系、动作、不变量与互斥公理。",
+                    "description": "只读检查当前 M1 本体模型的实体类型、字段、关系外键、状态机、治理动作与硬红线不变量。",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "include_draft": {"type": "boolean", "default": True},
+                            "object_type": {
+                                "type": "string",
+                                "description": "可选：仅查看指定实体类型的详细字段、关系与状态机。",
+                            }
                         },
                     },
                 },
@@ -4518,287 +4291,60 @@ class ConsoleService:
             {
                 "type": "function",
                 "function": {
-                    "name": "upsert_draft_object",
-                    "description": "在当前 DOAL 草稿层新增或更新实体类型（设置 extends 可创建单调继承子类；严禁覆盖基座标准实体）。",
+                    "name": "run_static_check",
+                    "description": "执行确定性静态健康体检（继承无环、子类 LSP 单调性、外键完整性、状态机 BFS 终态可达性、动作与角色绑定）。",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "description": "PascalCase 实体类名"},
-                            "display_label": {"type": "string", "description": "实体中文名称"},
-                            "extends": {"type": "string", "description": "可选父类名（创建子类时填基座或草稿父类名）"},
-                            "primary_key": {"type": "string", "description": "主键字段名（若 extends 非空则继承父类主键，无需改写）"},
-                            "fields": {
-                                "type": "array",
-                                "description": "新增或细化字段列表，每项含 name, field_type(str|int|float|bool), default, required, non_negative, display_label",
-                                "items": {"type": "object"},
-                            },
-                            "relations": {
-                                "type": "array",
-                                "description": "语义关系列表，每项含 field, target_type, multiple, required, min_cardinality, max_cardinality, display_label",
-                                "items": {"type": "object"},
-                            },
-                            "status_field": {"type": "string"},
-                            "initial_statuses": {"type": "array", "items": {"type": "string"}},
-                            "transitions": {"type": "object"},
+                            "force_refresh": {"type": "boolean"},
                         },
-                        "required": ["name"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "extend_base_object",
-                    "description": "向已有基座实体单调追加新字段、新关系或收窄状态机（严格遵守 LSP，禁止删改基座契约）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "object_type": {"type": "string"},
-                            "add_fields": {"type": "array", "items": {"type": "object"}},
-                            "add_relations": {"type": "array", "items": {"type": "object"}},
-                            "narrow_transitions": {"type": "object"},
-                        },
-                        "required": ["object_type"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "delete_draft_object",
-                    "description": "删除当前草稿中新增的实体或子类（系统将物理阻断任何删除基座实体的请求）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"name": {"type": "string"}},
-                        "required": ["name"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "upsert_draft_link",
-                    "description": "为草稿实体新增/更新语义关系，或为基座实体追加扩展语义关系（含最小/最大基数约束）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "source_object": {"type": "string"},
-                            "field": {"type": "string"},
-                            "target_type": {"type": "string"},
-                            "multiple": {"type": "boolean"},
-                            "required": {"type": "boolean"},
-                            "min_cardinality": {"type": "integer"},
-                            "max_cardinality": {"type": ["integer", "null"]},
-                            "display_label": {"type": "string"},
-                        },
-                        "required": ["source_object", "field", "target_type"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "delete_draft_link",
-                    "description": "删除草稿中新增的语义关系（禁止删除基座关系）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "source_object": {"type": "string"},
-                            "field": {"type": "string"},
-                        },
-                        "required": ["source_object", "field"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "upsert_draft_rule_action",
-                    "description": "在草稿层新增或更新纯声明式 Rule 动作（支持 JSON AST 前置条件 preconditions 与有限分支守卫 when 的 mutations）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "display_label": {"type": "string"},
-                            "description": {"type": "string"},
-                            "allowed_roles": {"type": "array", "items": {"type": "string"}},
-                            "params": {"type": "array", "items": {"type": "object"}},
-                            "preconditions": {"type": "array", "items": {"type": "object"}},
-                            "mutations": {"type": "array", "items": {"type": "object"}},
-                        },
-                        "required": ["name", "mutations"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "delete_draft_rule_action",
-                    "description": "删除草稿中新增的 Rule 动作（禁止删除或改写基座动作及原语）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"name": {"type": "string"}},
-                        "required": ["name"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "upsert_draft_invariant",
-                    "description": "在草稿层新增或更新一条作用于目标实体全实例的声明式红线不变量。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "code": {"type": "string"},
-                            "target_type": {"type": "string"},
-                            "must_hold": {"type": "object"},
-                            "when": {"type": ["object", "null"]},
-                            "description": {"type": "string"},
-                        },
-                        "required": ["name", "code", "target_type", "must_hold"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "delete_draft_invariant",
-                    "description": "删除草稿中新增的红线不变量（禁止删除基座红线）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"name": {"type": "string"}},
-                        "required": ["name"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "upsert_draft_disjoint",
-                    "description": "在草稿层声明两个本体类型互斥（DisjointWith）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "type_a": {"type": "string"},
-                            "type_b": {"type": "string"},
-                        },
-                        "required": ["type_a", "type_b"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "delete_draft_disjoint",
-                    "description": "删除草稿中新增的互斥公理（禁止删除基座互斥公理）。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "type_a": {"type": "string"},
-                            "type_b": {"type": "string"},
-                        },
-                        "required": ["type_a", "type_b"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "prove_draft_mathematics",
-                    "description": "调用 Z3 SMT 形式化定理证明器对「基座 + 当前 DOAL 草稿」执行 PO-1~PO-4（类可满足性/死类检测、LSP、死锁、Hoare 不变量保持、冗余规则）全面数学证明。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {},
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "escalate_to_edit_function",
-                    "description": "当用户提出超出可判定一阶/QF_LIA DOAL 边界的图灵完备需求（如任意递归图遍历、循环批处理、非线性物理算法、密码/外部 IO）时，提交工程升级提案并拒绝伪造近似 DOAL。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "title": {"type": "string"},
-                            "reason": {"type": "string"},
-                            "affected_objects": {"type": "array", "items": {"type": "string"}},
-                            "specification_notes": {"type": "string"},
-                        },
-                        "required": ["title", "reason"],
                     },
                 },
             },
         ]
 
-    def _build_m1_expert_system_prompt(
-        self,
-        actor: Actor,
-        draft: _M1DraftSession,
-    ) -> str:
-        from .induction.dsl import apply_overlay_to_spec
-
-        preview_spec = apply_overlay_to_spec(self.runtime.spec, draft.overlay)
-        disp = self._merged_draft_display(draft.overlay)
+    def _build_m1_expert_system_prompt(self, actor: Actor) -> str:
+        spec = self.runtime.spec
+        disp = self._merged_display()
         obj_labels = disp.get("objects") or {}
         act_labels = disp.get("actions") or {}
-        tbox = describe_tbox(preview_spec)
-        behavior = describe_behavior(preview_spec)
-        base_type_names = sorted(self.runtime.spec.object_types.keys())
-        base_action_names = sorted(self.runtime.spec.actions.keys())
-        base_inv_names = sorted(
-            set(self.runtime.spec.invariants.keys())
-            | set(self.runtime.spec.transition_invariants.keys())
-        )
-        valid_roles = sorted(preview_spec.roles.keys())
-
-        entities_summary = [
-            {
-                "name": ot["name"],
-                "display_label": obj_labels.get(ot["name"]) or ot["name"],
-                "primary_key": ot["primary_key"],
-                "extends": getattr(preview_spec.get_object_type(ot["name"]), "__extends_type__", None),
-                "is_base": ot["name"] in self.runtime.spec.object_types,
-                "fields": [f["name"] for f in ot.get("fields", ())],
-            }
-            for ot in tbox["object_types"]
-        ]
+        tbox = describe_tbox(spec)
+        behavior = describe_behavior(spec)
         summary_json = json.dumps(
             {
-                "draft_id": draft.draft_id,
                 "actor_role": actor.role,
-                "declared_roles": valid_roles,
-                "base_immutable_types": base_type_names,
-                "base_immutable_actions": base_action_names,
-                "base_immutable_invariants": base_inv_names,
-                "current_entities": entities_summary,
-                "current_actions": [
+                "declared_roles": sorted(spec.roles.keys()),
+                "object_types": [
+                    {
+                        "name": ot["name"],
+                        "display_label": obj_labels.get(ot["name"]) or ot["name"],
+                        "primary_key": ot["primary_key"],
+                        "extends": getattr(spec.get_object_type(ot["name"]), "__extends_type__", None),
+                        "fields": [f["name"] for f in ot.get("fields", ())],
+                    }
+                    for ot in tbox["object_types"]
+                ],
+                "actions": [
                     {
                         "name": a["name"],
                         "display_label": act_labels.get(a["name"]) or a["name"],
-                        "implementation_kind": preview_spec.actions[a["name"]].implementation_kind,
+                        "implementation_kind": spec.actions[a["name"]].implementation_kind,
                     }
                     for a in behavior["actions"]
                 ],
-                "current_clauses_zh": self._render_doal_clauses_zh(draft.overlay, disp),
+                "invariants": sorted(
+                    set(spec.invariants.keys()) | set(spec.transition_invariants.keys())
+                ),
             },
             ensure_ascii=False,
         )
         return (
-            "你是 OpenOntology M1 本体架构专家（DOAL 形式化建模引擎 + Z3 定理证明顾问）。\n"
-            "严格遵循以下核心原则：\n"
-            "1. **两层严格边界**：\n"
-            "   - `base_immutable_*` 为基座标准契约，只读 + 仅支持单调扩展（`extend_base_object` 或通过 `upsert_draft_object(..., extends=...)` 派生严格子类）。禁止删除、覆盖或弱化基座类型/字段/关系/动作/状态机/不变量。\n"
-            "   - 草稿层 (`draft_*`) 中的新增实体、子类、关系、Rule 动作、不变量和互斥公理支持完整增删改查 (CRUD)。\n"
-            "2. **纯声明式 DOAL JSON AST 语法**：\n"
-            "   - 比较/逻辑表达式：`{\"op\": \"eq|ne|lt|le|gt|ge|add|sub|mul|div|in|not_in\", \"left\": <expr>, \"right\": <expr>}`，`{\"op\": \"and|or\", \"args\": [...]}`，`{\"op\": \"not\", \"arg\": <expr>}`；\n"
-            "   - 引用 `{\"ref\": \"obj.<字段>\"}`、`{\"ref\": \"param.<参数>\"}`、`{\"ref\": \"actor.role\"}`；字面量 `{\"lit\": 值}`；\n"
-            "   - 创建子类时若沿用父类主键，无需重传 `primary_key`；给 `extend_base_object` 加扩展字段建议优先 `x_` 前缀；新增 Rule 动作若希望立即通过 Hoare `wp` 证明且无违例，请注意为减值/上限等操作配齐声明式前置条件 `preconditions` 或分支守卫 `when`！\n"
-            "3. **图灵完备边界升级 (AG-3)**：遇到任意深度图递归、动态循环遍历、非线性数值迭代或需自定义外部代码原语的需求，必须调用 `escalate_to_edit_function`，绝不伪造近似规则。\n"
-            "4. **修改即证明**：每次修改草稿后，务必调用 `prove_draft_mathematics` 获取 Z3 PO-1~PO-7 数学证明结果（关注死类 `UNSATISFIABLE_CLASS` 极小冲突核、Hoare / EditFunction 契约反例、空真契约 `VACUOUS_CONTRACT`、`when` 分支缺口/重叠与工作流死锁 `ACTION_CHAIN_DEADLOCKED`），并在分析 EditFunction 冲突时准确引用 `inspect_m1_blueprint` 返回的 `contract`（`modifies`/`ensures`）条款。\n\n"
-            f"当前 M1 建模上下文：\n{summary_json}"
+            "你是 OpenOntology M1 本体架构顾问（Code-First 原生 Python 建模与扩展副驾）。\n"
+            "严格遵循以下原则：\n"
+            "1. **代码优先与 Git PR 治理**：你只读取当前 M1 蓝图并执行确定性静态体检，绝不在运行态热改模型；所有客户扩展均以原生 Python 代码提交 Git PR + CI 验证。\n"
+            "2. **单调只增不破扩展规范**：为客户起草扩展代码时，优先展示基于 `OverlayBuilder` / `@spec.edit_function` + `declare_action` / `@spec.invariant` 的简洁 Python 代码片段，新增客户字段统一使用 `x_` 前缀，禁止删除或弱化标准基座字段、不变量与状态机约束。\n"
+            "3. **基于事实回答**：回答实体、关系、动作、红线与状态机问题前，可调用 `inspect_m1_blueprint` 或 `run_static_check` 获取精确模型事实。\n\n"
+            f"当前 M1 模型摘要：\n{summary_json}"
         )
 
     def _execute_m1_expert_tool(
@@ -4806,579 +4352,78 @@ class ConsoleService:
         tool_name: str,
         raw_args: Mapping[str, Any],
         actor: Actor,
-        draft_id: str,
         tool_trace: list[dict[str, Any]],
-        mutated_flag: list[bool],
+        static_report_holder: list[dict[str, Any] | None],
     ) -> dict[str, Any]:
-        from .induction.dsl import (
-            ActionBlueprint,
-            ActionMutationSpec,
-            FieldSpec,
-            InvariantRuleSpec,
-            ObjectTypeBlueprint,
-            RelationSpec,
-            apply_overlay_to_spec,
-        )
-
-        # Tool 12 runs Z3 without holding self._lock for proof execution
-        if tool_name == "prove_draft_mathematics":
-            with self._lock:
-                draft = self._require_m1_draft(draft_id, actor)
-                ov_copy = copy.deepcopy(draft.overlay)
-            try:
-                proof = self._prove_draft_overlay(ov_copy)
-            except (OpenOntologyError, ValueError, ValidationError) as exc:
-                err_code = getattr(exc, "code", None) or "INVALID_DOAL_DRAFT"
-                tool_trace.append(
-                    {"tool": "prove_draft_mathematics", "summary": f"Z3 建模核验失败（{err_code}）", "ok": False}
-                )
-                return {"ok": False, "error_code": err_code, "error": str(exc)}
-            with self._lock:
-                draft = self._require_m1_draft(draft_id, actor)
-                draft.last_proof = proof
-                disp = self._merged_draft_display(draft.overlay)
-                clauses_zh = self._render_doal_clauses_zh(draft.overlay, disp)
-            if not proof.get("prover_available"):
-                tool_trace.append(
-                    {"tool": "prove_draft_mathematics", "summary": "Z3 未安装（降级跳过）", "ok": True}
-                )
-                return {**proof, "draft_clauses_zh": clauses_zh}
-            verdict = str(proof.get("verdict") or "ISSUES_FOUND")
-            ok_flag = verdict == "PROVEN_CLEAN"
+        if tool_name == "run_static_check":
+            report = self.run_static_check(
+                actor, force_refresh=bool(raw_args.get("force_refresh", False))
+            )
+            static_report_holder[0] = report
+            verdict = report.get("verdict", "HEALTHY")
             tool_trace.append(
                 {
-                    "tool": "prove_draft_mathematics",
-                    "summary": "Z3 全路径证明通过" if ok_flag else f"Z3 发现冲突（{verdict}）",
+                    "tool": "run_static_check",
+                    "summary": (
+                        f"静态体检通过（{report['summary']['passed_checks']}/{report['summary']['total_checks']} 项）"
+                        if verdict == "HEALTHY"
+                        else f"静态体检发现异常（{report['summary']['failed_checks']} 项）"
+                    ),
+                    "ok": True,
+                }
+            )
+            return report
+
+        if tool_name == "inspect_m1_blueprint":
+            with self._lock:
+                bp_dict = self._build_blueprint_from_spec(self.runtime.spec, actor)
+            ot_filter = str(raw_args.get("object_type") or "").strip()
+            ots = bp_dict["object_types"]
+            if ot_filter:
+                ots = [o for o in ots if o["name"] == ot_filter]
+            tool_trace.append(
+                {
+                    "tool": "inspect_m1_blueprint",
+                    "summary": (
+                        f"检查实体 {ot_filter}"
+                        if ot_filter
+                        else f"检查模型契约（{bp_dict['summary']['object_type_count']} 类 · {bp_dict['summary']['action_count']} 动作）"
+                    ),
                     "ok": True,
                 }
             )
             return {
                 "ok": True,
-                "verdict": verdict,
-                "summary": proof.get("summary"),
-                "class_proofs": [
-                    cp for cp in (proof.get("class_proofs") or ()) if cp.get("status") != "SATISFIABLE"
+                "summary": bp_dict["summary"],
+                "object_types": [
+                    {
+                        "name": o["name"],
+                        "display_label": o["display_label"],
+                        "extends": o.get("extends"),
+                        "primary_key": o["primary_key"],
+                        "fields": [f["name"] for f in o["fields"]],
+                        "transitions": o["transitions"],
+                    }
+                    for o in ots
                 ],
-                "action_proofs": [
-                    ap for ap in (proof.get("action_proofs") or ()) if ap.get("status") != "REACHABLE"
+                "actions": [
+                    {
+                        "name": a["name"],
+                        "display_label": a["display_label"],
+                        "implementation_kind": a["implementation_kind"],
+                        "allowed_roles": a["allowed_roles"],
+                        "touched_object_types": a["touched_object_types"],
+                    }
+                    for a in bp_dict["actions"]
                 ],
-                "invariant_proofs": [
-                    ip
-                    for ip in (proof.get("invariant_proofs") or ())
-                    if ip.get("status") not in ("PROVED", "CONTRACT_PROVED")
+                "invariants": [
+                    {"name": i["name"], "code": i["code"], "description": i["description"]}
+                    for i in bp_dict["invariants"]
                 ],
-                "when_branch_proofs": [
-                    wp
-                    for wp in (proof.get("when_branch_proofs") or ())
-                    if wp.get("status") not in ("EXHAUSTIVE", "CONDITIONAL_SIDE_EFFECT")
-                ],
-                "workflow_liveness_proofs": [
-                    wf
-                    for wf in (proof.get("workflow_liveness_proofs") or ())
-                    if wf.get("status") not in ("LIVE", "GRAPH_LIVE_PARTIAL_ACTIONS")
-                ],
-                "redundant_rules": proof.get("redundant_rules") or [],
-                "draft_clauses_zh": clauses_zh,
             }
 
-        with self._lock:
-            draft = self._require_m1_draft(draft_id, actor)
-            base_spec = self.runtime.spec
-            base_ot_names = set(base_spec.object_types.keys())
-            base_act_names = set(base_spec.actions.keys())
-            base_inv_names = set(base_spec.invariants.keys()) | set(base_spec.transition_invariants.keys())
-            base_disjoints = {
-                tuple(sorted((str(a), str(b))))
-                for a, b in (getattr(base_spec, "__disjoint_types__", ()) or ())
-            }
-            valid_roles = sorted(base_spec.roles.keys())
-
-            def _pk_lookup(spec_obj: Any, candidate_ov: Any) -> dict[str, str]:
-                m = {k: cls.primary_key_name() for k, cls in spec_obj.object_types.items()}
-                for ot_item in (*candidate_ov.add_object_types, *candidate_ov.derive_object_types):
-                    if ot_item.extends and ot_item.extends in m:
-                        m[ot_item.name] = m[ot_item.extends]
-                    else:
-                        m[ot_item.name] = ot_item.primary_key
-                return m
-
-            def _fail(tool_lbl: str, code: str, msg: str) -> dict[str, Any]:
-                tool_trace.append({"tool": tool_name, "summary": f"{tool_lbl} 拒绝（{code}）", "ok": False})
-                return {"ok": False, "error_code": code, "error": msg}
-
-            def _commit_candidate(candidate_ov: Any, trace_msg: str) -> dict[str, Any]:
-                preview_spec = apply_overlay_to_spec(base_spec, candidate_ov)
-                draft.overlay = candidate_ov
-                draft.last_proof = None
-                mutated_flag[0] = True
-                disp = self._merged_draft_display(draft.overlay)
-                clauses_zh = self._render_doal_clauses_zh(draft.overlay, disp)
-                tool_trace.append({"tool": tool_name, "summary": trace_msg, "ok": True})
-                return {
-                    "ok": True,
-                    "draft_id": draft.draft_id,
-                    "object_count": len(preview_spec.object_types),
-                    "draft_clauses_zh": clauses_zh,
-                }
-
-            if tool_name == "inspect_m1_blueprint":
-                inc = bool(raw_args.get("include_draft", True))
-                target_sp = apply_overlay_to_spec(base_spec, draft.overlay) if inc else base_spec
-                bp_dict = self._build_blueprint_from_spec(
-                    target_sp,
-                    actor,
-                    draft_overlay=draft.overlay if (inc and self._overlay_has_changes(draft.overlay)) else None,
-                )
-                tool_trace.append(
-                    {
-                        "tool": "inspect_m1_blueprint",
-                        "summary": f"检查模型契约（{bp_dict['summary']['object_type_count']} 类 · {bp_dict['summary']['action_count']} 动作）",
-                        "ok": True,
-                    }
-                )
-                return {
-                    "ok": True,
-                    "summary": bp_dict["summary"],
-                    "object_types": [
-                        {
-                            "name": o["name"],
-                            "display_label": o["display_label"],
-                            "extends": o.get("extends"),
-                            "primary_key": o["primary_key"],
-                            "draft_status": o.get("draft_status", "base"),
-                            "fields": [f["name"] for f in o["fields"]],
-                            "transitions": o["transitions"],
-                        }
-                        for o in bp_dict["object_types"]
-                    ],
-                    "links": [
-                        {
-                            "source": lk["source"],
-                            "field": lk["field"],
-                            "target": lk["target"],
-                            "min_cardinality": lk.get("min_cardinality", 0),
-                            "max_cardinality": lk.get("max_cardinality"),
-                            "draft_status": lk.get("draft_status", "base"),
-                        }
-                        for lk in bp_dict["links"]
-                    ],
-                    "actions": [
-                        {
-                            "name": a["name"],
-                            "implementation_kind": a["implementation_kind"],
-                            "draft_status": a.get("draft_status", "base"),
-                            **(
-                                {"contract": a["contract"]}
-                                if a.get("contract") is not None
-                                else {}
-                            ),
-                        }
-                        for a in bp_dict["actions"]
-                    ],
-                    "invariants": bp_dict["invariants"],
-                    "disjoint_types": bp_dict.get("disjoint_types", []),
-                }
-
-            if tool_name == "upsert_draft_object":
-                name = str(raw_args.get("name") or "").strip()
-                if not name:
-                    return _fail("定义实体", "INVALID_IDENTIFIER", "object name is required")
-                if name in base_ot_names:
-                    return _fail(
-                        f"覆盖实体 {name}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"不能覆盖或重定义基座标准实体 {name!r}，请使用 extend_base_object 扩展或设置 extends 派生子类。",
-                    )
-                extends = str(raw_args.get("extends") or "").strip() or None
-                disp_lbl = str(raw_args.get("display_label") or "").strip()
-                candidate = copy.deepcopy(draft.overlay)
-
-                try:
-                    raw_fields = list(raw_args.get("fields") or ())
-                    coerced_fields: list[FieldSpec] = []
-                    for rf in raw_fields:
-                        f_dict, f_lbl = self._coerce_field_spec_dict(rf)
-                        f_obj = FieldSpec(**f_dict)
-                        coerced_fields.append(f_obj)
-                        if f_lbl:
-                            candidate.display.setdefault("fields", {})[f_obj.name] = f_lbl
-
-                    raw_rels = list(raw_args.get("relations") or ())
-                    coerced_rels: list[RelationSpec] = []
-                    for rr in raw_rels:
-                        r_dict, r_lbl = self._coerce_relation_spec_dict(rr)
-                        r_obj = RelationSpec(**r_dict)
-                        coerced_rels.append(r_obj)
-                        if r_lbl:
-                            candidate.display.setdefault("fields", {})[r_obj.field] = r_lbl
-
-                    ot_kwargs: dict[str, Any] = {
-                        "name": name,
-                        "fields": coerced_fields,
-                        "relations": coerced_rels,
-                    }
-                    if extends is not None:
-                        ot_kwargs["extends"] = extends
-                    raw_pk = raw_args.get("primary_key")
-                    sub_field_names = {f.name for f in coerced_fields}
-                    if raw_pk and (not extends or (raw_pk != "id" or "id" in sub_field_names)):
-                        ot_kwargs["primary_key"] = str(raw_pk)
-                    if raw_args.get("status_field") and (not extends or raw_args.get("status_field") != "status"):
-                        ot_kwargs["status_field"] = str(raw_args["status_field"])
-                    if raw_args.get("initial_statuses") is not None:
-                        ot_kwargs["initial_statuses"] = list(raw_args["initial_statuses"])
-                    if raw_args.get("transitions") is not None:
-                        ot_kwargs["transitions"] = {
-                            str(k): list(v) for k, v in dict(raw_args["transitions"]).items()
-                        }
-                    if disp_lbl:
-                        ot_kwargs["display_label"] = disp_lbl
-                        candidate.display.setdefault("objects", {})[name] = disp_lbl
-
-                    ot_bp = ObjectTypeBlueprint(**ot_kwargs)
-                    candidate.add_object_types = [o for o in candidate.add_object_types if o.name != name]
-                    candidate.derive_object_types = [o for o in candidate.derive_object_types if o.name != name]
-                    if extends is not None:
-                        candidate.derive_object_types.append(ot_bp)
-                    else:
-                        candidate.add_object_types.append(ot_bp)
-                    return _commit_candidate(candidate, f"草稿写入实体 {disp_lbl or name}({name})")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(
-                        f"定义实体 {name}",
-                        getattr(exc, "code", None) or "LSP_OR_SCHEMA_ERROR",
-                        str(exc),
-                    )
-
-            if tool_name == "extend_base_object":
-                ot_name = str(raw_args.get("object_type") or "").strip()
-                if ot_name not in base_ot_names:
-                    return _fail(
-                        f"扩展实体 {ot_name}",
-                        "UNKNOWN_OBJECT_TYPE",
-                        f"{ot_name!r} 不是当前基座实体；若为草稿实体请使用 upsert_draft_object。",
-                    )
-                base_cls = base_spec.object_types[ot_name]
-                candidate = copy.deepcopy(draft.overlay)
-                try:
-                    for rf in raw_args.get("add_fields") or ():
-                        f_dict, f_lbl = self._coerce_field_spec_dict(rf)
-                        f_obj = FieldSpec(**f_dict)
-                        if f_obj.name in base_cls.model_fields:
-                            return _fail(
-                                f"修改基座字段 {ot_name}.{f_obj.name}",
-                                "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                                f"禁止修改基座已有字段 {ot_name}.{f_obj.name}；请使用新增扩展字段（如 x_ 前缀）或 derive subtype。",
-                            )
-                        cur_list = [f for f in candidate.add_fields.get(ot_name, []) if f.name != f_obj.name]
-                        cur_list.append(f_obj)
-                        candidate.add_fields[ot_name] = cur_list
-                        if f_lbl:
-                            candidate.display.setdefault("fields", {})[f_obj.name] = f_lbl
-
-                    for rr in raw_args.get("add_relations") or ():
-                        r_dict, r_lbl = self._coerce_relation_spec_dict(rr)
-                        r_obj = RelationSpec(**r_dict)
-                        if r_obj.field in base_cls.model_fields:
-                            return _fail(
-                                f"修改基座关系 {ot_name}.{r_obj.field}",
-                                "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                                f"禁止覆盖基座已有关系字段 {ot_name}.{r_obj.field}。",
-                            )
-                        cur_rels = [r for r in candidate.add_relations.get(ot_name, []) if r.field != r_obj.field]
-                        cur_rels.append(r_obj)
-                        candidate.add_relations[ot_name] = cur_rels
-                        if r_lbl:
-                            candidate.display.setdefault("fields", {})[r_obj.field] = r_lbl
-
-                    if raw_args.get("narrow_transitions") is not None:
-                        candidate.update_transitions[ot_name] = {
-                            str(k): list(v) for k, v in dict(raw_args["narrow_transitions"]).items()
-                        }
-
-                    return _commit_candidate(candidate, f"单调扩展基座实体 {ot_name}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(
-                        f"扩展实体 {ot_name}",
-                        getattr(exc, "code", None) or "LSP_VIOLATION",
-                        str(exc),
-                    )
-
-            if tool_name == "delete_draft_object":
-                name = str(raw_args.get("name") or "").strip()
-                if name in base_ot_names:
-                    return _fail(
-                        f"删除基座实体 {name}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"基座标准实体 {name!r} 受契约保护，严禁删除。",
-                    )
-                in_add = any(o.name == name for o in draft.overlay.add_object_types)
-                in_der = any(o.name == name for o in draft.overlay.derive_object_types)
-                if not in_add and not in_der:
-                    return _fail(f"删除草稿实体 {name}", "OBJECT_NOT_FOUND", f"草稿中不存在实体 {name!r}")
-                candidate = copy.deepcopy(draft.overlay)
-                candidate.add_object_types = [o for o in candidate.add_object_types if o.name != name]
-                candidate.derive_object_types = [o for o in candidate.derive_object_types if o.name != name]
-                candidate.add_fields.pop(name, None)
-                candidate.add_relations.pop(name, None)
-                candidate.update_transitions.pop(name, None)
-                try:
-                    return _commit_candidate(candidate, f"删除草稿实体 {name}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(
-                        f"删除草稿实体 {name}",
-                        getattr(exc, "code", None) or "DEPENDENCY_CONFLICT",
-                        str(exc),
-                    )
-
-            if tool_name == "upsert_draft_link":
-                src = str(raw_args.get("source_object") or "").strip()
-                fld = str(raw_args.get("field") or "").strip()
-                tgt = str(raw_args.get("target_type") or "").strip()
-                disp_lbl = str(raw_args.get("display_label") or "").strip()
-                candidate = copy.deepcopy(draft.overlay)
-                try:
-                    r_dict, _ = self._coerce_relation_spec_dict(
-                        {
-                            "field": fld,
-                            "target_type": tgt,
-                            "multiple": bool(raw_args.get("multiple", False)),
-                            "required": bool(raw_args.get("required", False)),
-                            "min_cardinality": int(raw_args.get("min_cardinality", 0) or 0),
-                            "max_cardinality": raw_args.get("max_cardinality"),
-                        }
-                    )
-                    rel_obj = RelationSpec(**r_dict)
-                    if src in base_ot_names:
-                        base_cls = base_spec.object_types[src]
-                        if fld in base_cls.model_fields:
-                            return _fail(
-                                f"覆盖基座关系 {src}.{fld}",
-                                "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                                f"禁止覆盖基座已有关系或字段 {src}.{fld}。",
-                            )
-                        cur = [r for r in candidate.add_relations.get(src, []) if r.field != fld]
-                        cur.append(rel_obj)
-                        candidate.add_relations[src] = cur
-                    else:
-                        found = False
-                        for lst in (candidate.add_object_types, candidate.derive_object_types):
-                            for ot in lst:
-                                if ot.name == src:
-                                    ot.relations = [r for r in ot.relations if r.field != fld] + [rel_obj]
-                                    found = True
-                        if not found:
-                            return _fail(f"添加关系 {src}.{fld}", "UNKNOWN_OBJECT_TYPE", f"未找到源实体 {src!r}")
-                    if disp_lbl:
-                        candidate.display.setdefault("fields", {})[fld] = disp_lbl
-                        candidate.display.setdefault("field_overrides", {})[f"{src}.{fld}"] = disp_lbl
-                    return _commit_candidate(candidate, f"草稿写入关系 {src}.{fld} -> {tgt}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(
-                        f"添加关系 {src}.{fld}",
-                        getattr(exc, "code", None) or "INVALID_RELATION",
-                        str(exc),
-                    )
-
-            if tool_name == "delete_draft_link":
-                src = str(raw_args.get("source_object") or "").strip()
-                fld = str(raw_args.get("field") or "").strip()
-                if src in base_ot_names:
-                    base_props = getattr(base_spec.object_types[src], "__object_properties__", {}) or {}
-                    if fld in base_props or fld in base_spec.object_types[src].model_fields:
-                        return _fail(
-                            f"删除基座关系 {src}.{fld}",
-                            "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                            f"基座标准关系 {src}.{fld} 严禁删除。",
-                        )
-                candidate = copy.deepcopy(draft.overlay)
-                removed = False
-                if src in candidate.add_relations:
-                    before_len = len(candidate.add_relations[src])
-                    candidate.add_relations[src] = [r for r in candidate.add_relations[src] if r.field != fld]
-                    removed = len(candidate.add_relations[src]) < before_len
-                    if not candidate.add_relations[src]:
-                        candidate.add_relations.pop(src, None)
-                for lst in (candidate.add_object_types, candidate.derive_object_types):
-                    for ot in lst:
-                        if ot.name == src:
-                            before_len = len(ot.relations)
-                            ot.relations = [r for r in ot.relations if r.field != fld]
-                            removed = removed or (len(ot.relations) < before_len)
-                if not removed:
-                    return _fail(f"删除关系 {src}.{fld}", "OBJECT_NOT_FOUND", f"草稿中不存在关系 {src}.{fld}")
-                try:
-                    return _commit_candidate(candidate, f"删除草稿关系 {src}.{fld}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"删除关系 {src}.{fld}", getattr(exc, "code", None) or "INVALID_DOAL_DRAFT", str(exc))
-
-            if tool_name == "upsert_draft_rule_action":
-                name = str(raw_args.get("name") or "").strip()
-                if not name:
-                    return _fail("定义动作", "INVALID_IDENTIFIER", "action name is required")
-                if name in base_act_names:
-                    return _fail(
-                        f"覆盖基座动作 {name}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"基座标准动作或原语 {name!r} 受契约保护，禁止覆盖；请新建派生动作或仅追加前置条件。",
-                    )
-                candidate = copy.deepcopy(draft.overlay)
-                try:
-                    pk_map = _pk_lookup(base_spec, candidate)
-                    disp_lbl = str(raw_args.get("display_label") or "").strip()
-                    raw_roles = raw_args.get("allowed_roles")
-                    if raw_roles:
-                        roles_list = [str(r).strip() for r in raw_roles if str(r).strip()]
-                    else:
-                        defaults = [r for r in dict.fromkeys([actor.role, "admin"]) if not valid_roles or r in valid_roles]
-                        roles_list = defaults or (valid_roles[:1] if valid_roles else ["admin"])
-
-                    coerced_params: list[FieldSpec] = []
-                    for rp in raw_args.get("params") or ():
-                        p_dict, p_lbl = self._coerce_field_spec_dict(rp)
-                        p_obj = FieldSpec(**p_dict)
-                        coerced_params.append(p_obj)
-                        if p_lbl:
-                            candidate.display.setdefault("fields", {})[p_obj.name] = p_lbl
-
-                    coerced_muts = [
-                        ActionMutationSpec(**self._coerce_mutation_spec_dict(rm, pk_lookup=pk_map))
-                        for rm in (raw_args.get("mutations") or ())
-                    ]
-                    first_mut_ot = coerced_muts[0].object_type if coerced_muts else ""
-                    first_mut_idp = coerced_muts[0].id_param if coerced_muts else None
-                    coerced_pres = [
-                        InvariantRuleSpec(
-                            **self._coerce_invariant_rule_dict(
-                                {"target_type": first_mut_ot, **dict(rp)},
-                                default_id_param=first_mut_idp,
-                            )
-                        )
-                        for rp in (raw_args.get("preconditions") or ())
-                    ]
-                    act_bp = ActionBlueprint(
-                        name=name,
-                        display_label=disp_lbl,
-                        description=str(raw_args.get("description") or ""),
-                        allowed_roles=roles_list,
-                        params=coerced_params,
-                        preconditions=coerced_pres,
-                        mutations=coerced_muts,
-                    )
-                    if disp_lbl:
-                        candidate.display.setdefault("actions", {})[name] = disp_lbl
-                    candidate.add_actions = [a for a in candidate.add_actions if a.name != name] + [act_bp]
-                    return _commit_candidate(candidate, f"草稿写入 Rule 动作 {disp_lbl or name}({name})")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"定义动作 {name}", getattr(exc, "code", None) or "INVALID_ACTION", str(exc))
-
-            if tool_name == "delete_draft_rule_action":
-                name = str(raw_args.get("name") or "").strip()
-                if name in base_act_names:
-                    return _fail(
-                        f"删除基座动作 {name}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"基座标准动作 {name!r} 受契约保护，严禁删除。",
-                    )
-                if not any(a.name == name for a in draft.overlay.add_actions):
-                    return _fail(f"删除动作 {name}", "ACTION_NOT_FOUND", f"草稿中不存在动作 {name!r}")
-                candidate = copy.deepcopy(draft.overlay)
-                candidate.add_actions = [a for a in candidate.add_actions if a.name != name]
-                try:
-                    return _commit_candidate(candidate, f"删除草稿动作 {name}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"删除动作 {name}", getattr(exc, "code", None) or "INVALID_DOAL_DRAFT", str(exc))
-
-            if tool_name == "upsert_draft_invariant":
-                name = str(raw_args.get("name") or "").strip()
-                if name in base_inv_names:
-                    return _fail(
-                        f"覆盖基座不变量 {name}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"基座标准不变量 {name!r} 受契约保护，禁止覆盖。",
-                    )
-                candidate = copy.deepcopy(draft.overlay)
-                try:
-                    inv_obj = InvariantRuleSpec(**self._coerce_invariant_rule_dict(raw_args))
-                    candidate.add_invariants = [i for i in candidate.add_invariants if i.name != inv_obj.name] + [inv_obj]
-                    return _commit_candidate(candidate, f"草稿写入红线不变量 {inv_obj.name}[{inv_obj.code}]")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"定义不变量 {name}", getattr(exc, "code", None) or "INVALID_PREDICATE_AST", str(exc))
-
-            if tool_name == "delete_draft_invariant":
-                name = str(raw_args.get("name") or "").strip()
-                if name in base_inv_names:
-                    return _fail(
-                        f"删除基座不变量 {name}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"基座标准不变量 {name!r} 受契约保护，严禁删除。",
-                    )
-                if not any(i.name == name for i in draft.overlay.add_invariants):
-                    return _fail(f"删除不变量 {name}", "OBJECT_NOT_FOUND", f"草稿中不存在不变量 {name!r}")
-                candidate = copy.deepcopy(draft.overlay)
-                candidate.add_invariants = [i for i in candidate.add_invariants if i.name != name]
-                try:
-                    return _commit_candidate(candidate, f"删除草稿不变量 {name}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"删除不变量 {name}", getattr(exc, "code", None) or "INVALID_DOAL_DRAFT", str(exc))
-
-            if tool_name == "upsert_draft_disjoint":
-                ta = str(raw_args.get("type_a") or "").strip()
-                tb = str(raw_args.get("type_b") or "").strip()
-                candidate = copy.deepcopy(draft.overlay)
-                pair = tuple(sorted((ta, tb)))
-                existing = {tuple(sorted((a, b))) for a, b in candidate.add_disjoint_types}
-                if pair not in existing:
-                    candidate.add_disjoint_types.append((ta, tb))
-                try:
-                    return _commit_candidate(candidate, f"草稿声明互斥 {ta} ⊓ {tb} = ⊥")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"互斥公理 {ta}/{tb}", getattr(exc, "code", None) or "DL_DISJOINT_VIOLATION", str(exc))
-
-            if tool_name == "delete_draft_disjoint":
-                ta = str(raw_args.get("type_a") or "").strip()
-                tb = str(raw_args.get("type_b") or "").strip()
-                pair = tuple(sorted((ta, tb)))
-                if pair in base_disjoints:
-                    return _fail(
-                        f"删除基座互斥公理 {ta}/{tb}",
-                        "OVERLAY_BREAKS_STANDARD_CONTRACT",
-                        f"基座互斥公理 ({ta}, {tb}) 受契约保护，严禁删除。",
-                    )
-                candidate = copy.deepcopy(draft.overlay)
-                before_len = len(candidate.add_disjoint_types)
-                candidate.add_disjoint_types = [
-                    (a, b) for a, b in candidate.add_disjoint_types if tuple(sorted((a, b))) != pair
-                ]
-                if len(candidate.add_disjoint_types) == before_len:
-                    return _fail(f"删除互斥公理 {ta}/{tb}", "OBJECT_NOT_FOUND", "草稿中不存在该互斥公理")
-                try:
-                    return _commit_candidate(candidate, f"删除草稿互斥 {ta}/{tb}")
-                except (OpenOntologyError, ValueError, ValidationError) as exc:
-                    return _fail(f"删除互斥 {ta}/{tb}", getattr(exc, "code", None) or "INVALID_DOAL_DRAFT", str(exc))
-
-            if tool_name == "escalate_to_edit_function":
-                ticket = {
-                    "kind": "edit_function_escalation",
-                    "ticket_id": f"ESC-{len(draft.escalations) + 1:03d}",
-                    "title": str(raw_args.get("title") or "图灵完备原语工程升级").strip(),
-                    "reason": str(raw_args.get("reason") or "超出可判定一阶/QF_LIA DOAL 边界").strip(),
-                    "affected_objects": [str(x) for x in (raw_args.get("affected_objects") or ())],
-                    "specification_notes": str(raw_args.get("specification_notes") or "").strip(),
-                    "created_at": _utc_now_iso(),
-                }
-                draft.escalations.append(ticket)
-                tool_trace.append(
-                    {
-                        "tool": "escalate_to_edit_function",
-                        "summary": f"已生成图灵完备原语升级单 {ticket['ticket_id']}",
-                        "ok": True,
-                    }
-                )
-                return {"ok": True, "escalated": True, "ticket": ticket}
-
-            tool_trace.append({"tool": tool_name, "summary": f"未知建模工具 {tool_name}", "ok": False})
-            return {"ok": False, "error_code": "UNKNOWN_TOOL", "error": f"unsupported tool {tool_name!r}"}
+        tool_trace.append({"tool": tool_name, "summary": f"未知只读工具 {tool_name}", "ok": False})
+        return {"ok": False, "error_code": "UNKNOWN_TOOL", "error": f"unsupported tool {tool_name!r}"}
 
     def _run_m1_ontology_expert(
         self,
@@ -5386,14 +4431,12 @@ class ConsoleService:
         payload: _M1ExpertChatPayload,
         actor: Actor,
         *,
-        draft_id: str,
         cfg: _LlmEndpointConfig | None,
         model_label: str,
     ) -> dict[str, Any]:
-        """Run bounded OpenAI tool-calling loop for M1 DOAL authoring with lock released on HTTP I/O."""
+        """Run bounded read-only OpenAI tool-calling loop for Code-First M1 architecture advice."""
         with self._lock:
-            draft = self._require_m1_draft(draft_id, actor)
-            sys_prompt = self._build_m1_expert_system_prompt(actor, draft)
+            sys_prompt = self._build_m1_expert_system_prompt(actor)
 
         tools = self._build_m1_expert_tools()
         history = self._sanitize_llm_history(payload.history)
@@ -5410,13 +4453,12 @@ class ConsoleService:
             return _default_openai_compatible_chat(cfg, body, timeout_s=25.0)
 
         tool_trace: list[dict[str, Any]] = []
-        mutated_flag = [False]
-        proved_after_last_mut = False
+        static_report_holder: list[dict[str, Any] | None] = [None]
         final_reply = ""
         llm_error_note = ""
 
         try:
-            for _ in range(6):
+            for _ in range(4):
                 resp = _invoke(
                     {
                         "model": model_label,
@@ -5447,126 +4489,42 @@ class ConsoleService:
                 messages.append(assistant_turn)
 
                 for tc in raw_tool_calls:
-                    tc_id = str(tc.get("id") or f"m1tc-{uuid.uuid4().hex[:8]}")
-                    fn_obj = tc.get("function") if isinstance(tc, Mapping) else None
-                    t_name = str(fn_obj.get("name") or "") if isinstance(fn_obj, Mapping) else ""
-                    raw_args_val = fn_obj.get("arguments") if isinstance(fn_obj, Mapping) else {}
-                    parsed_args: dict[str, Any] = {}
-                    if isinstance(raw_args_val, Mapping):
-                        parsed_args = dict(raw_args_val)
-                    elif isinstance(raw_args_val, str) and raw_args_val.strip():
-                        try:
-                            loaded = json.loads(raw_args_val)
-                            if isinstance(loaded, Mapping):
-                                parsed_args = dict(loaded)
-                        except json.JSONDecodeError:
-                            parsed_args = {}
-
-                    before_mut = mutated_flag[0]
-                    mutated_flag[0] = False
-                    t_res = self._execute_m1_expert_tool(
+                    fn_info = tc.get("function") or {}
+                    t_name = str(fn_info.get("name") or "")
+                    raw_arg_str = fn_info.get("arguments") or "{}"
+                    try:
+                        parsed_args = (
+                            json.loads(raw_arg_str)
+                            if isinstance(raw_arg_str, str)
+                            else dict(raw_arg_str)
+                        )
+                    except Exception:
+                        parsed_args = {}
+                    result = self._execute_m1_expert_tool(
                         t_name,
-                        parsed_args,
+                        parsed_args if isinstance(parsed_args, Mapping) else {},
                         actor,
-                        draft_id,
                         tool_trace,
-                        mutated_flag,
+                        static_report_holder,
                     )
-                    if mutated_flag[0]:
-                        proved_after_last_mut = False
-                    elif before_mut:
-                        mutated_flag[0] = True
-                    if t_name == "prove_draft_mathematics" and t_res.get("ok"):
-                        proved_after_last_mut = True
-
                     messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": tc_id,
-                            "content": json.dumps(t_res, ensure_ascii=False),
+                            "tool_call_id": str(tc.get("id") or f"tc-{uuid.uuid4().hex[:8]}"),
+                            "content": json.dumps(result, ensure_ascii=False),
                         }
                     )
-
-            if not final_reply and tool_trace:
-                try:
-                    synth = _invoke(
-                        {
-                            "model": model_label,
-                            "messages": messages,
-                            "temperature": 0.1,
-                        }
-                    )
-                    s_choices = synth.get("choices") if isinstance(synth, Mapping) else None
-                    if isinstance(s_choices, list) and s_choices:
-                        s_msg = s_choices[0].get("message") or {}
-                        final_reply = str(s_msg.get("content") or "").strip()
-                except Exception:
-                    final_reply = ""
         except Exception as exc:
-            llm_error_note = f"本体专家大模型调用暂时不可用（{str(exc)[:160]}）。"
-
-        # Guarantee Z3 proof is fresh whenever the draft overlay changed during this turn
-        if mutated_flag[0] and not proved_after_last_mut:
-            try:
-                with self._lock:
-                    cur_draft = self._require_m1_draft(draft_id, actor)
-                    ov_copy = copy.deepcopy(cur_draft.overlay)
-                fresh_proof = self._prove_draft_overlay(ov_copy)
-                with self._lock:
-                    cur_draft = self._require_m1_draft(draft_id, actor)
-                    cur_draft.last_proof = fresh_proof
-                    tool_trace.append(
-                        {
-                            "tool": "prove_draft_mathematics",
-                            "summary": (
-                                "Z3 未安装（降级跳过）"
-                                if not fresh_proof.get("prover_available")
-                                else (
-                                    "Z3 自动证明通过"
-                                    if fresh_proof.get("verdict") == "PROVEN_CLEAN"
-                                    else f"Z3 自动核验发现问题（{fresh_proof.get('verdict')}）"
-                                )
-                            ),
-                            "ok": True,
-                        }
-                    )
-            except Exception:
-                pass
-
-        with self._lock:
-            cur_draft = self._require_m1_draft(draft_id, actor)
-            bundle = self._build_draft_bundle(cur_draft, actor)
-
-        cards: list[dict[str, Any]] = []
-        for esc in bundle["escalations"][-3:]:
-            cards.append(
-                {
-                    "kind": "edit_function_escalation",
-                    "title": f"图灵完备原语升级建议 · {esc['ticket_id']}",
-                    "subtitle": f"{esc['title']}（需工程化 Python 原语）",
-                    "ticket": esc,
-                }
-            )
-
-        if llm_error_note:
-            reply_text = llm_error_note
-        elif final_reply:
-            reply_text = final_reply
-        elif bundle["draft_has_changes"]:
-            reply_text = (
-                f"已更新 M1 DOAL 草稿 {bundle['draft_id']}，共 {len(bundle['draft_clauses_zh'])} 条扩展定义。"
-            )
-        else:
-            reply_text = "已完成当前 M1 本体蓝图检查。"
+            llm_error_note = f"M1 模型顾问调用异常：{exc}"
 
         return {
             "ok": True,
-            "reply": reply_text,
+            "reply": llm_error_note or final_reply or "已完成当前 M1 本体蓝图只读检查。",
             "assistant_mode": "llm_sandbox",
             "assistant_model": model_label,
             "tool_trace": tool_trace,
-            "cards": cards,
-            **bundle,
+            "static_report": static_report_holder[0],
+            "cards": [],
         }
 
     def m1_expert_chat(
@@ -5576,99 +4534,48 @@ class ConsoleService:
     ) -> dict[str, Any]:
         with self._lock:
             question = (payload.message or "").strip()
-            raw_did = (payload.draft_id or "").strip() if payload.draft_id else ""
-            if raw_did:
-                draft = self._require_m1_draft(raw_did, actor)
-            else:
-                draft = self._create_m1_draft(actor)
-            draft_id = draft.draft_id
             llm_ready, cfg, model_label = self._resolve_llm_mode_and_cfg()
-
             if not question:
-                bundle = self._build_draft_bundle(draft, actor)
                 return {
                     "ok": True,
-                    "reply": "请描述您希望新增或扩展的模型实体、关系、声明式 Rule 动作或红线不变量。",
+                    "reply": "请提问当前模型的实体关系、状态机、红线不变量，或描述您希望编写的原生 Python 扩展代码需求。",
                     "assistant_mode": "llm_sandbox" if llm_ready else "offline_fallback",
                     "assistant_model": model_label,
                     "tool_trace": [],
+                    "static_report": None,
                     "cards": [],
-                    **bundle,
                 }
-
             if not llm_ready:
-                bundle = self._build_draft_bundle(draft, actor)
+                report = self.run_static_check(actor)
+                summary = report["summary"]
                 return {
                     "ok": True,
                     "reply": (
-                        "当前处于离线模式，未配置大模型推理密钥（DEEPSEEK_API_KEY），"
-                        "无法将自然语言自动编译为 DOAL 增量；请在配置密钥后使用 AI 本体论专家，或通过工具直接提交 DOAL overlay.json。"
+                        f"当前处于离线模式（未配置 DEEPSEEK_API_KEY）。已为您完成只读静态体检："
+                        f"{summary['passed_checks']}/{summary['total_checks']} 项通过，"
+                        f"共 {summary['total_classes']} 类实体、{summary['total_actions']} 项动作、{summary['total_invariants']} 条红线不变量。"
+                        "如需扩展本体，请在仓库中编写原生 Python OverlayBuilder / @spec.edit_function 并提交 Git PR。"
                     ),
                     "assistant_mode": "offline_fallback",
                     "assistant_model": None,
-                    "tool_trace": [],
+                    "tool_trace": [
+                        {
+                            "tool": "run_static_check",
+                            "summary": f"离线静态体检（{summary['passed_checks']}/{summary['total_checks']} 项通过）",
+                            "ok": True,
+                        }
+                    ],
+                    "static_report": report,
                     "cards": [],
-                    **bundle,
                 }
 
         return self._run_m1_ontology_expert(
             question,
             payload,
             actor,
-            draft_id=draft_id,
             cfg=cfg,
             model_label=model_label or "deepseek-flash",
         )
-
-    def get_m1_draft(self, draft_id: str, actor: Actor) -> dict[str, Any]:
-        with self._lock:
-            draft = self._require_m1_draft(draft_id, actor)
-            return {"ok": True, **self._build_draft_bundle(draft, actor)}
-
-    def delete_m1_draft(self, draft_id: str, actor: Actor) -> dict[str, Any]:
-        with self._lock:
-            self._require_m1_draft(draft_id, actor)
-            self._m1_drafts.pop(draft_id, None)
-            return {"ok": True, "draft_id": draft_id, "deleted": True}
-
-    def apply_m1_draft(self, draft_id: str, actor: Actor) -> dict[str, Any]:
-        from .induction.dsl import apply_overlay_to_spec
-
-        with self._lock:
-            draft = self._require_m1_draft(draft_id, actor)
-            if not self.demo_actor_switch:
-                err = PermissionDeniedError(
-                    "Production M1 changes must be exported as DOAL overlay.json and merged via Git PR/CI"
-                )
-                err.code = "PRODUCTION_APPLY_REQUIRES_GIT_PR"  # type: ignore[attr-defined]
-                raise err
-            ov_copy = copy.deepcopy(draft.overlay)
-
-        proof = self._prove_draft_overlay(ov_copy)
-        if proof.get("prover_available") and proof.get("verdict") != "PROVEN_CLEAN":
-            raise InvariantError(
-                f"M1 draft {draft_id!r} failed Z3 formal verification (verdict={proof.get('verdict')})",
-                code="DRAFT_PROOF_FAILED",
-            )
-
-        with self._lock:
-            self._require_m1_draft(draft_id, actor)
-            derived_spec = apply_overlay_to_spec(self.runtime.spec, ov_copy)
-            self.runtime.spec = derived_spec
-            self.runtime._sync_registry()
-            self.work_queue_binding = self.work_queue_binding or self._infer_work_queue_binding()
-            self._proof_cache.clear()
-            self._m1_drafts.pop(draft_id, None)
-            new_bp = self._build_blueprint_from_spec(self.runtime.spec, actor)
-            if proof.get("prover_available"):
-                fp = new_bp["blueprint_fingerprint"]
-                self._proof_cache[(fp, True)] = copy.deepcopy(proof)
-            return {
-                "ok": True,
-                "applied_draft_id": draft_id,
-                "blueprint": new_bp,
-                "proof_report": proof,
-            }
 
 
 def _status_for_error(exc: Exception) -> int:
@@ -5807,12 +4714,12 @@ def create_console_app(
     def api_blueprint(req: Request) -> dict[str, Any]:
         return service.get_blueprint(_actor_from_request(req))
 
-    @app.post("/api/blueprint/prove")
-    def api_blueprint_prove(
+    @app.post("/api/blueprint/static-check")
+    def api_blueprint_static_check(
         req: Request,
-        payload: _BlueprintProvePayload | None = Body(default=None),
+        payload: _BlueprintStaticCheckPayload | None = Body(default=None),
     ) -> dict[str, Any]:
-        return service.prove_current_blueprint(
+        return service.run_static_check(
             _actor_from_request(req),
             force_refresh=bool(payload.force_refresh if payload is not None else False),
         )
@@ -5980,18 +4887,6 @@ def create_console_app(
         req: Request,
     ) -> dict[str, Any]:
         return service.m1_expert_chat(payload, _actor_from_request(req))
-
-    @app.get("/api/blueprint/drafts/{draft_id}")
-    def api_blueprint_draft_get(draft_id: str, req: Request) -> dict[str, Any]:
-        return service.get_m1_draft(draft_id, _actor_from_request(req))
-
-    @app.delete("/api/blueprint/drafts/{draft_id}")
-    def api_blueprint_draft_delete(draft_id: str, req: Request) -> dict[str, Any]:
-        return service.delete_m1_draft(draft_id, _actor_from_request(req))
-
-    @app.post("/api/blueprint/drafts/{draft_id}/apply")
-    def api_blueprint_draft_apply(draft_id: str, req: Request) -> dict[str, Any]:
-        return service.apply_m1_draft(draft_id, _actor_from_request(req))
 
     @app.post("/api/assistant/chat")
     def api_assistant_chat(payload: _AssistantPayload, req: Request) -> dict[str, Any]:

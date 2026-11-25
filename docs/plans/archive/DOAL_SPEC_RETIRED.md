@@ -1,3 +1,5 @@
+> **Status: RETIRED** — Archived during Code-First Ontology Framework transition (see `git tag archive/pre-doal-retirement`).
+
 # DOAL v1.2 语言规范
 ## Decidable Ontology & Action Language Specification（可判定本体动作语言与 M2.5 外置大脑契约规范）
 

@@ -8,7 +8,6 @@ import pytest
 
 from open_ontology import Actor, InvariantError, OntologyRuntime
 from open_ontology.console_server import start_console_server
-from open_ontology.induction import prove_blueprint
 
 from examples.enterprise_console_app import build_console_service
 from examples.medauto_export_extension import (
@@ -71,29 +70,20 @@ def test_medauto_extension_architecture_counts_and_liskov_inheritance() -> None:
         svc.runtime.close()
 
 
-def test_medauto_z3_formal_proof_clean() -> None:
-    pytest.importorskip("z3")
-    report = prove_blueprint(build_medauto_spec(), check_redundancy=True)
-
-    assert report.ok is True
-    assert report.dead_class_count == 0
-    assert report.dl_conflict_count == 0
-    assert report.lsp_violation_count == 0
-    assert report.total_deadlock_count == 0
-    assert report.conditional_deadlock_count == 0
-    assert report.invariant_violation_count == 0
-    assert report.vacuous_contract_count == 0
-    assert report.uncontracted_edit_function_count == 0
-    assert report.exact_wp_proved_count == 29
-    assert report.contract_proved_count == 14
-    assert report.redundant_rule_count == 0
-
-    assert len(report.reachability) == 43
-    rule_reach = [item for item in report.reachability if item.implementation_kind == "rule"]
-    assert len(rule_reach) == 29
-    assert all(item.status == "REACHABLE" for item in report.reachability)
-    assert len(report.invariant_preservation) == 43
-    assert all(item.status in ("PROVED", "CONTRACT_PROVED") for item in report.invariant_preservation)
+def test_medauto_static_health_check_clean() -> None:
+    svc = build_medauto_console(enable_llm_assistant=False)
+    try:
+        report = svc.run_static_check(svc.default_actor)
+        assert report["ok"] is True
+        assert report["verdict"] == "HEALTHY"
+        assert report["summary"]["failed_checks"] == 0
+        assert report["summary"]["passed_checks"] == report["summary"]["total_checks"] == 5
+        assert report["summary"]["total_classes"] == 36
+        assert report["summary"]["total_actions"] == 43
+        assert report["summary"]["fsm_live_count"] == report["summary"]["fsm_checked_count"]
+    finally:
+        svc.close()
+        svc.runtime.close()
 
 
 def test_medauto_doal_rule_actions_and_invariants_runtime() -> None:
@@ -390,7 +380,6 @@ def test_medauto_custom_edit_functions_runtime() -> None:
 
 
 def test_medauto_pure_l1_console_playwright_e2e() -> None:
-    pytest.importorskip("z3")
     sync_api = pytest.importorskip("playwright.sync_api")
 
     svc = build_medauto_console(enable_llm_assistant=False)
@@ -437,14 +426,11 @@ def test_medauto_pure_l1_console_playwright_e2e() -> None:
             inspector.wait_for(state="visible", timeout=10000)
             assert "继承自 O2C销售订单" in page.get_by_test_id("blueprint-extends-badge").inner_text()
 
-            page.get_by_test_id("run-z3-prove-btn").click()
-            verdict = page.get_by_test_id("z3-verdict-clean")
-            verdict.wait_for(state="visible", timeout=30000)
+            page.get_by_test_id("run-static-check-btn").click()
+            verdict = page.get_by_test_id("static-health-verdict")
+            verdict.wait_for(state="visible", timeout=15000)
             verdict_text = verdict.inner_text()
-            assert "0 死锁 / 0 不变量违例" in verdict_text
-            assert "43 / 43" in verdict_text
-            assert "Rule 精确 wp 29 + EditFn 契约证明 14" in verdict_text
-            assert "冗余前置约束：0" in verdict_text.replace("\n", "")
+            assert "HEALTHY" in verdict_text
 
             # 3. All 4 Sandbox presets execute cleanly without touching live DB
             page.get_by_test_id("nav-sandbox").click()

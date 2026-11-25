@@ -12,27 +12,21 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
-  BlueprintProveResponse,
   BlueprintResponse,
+  BlueprintStaticCheckResponse,
   ConsoleMeta,
-  M1DraftResponse,
 } from '../../api/client';
 import { consoleApi } from '../../api/client';
 import { displayRoleName } from '../i18nErrorMap';
 import type { DomainViewPack } from '../packRegistry';
 import { M1TopologyGraph } from '../components/blueprint/M1TopologyGraph';
 import { ObjectBlueprintInspector } from '../components/blueprint/ObjectBlueprintInspector';
-import { Z3ProvePanel } from '../components/blueprint/Z3ProvePanel';
+import { StaticHealthPanel } from '../components/blueprint/StaticHealthPanel';
 
 interface BlueprintPageProps {
   meta: ConsoleMeta;
   pack?: DomainViewPack | null;
   refreshTick?: number;
-  draftState?: M1DraftResponse | null;
-  onOpenExpert?: () => void;
-  onExportDraft?: () => void;
-  onApplyDraft?: () => Promise<void>;
-  onDiscardDraft?: () => Promise<void>;
 }
 
 type BottomTab = 'actions' | 'primitives' | 'invariants';
@@ -57,21 +51,16 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
   meta,
   pack,
   refreshTick = 0,
-  draftState,
-  onOpenExpert,
-  onExportDraft,
-  onApplyDraft,
-  onDiscardDraft,
 }) => {
   const [blueprint, setBlueprint] = useState<BlueprintResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedType, setSelectedType] = useState<string>('');
 
-  const [proveResult, setProveResult] = useState<BlueprintProveResponse | null>(null);
-  const [proveLoading, setProveLoading] = useState(false);
-  const [proveError, setProveError] = useState<string | null>(null);
-  const [proveCollapsed, setProveCollapsed] = useState(false);
+  const [checkResult, setCheckResult] = useState<BlueprintStaticCheckResponse | null>(null);
+  const [checkLoading, setCheckLoading] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [checkCollapsed, setCheckCollapsed] = useState(false);
 
   const [bottomTab, setBottomTab] = useState<BottomTab>('actions');
   const [actionFilter, setActionFilter] = useState<ActionFilter>('all');
@@ -110,28 +99,20 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
     loadBlueprint();
   }, [loadBlueprint, meta.actor.actor_id, refreshTick]);
 
-  const activeBlueprint = useMemo(
-    () => (draftState?.draft_has_changes ? draftState.preview_blueprint : blueprint),
-    [draftState, blueprint]
-  );
+  const activeBlueprint = blueprint;
 
-  const activeProveResult = useMemo(
-    () => (draftState?.draft_has_changes && draftState.proof_report ? draftState.proof_report : proveResult),
-    [draftState, proveResult]
-  );
-
-  const handleRunProve = useCallback(async (forceRefresh = false) => {
-    setProveLoading(true);
-    setProveError(null);
-    setProveCollapsed(false);
+  const handleRunStaticCheck = useCallback(async (forceRefresh = false) => {
+    setCheckLoading(true);
+    setCheckError(null);
+    setCheckCollapsed(false);
     try {
-      const res = await consoleApi.proveBlueprint(forceRefresh);
-      setProveResult(res);
-      setProveCollapsed(Boolean(res.prover_available && res.verdict === 'PROVEN_CLEAN'));
+      const res = await consoleApi.staticCheckBlueprint(forceRefresh);
+      setCheckResult(res);
+      setCheckCollapsed(res.verdict === 'HEALTHY');
     } catch (err) {
-      setProveError(err instanceof Error ? err.message : '执行形式化体检失败');
+      setCheckError(err instanceof Error ? err.message : '执行静态健康体检失败');
     } finally {
-      setProveLoading(false);
+      setCheckLoading(false);
     }
   }, []);
 
@@ -179,79 +160,19 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
   }
 
   const { summary } = activeBlueprint;
-  const isDraftPreview = Boolean(draftState?.draft_has_changes);
-  const draftProofBlocked = Boolean(
-    activeProveResult?.prover_available && activeProveResult?.verdict === 'ISSUES_FOUND'
-  );
 
   return (
     <div className="space-y-5" data-testid="blueprint-page">
-      {/* Draft Live Preview Banner */}
-      {isDraftPreview && draftState && (
-        <div
-          data-testid="blueprint-draft-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-300 bg-violet-50/90 px-5 py-3 text-xs text-violet-950 shadow-sm"
-        >
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="h-4 w-4 shrink-0 text-violet-700" />
-            <div>
-              <span className="font-semibold">
-                正在预览 M1 草稿增量（{draftState.draft_id} · {draftState.draft_clauses_zh.length} 项变更，尚未应用到主世界）
-              </span>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {onOpenExpert && (
-              <button
-                type="button"
-                onClick={onOpenExpert}
-                className="rounded-lg border border-violet-300 bg-white px-2.5 py-1 font-medium text-violet-800 hover:bg-violet-100/60"
-              >
-                继续编辑草稿
-              </button>
-            )}
-            {onExportDraft && (
-              <button
-                type="button"
-                onClick={onExportDraft}
-                className="rounded-lg border border-violet-300 bg-white px-2.5 py-1 font-medium text-violet-800 hover:bg-violet-100/60"
-              >
-                导出 DOAL JSON
-              </button>
-            )}
-            {meta.demo_actor_switch && onApplyDraft && (
-              <button
-                type="button"
-                disabled={draftProofBlocked}
-                onClick={() => onApplyDraft()}
-                className="rounded-lg bg-violet-700 px-3 py-1 font-semibold text-white hover:bg-violet-800 disabled:opacity-45"
-              >
-                应用到演示世界
-              </button>
-            )}
-            {onDiscardDraft && (
-              <button
-                type="button"
-                onClick={() => onDiscardDraft()}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-slate-600 hover:bg-slate-50"
-              >
-                放弃草稿
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Header Strip */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-base font-bold text-slate-900">
-              M1 模型蓝图与形式化契约
+              M1 模型蓝图与静态契约
             </h1>
             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
               <Lock className="h-3 w-3 text-slate-500" />
-              {isDraftPreview ? '草稿实时预览中' : '只读蓝图 · 变更经由 Git / Overlay CI'}
+              只读蓝图 · 变更经由原生 Python 代码与 Git PR / CI
             </span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
@@ -269,13 +190,13 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
 
         <button
           type="button"
-          data-testid="run-z3-prove-btn"
-          disabled={proveLoading}
-          onClick={() => handleRunProve(false)}
+          data-testid="run-static-check-btn"
+          disabled={checkLoading}
+          onClick={() => handleRunStaticCheck(false)}
           className="inline-flex items-center gap-2 rounded-xl bg-[#0F172A] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-60"
         >
           <Cpu className="h-4 w-4 text-emerald-400" />
-          <span>{proveLoading ? '形式化核验运行中...' : '一键 Z3 形式化体检'}</span>
+          <span>{checkLoading ? '静态体检运行中...' : '一键静态健康体检'}</span>
         </button>
       </div>
 
@@ -332,14 +253,14 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
         </div>
       </div>
 
-      {/* Z3 Formal Proof Panel */}
-      <Z3ProvePanel
-        result={activeProveResult}
-        loading={proveLoading}
-        error={proveError}
-        collapsed={isDraftPreview ? proveCollapsed && !draftProofBlocked : proveCollapsed}
-        onToggleCollapse={() => setProveCollapsed((v) => !v)}
-        onReRun={() => handleRunProve(true)}
+      {/* Deterministic Static Health Panel */}
+      <StaticHealthPanel
+        result={checkResult}
+        loading={checkLoading}
+        error={checkError}
+        collapsed={checkCollapsed}
+        onToggleCollapse={() => setCheckCollapsed((v) => !v)}
+        onReRun={() => handleRunStaticCheck(true)}
       />
 
       {/* Center Workspace: 60% Topology + 40% Object & FSM Inspector */}
@@ -526,7 +447,7 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
                         {isRule && act.rule_summary && (
                           <div className="mt-2.5 space-y-1.5 rounded-lg border border-sky-200/80 bg-white p-2.5 text-[11px]">
                             <div className="font-semibold text-sky-900">
-                              声明式规则契约（Z3 原生全路径可证明）
+                              声明式规则契约（运行期守卫与原子变更）
                             </div>
                             {act.rule_summary.preconditions.map((pre) => (
                               <div key={pre.name} className="text-slate-600">
@@ -554,7 +475,7 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
                             className="mt-2.5 space-y-1.5 rounded-lg border border-violet-200/80 bg-white p-2.5 text-[11px]"
                           >
                             <div className="font-semibold text-violet-900">
-                              模块化行为契约（Z3 PO-5 非空真 + PO-4b 保真证明 · 运行期强验）
+                              受审写入原语契约（写帧约束 · 运行期强验）
                             </div>
                             <div className="flex flex-wrap gap-1.5">
                               {act.contract.modifies.map((m) => (

@@ -28,20 +28,11 @@ from open_ontology.console_server import (
     create_console_app,
     start_console_server,
 )
-from open_ontology.induction.prover import ProverUnavailableError
 from examples.enterprise_console_app import (
     DEMO_TOKEN_SECRET,
     build_console_service,
     build_starship_console,
 )
-
-
-def _has_z3() -> bool:
-    try:
-        import z3  # noqa: F401
-        return True
-    except ImportError:
-        return False
 
 
 def test_blueprint_zero_eager_z3_or_induction_import() -> None:
@@ -251,78 +242,54 @@ def test_blueprint_endpoints_fail_closed_bearer_auth() -> None:
         client = TestClient(create_console_app(svc))
         r1 = client.get("/api/blueprint")
         assert r1.status_code in (401, 403)
-        r2 = client.post("/api/blueprint/prove", json={})
+        r2 = client.post("/api/blueprint/static-check", json={})
         assert r2.status_code in (401, 403)
 
         cfo_headers = {"Authorization": f"Bearer {DEMO_TOKEN_SECRET['act-cfo']}"}
         ok1 = client.get("/api/blueprint", headers=cfo_headers)
         assert ok1.status_code == 200
         assert ok1.json()["ok"] is True
-        ok2 = client.post("/api/blueprint/prove", headers=cfo_headers, json={})
+        ok2 = client.post("/api/blueprint/static-check", headers=cfo_headers, json={})
         assert ok2.status_code == 200
         assert ok2.json()["ok"] is True
+        assert ok2.json()["verdict"] == "HEALTHY"
     finally:
         svc.runtime.close()
 
 
-def test_blueprint_prove_caching_and_unavailable_graceful(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_blueprint_static_check_caching_and_all_checks_healthy() -> None:
     star_svc = build_starship_console(demo_actor_switch=True)
     ent_svc = build_console_service(mode="standalone", demo_actor_switch=True)
     try:
         star_client = TestClient(create_console_app(star_svc))
         ent_client = TestClient(create_console_app(ent_svc))
 
-        p1 = star_client.post("/api/blueprint/prove", json={}).json()
-        if _has_z3():
-            assert p1["ok"] is True
-            assert p1["prover_available"] is True
-            assert p1["cached"] is False
-            assert p1["verdict"] == "PROVEN_CLEAN"
-            assert p1["summary"]["deadlocked_actions"] == 0
-            assert p1["summary"]["violated_invariants"] == 0
-            assert p1["summary"]["fragment_counts"]
+        p1 = star_client.post("/api/blueprint/static-check", json={}).json()
+        assert p1["ok"] is True
+        assert p1["cached"] is False
+        assert p1["verdict"] == "HEALTHY"
+        assert p1["summary"]["passed_checks"] == p1["summary"]["total_checks"] == 5
+        assert p1["summary"]["failed_checks"] == 0
+        assert p1["summary"]["fsm_live_count"] == p1["summary"]["fsm_checked_count"]
 
-            # Second call hits fingerprint cache
-            p2 = star_client.post("/api/blueprint/prove").json()
-            assert p2["prover_available"] is True
-            assert p2["cached"] is True
+        # Second call hits fingerprint cache
+        p2 = star_client.post("/api/blueprint/static-check").json()
+        assert p2["cached"] is True
 
-            # Force refresh bypasses cache
-            p3 = star_client.post("/api/blueprint/prove", json={"force_refresh": True}).json()
-            assert p3["cached"] is False
+        # Force refresh bypasses cache
+        p3 = star_client.post("/api/blueprint/static-check", json={"force_refresh": True}).json()
+        assert p3["cached"] is False
 
-            # Enterprise prove also PROVEN_CLEAN with caching
-            ep1 = ent_client.post("/api/blueprint/prove", json={}).json()
-            assert ep1["prover_available"] is True
-            assert ep1["verdict"] == "PROVEN_CLEAN"
-            assert ep1["cached"] is False
-            ep2 = ent_client.post("/api/blueprint/prove", json={}).json()
-            assert ep2["cached"] is True
-        else:
-            # Py3.11 environment without z3-solver
-            assert p1["ok"] is True
-            assert p1["prover_available"] is False
-            assert p1["reason"] == "PROVER_UNAVAILABLE"
+        # Enterprise static check also HEALTHY with caching
+        ep1 = ent_client.post("/api/blueprint/static-check", json={}).json()
+        assert ep1["verdict"] == "HEALTHY"
+        assert ep1["summary"]["failed_checks"] == 0
+        assert ep1["cached"] is False
+        ep2 = ent_client.post("/api/blueprint/static-check", json={}).json()
+        assert ep2["cached"] is True
 
-        # Explicit ProverUnavailableError simulation in ALL Python envs
-        fresh_star = build_starship_console(demo_actor_switch=True)
-        try:
-            def _raise_unavail(*_args, **_kwargs):
-                raise ProverUnavailableError("simulated missing z3")
-
-            monkeypatch.setattr("open_ontology.induction.prover.prove_blueprint", _raise_unavail)
-            m_client = TestClient(create_console_app(fresh_star))
-            unavail = m_client.post("/api/blueprint/prove", json={"force_refresh": True})
-            assert unavail.status_code == 200
-            body = unavail.json()
-            assert body["ok"] is True
-            assert body["prover_available"] is False
-            assert body["reason"] == "PROVER_UNAVAILABLE"
-            assert "install_hint" in body
-        finally:
-            fresh_star.runtime.close()
+        # Retired /api/blueprint/prove is gone
+        assert star_client.post("/api/blueprint/prove", json={}).status_code in (404, 405)
     finally:
         star_svc.runtime.close()
         ent_svc.runtime.close()
@@ -386,30 +353,27 @@ def test_blueprint_playwright_e2e_enterprise_and_starship() -> None:
             assert hdr_1440 is not None and hdr_1440["height"] <= 76
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
-            # Filter declarative rules & run Z3 prove
+            # Filter declarative rules & run deterministic static check
             page.click('[data-testid="action-filter-rule"]')
             page.wait_for_selector('[data-testid="blueprint-action-annotate_order_risk_note"]')
             page.click('[data-testid="blueprint-tab-primitives"]')
             page.click('[data-testid="blueprint-tab-invariants"]')
             page.click('[data-testid="blueprint-tab-actions"]')
 
-            page.click('[data-testid="run-z3-prove-btn"]')
-            page.wait_for_selector('[data-testid="z3-verdict-clean"]')
-            verdict_text = page.inner_text('[data-testid="z3-verdict-clean"]')
-            assert "0 死锁" in verdict_text
-            assert "EXACT_QF_LIA" in verdict_text
+            page.click('[data-testid="run-static-check-btn"]')
+            page.wait_for_selector('[data-testid="static-health-verdict"]')
+            verdict_text = page.inner_text('[data-testid="static-health-verdict"]')
+            assert "HEALTHY" in verdict_text
 
-            # WO-29B: PROVEN_CLEAN defaults to collapsed details so SVG topology stays visible above the fold
-            assert page.locator('[data-testid="z3-action-proof-list"]').count() == 0
-            toggle_text = page.inner_text('[data-testid="z3-toggle-collapse-btn"]')
-            assert "展开 33 条证明明细" in toggle_text
+            # HEALTHY defaults to collapsed details so SVG topology stays visible above the fold
+            assert page.locator('[data-testid="static-check-item-fsm_liveness"]').count() == 0
             topo_box = page.locator('[data-testid="blueprint-topology-svg"]').bounding_box()
             assert topo_box is not None and topo_box["y"] < 700
-            page.click('[data-testid="z3-toggle-collapse-btn"]')
-            page.wait_for_selector('[data-testid="z3-action-proof-list"]')
+            page.click('[data-testid="toggle-static-health-collapse"]')
+            page.wait_for_selector('[data-testid="static-check-item-fsm_liveness"]')
             page.close()
 
-            # 2. Starship Pure L1 /blueprint (Zero enterprise copy + Z3 prove + FSM toggle)
+            # 2. Starship Pure L1 /blueprint (Zero enterprise copy + Static Check + FSM toggle)
             star_page = context.new_page()
             _wire_listeners(star_page)
             star_page.goto(f"{star_handle.base_url}/blueprint", wait_until="networkidle")
@@ -421,9 +385,9 @@ def test_blueprint_playwright_e2e_enterprise_and_starship() -> None:
             star_page.click('[data-testid="blueprint-node-WarpCore"]')
             star_page.wait_for_selector('[data-testid="fsm-empty-state"]')
 
-            star_page.click('[data-testid="run-z3-prove-btn"]')
-            star_page.wait_for_selector('[data-testid="z3-verdict-clean"]')
-            assert star_page.locator('[data-testid="z3-action-proof-list"]').count() == 0
+            star_page.click('[data-testid="run-static-check-btn"]')
+            star_page.wait_for_selector('[data-testid="static-health-verdict"]')
+            assert star_page.locator('[data-testid="static-check-item-fsm_liveness"]').count() == 0
 
             star_body = star_page.inner_text("body")
             for forbidden in ("经营驾驶舱", "业务台账", "单据", "客户自有", "客户", "业务"):
@@ -637,63 +601,15 @@ def test_wo33_doal_dogfooding_expressiveness_and_z3_hoare_proofs() -> None:
                 a.implementation_kind == "edit_function" for a in star_spec.actions.values()
             )
 
-            pytest.importorskip("z3")
-            from open_ontology.induction.prover import prove_blueprint
+            rep_ent = ent_svc.run_static_check(ent_svc.default_actor)
+            assert rep_ent["verdict"] == "HEALTHY"
+            assert rep_ent["summary"]["failed_checks"] == 0
+            assert rep_ent["summary"]["total_actions"] == 33
 
-            rep_std = prove_blueprint(std_spec, check_redundancy=True)
-            assert rep_std.ok is True
-            assert rep_std.dead_class_count == 0
-            assert rep_std.total_deadlock_count == 0
-            assert rep_std.conditional_deadlock_count == 0
-            assert rep_std.invariant_violation_count == 0
-            assert rep_std.redundant_rule_count == 0
-            assert rep_std.vacuous_contract_count == 0
-            assert rep_std.uncontracted_edit_function_count == 0
-            assert rep_std.exact_wp_proved_count == 22
-            assert rep_std.contract_proved_count == 9
-            assert {r.action_name for r in rep_std.reachability if r.implementation_kind == "rule"} == set(std_rule_names)
-            assert all(r.status == "REACHABLE" for r in rep_std.reachability if r.implementation_kind == "rule")
-            assert {p.action_name for p in rep_std.invariant_preservation} == set(std_rule_names) | expected_efs
-            for p in rep_std.invariant_preservation:
-                if p.action_name in expected_efs:
-                    assert p.status == "CONTRACT_PROVED"
-                    assert p.proof_kind == "contract_assume_guarantee"
-                else:
-                    assert p.status == "PROVED"
-                    assert p.proof_kind == "exact_wp"
-
-            rep_ent = prove_blueprint(ent_spec, check_redundancy=True)
-            assert rep_ent.ok is True
-            assert rep_ent.dead_class_count == 0
-            assert rep_ent.total_deadlock_count == 0
-            assert rep_ent.conditional_deadlock_count == 0
-            assert rep_ent.invariant_violation_count == 0
-            assert rep_ent.vacuous_contract_count == 0
-            assert rep_ent.uncontracted_edit_function_count == 0
-            assert rep_ent.exact_wp_proved_count == 24
-            assert rep_ent.contract_proved_count == 9
-            assert {r.action_name for r in rep_ent.reachability if r.implementation_kind == "rule"} == set(ent_rule_names)
-            assert all(r.status == "REACHABLE" for r in rep_ent.reachability if r.implementation_kind == "rule")
-            assert {p.action_name for p in rep_ent.invariant_preservation} == set(ent_rule_names) | expected_efs
-            for p in rep_ent.invariant_preservation:
-                if p.action_name in expected_efs:
-                    assert p.status == "CONTRACT_PROVED"
-                    assert p.proof_kind == "contract_assume_guarantee"
-                else:
-                    assert p.status == "PROVED"
-                    assert p.proof_kind == "exact_wp"
-
-            rep_star = prove_blueprint(star_spec, check_redundancy=True)
-            assert rep_star.ok is True
-            assert rep_star.dead_class_count == 0
-            assert rep_star.total_deadlock_count == 0
-            assert rep_star.conditional_deadlock_count == 0
-            assert rep_star.invariant_violation_count == 0
-            assert rep_star.redundant_rule_count == 0
-            assert {r.action_name for r in rep_star.reachability} == {"jump_sector", "refuel_ship"}
-            assert all(r.status == "REACHABLE" for r in rep_star.reachability)
-            assert {p.action_name for p in rep_star.invariant_preservation} == {"jump_sector", "refuel_ship"}
-            assert all(p.status == "PROVED" for p in rep_star.invariant_preservation)
+            rep_star = star_svc.run_static_check(star_svc.default_actor)
+            assert rep_star["verdict"] == "HEALTHY"
+            assert rep_star["summary"]["failed_checks"] == 0
+            assert rep_star["summary"]["total_actions"] == 2
         finally:
             star_svc.runtime.close()
     finally:

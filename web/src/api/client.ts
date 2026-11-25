@@ -578,226 +578,60 @@ export interface BlueprintResponse {
   invariants: BlueprintInvariantMeta[];
 }
 
-export interface BlueprintActionProof {
-  action_name: string;
+export interface StaticCheckIssue {
+  target: string;
   display_label?: string;
-  implementation_kind: 'rule' | 'edit_function';
-  status: 'REACHABLE' | 'TOTAL_DEADLOCK' | 'CONDITIONAL_DEADLOCK' | 'UNKNOWN';
-  rule_count: number;
-  unsat_core: string[];
-  deadlocked_slices?: Array<{
-    slice_name: string;
-    slice_kind: string;
-    status: string;
-    unsat_core: string[];
-    logic_fragment: string;
-  }>;
-  logic_fragment: string;
-  elapsed_ms: number;
-}
-
-export interface BlueprintInvariantProof {
-  action_name: string;
-  display_label?: string;
-  status:
-    | 'PROVED'
-    | 'CONTRACT_PROVED'
-    | 'VIOLATED'
-    | 'VACUOUS_CONTRACT'
-    | 'VACUOUS_DEADLOCK'
-    | 'SKIPPED_UNCONTRACTED'
-    | 'UNKNOWN';
-  proof_kind?: 'exact_wp' | 'contract_assume_guarantee' | 'skipped';
-  unsat_core?: string[];
-  detail?: string;
-  checked_invariants: string[];
-  violated_invariants: string[];
-  checked_invariant_labels?: string[];
-  violated_invariant_labels?: string[];
-  counterexamples: Array<{
-    violated_invariant: string;
-    violated_code: string;
-    actor: Record<string, unknown>;
-    params: Record<string, unknown>;
-    before: Record<string, unknown>;
-    after: Record<string, unknown>;
-  }>;
-  logic_fragment: string;
-  elapsed_ms: number;
-}
-
-export interface BlueprintRedundantRuleFinding {
-  action_name: string;
-  action_display_label?: string;
-  rule_name: string;
-  rule_display_label?: string;
-  rule_code: string;
-  reason: string;
-  entailed_by: string[];
-  logic_fragment: string;
-  elapsed_ms: number;
-}
-
-export interface BlueprintClassProof {
-  object_type: string;
-  display_label?: string;
-  extends?: string | null;
-  extends_display_label?: string | null;
-  status:
-    | 'SATISFIABLE'
-    | 'UNSATISFIABLE_CLASS'
-    | 'DL_AXIOM_CONFLICT'
-    | 'LSP_VIOLATION'
-    | 'UNKNOWN';
-  logic_fragment: string;
-  inherited_invariants: string[];
-  own_invariants: string[];
-  unsat_core: string[];
-  unsat_core_labels?: string[];
+  code: string;
   detail: string;
-  witness?: Record<string, unknown> | null;
-  elapsed_ms: number;
 }
 
-export interface BlueprintWhenBranchProof {
-  action_name: string;
-  display_label?: string;
-  status:
-    | 'EXHAUSTIVE'
-    | 'CONDITIONAL_SIDE_EFFECT'
-    | 'INCOMPLETE_WHEN_BRANCHES'
-    | 'DEAD_BRANCH'
-    | 'OVERLAPPING_WHEN_BRANCHES'
-    | 'UNKNOWN';
-  branch_count: number;
-  dead_branch_indices: number[];
-  overlapping_pairs: Array<[number, number]>;
-  uncovered_witness?: Record<string, unknown> | null;
-  overlap_witness?: Record<string, unknown> | null;
+export interface StaticCheckItem {
+  id: string;
+  label: string;
+  status: 'PASS' | 'FAIL';
   detail: string;
-  logic_fragment: string;
-  elapsed_ms: number;
+  issues: StaticCheckIssue[];
 }
 
-export interface BlueprintWorkflowLivenessProof {
+export interface StaticCheckFsmDetail {
   object_type: string;
-  display_label?: string;
-  extends?: string | null;
-  extends_display_label?: string | null;
-  status_field: string;
-  status:
-    | 'LIVE'
-    | 'GRAPH_LIVE_PARTIAL_ACTIONS'
-    | 'NO_INITIAL_STATE'
-    | 'UNREACHABLE_STATE'
-    | 'NO_TERMINAL_STATE'
-    | 'TRAP_STATE'
-    | 'ACTION_CHAIN_DEADLOCKED'
-    | 'UNKNOWN';
-  action_terminal_status:
-    | 'TRIVIAL_TERMINAL'
-    | 'ACTION_TERMINAL_REACHABLE'
-    | 'PARTIAL_ACTION_COVERAGE'
-    | 'ACTION_CHAIN_DEADLOCKED'
-    | 'SKIPPED_STRUCTURAL_FAILURE'
-    | 'UNKNOWN';
+  display_label: string;
   initial_statuses: string[];
-  reachable_states: string[];
-  terminal_states: string[];
-  unreachable_states: string[];
-  pruned_inherited_states: string[];
-  trap_states: string[];
-  missing_action_edges: string[];
-  terminal_witness_trace: string[];
-  terminal_witness_trace_labels?: string[];
-  reached_terminal_status?: string | null;
-  max_steps: number;
+  terminal_statuses: string[];
+  state_count: number;
+  status: 'PASS' | 'FAIL';
   detail: string;
-  logic_fragment: string;
-  elapsed_ms: number;
 }
 
-export interface BlueprintProveSummary {
-  total_classes?: number;
-  satisfiable_classes?: number;
-  dead_class_count?: number;
-  dl_conflict_count?: number;
-  lsp_violation_count?: number;
-  total_actions: number;
-  reachable_actions: number;
-  deadlocked_actions: number;
-  total_invariants: number;
-  preserved_invariants: number;
-  violated_invariants: number;
-  exact_wp_proved_count?: number;
-  contract_proved_count?: number;
-  vacuous_contract_count?: number;
-  uncontracted_edit_function_count?: number;
-  when_branch_checked_count?: number;
-  when_branch_issue_count?: number;
-  workflow_checked_count?: number;
-  workflow_live_count?: number;
-  workflow_action_verified_count?: number;
-  workflow_issue_count?: number;
-  declared_invariant_count?: number;
-  redundant_rule_count: number;
-  exact_linear_ratio: number;
-  fragment_counts: Record<string, number>;
-}
-
-export interface BlueprintProveResponse {
+export interface BlueprintStaticCheckResponse {
   ok: boolean;
-  prover_available: boolean;
   cached?: boolean;
-  reason?: string;
-  message?: string;
-  install_hint?: string;
-  verdict?: 'PROVEN_CLEAN' | 'ISSUES_FOUND';
-  elapsed_ms?: number;
-  blueprint_fingerprint?: string;
-  summary?: BlueprintProveSummary;
-  class_proofs?: BlueprintClassProof[];
-  action_proofs?: BlueprintActionProof[];
-  invariant_proofs?: BlueprintInvariantProof[];
-  when_branch_proofs?: BlueprintWhenBranchProof[];
-  workflow_liveness_proofs?: BlueprintWorkflowLivenessProof[];
-  redundant_rules?: BlueprintRedundantRuleFinding[];
+  verdict: 'HEALTHY' | 'ISSUES_FOUND';
+  elapsed_ms: number;
+  blueprint_fingerprint: string;
+  summary: {
+    total_checks: number;
+    passed_checks: number;
+    failed_checks: number;
+    total_classes: number;
+    fsm_checked_count: number;
+    fsm_live_count: number;
+    total_actions: number;
+    total_relations: number;
+    total_invariants: number;
+  };
+  checks: StaticCheckItem[];
+  fsm_details: StaticCheckFsmDetail[];
 }
 
-export interface M1EscalationTicket {
-  kind: 'edit_function_escalation';
-  ticket_id: string;
-  title: string;
-  reason: string;
-  affected_objects: string[];
-  specification_notes: string;
-  created_at: string;
-}
-
-export interface M1DraftResponse {
+export interface M1ExpertChatResponse {
   ok: boolean;
-  draft_id: string;
-  draft_overlay: Record<string, unknown>;
-  draft_has_changes: boolean;
-  draft_clauses_zh: string[];
-  preview_blueprint: BlueprintResponse;
-  proof_report: BlueprintProveResponse | null;
-  escalations: M1EscalationTicket[];
-}
-
-export interface M1ExpertChatResponse extends M1DraftResponse {
   reply: string;
   assistant_mode: 'llm_sandbox' | 'offline_fallback';
   assistant_model?: string | null;
   tool_trace: AssistantToolTraceItem[];
+  static_report: BlueprintStaticCheckResponse | null;
   cards: Array<Record<string, unknown>>;
-}
-
-export interface M1DraftApplyResponse {
-  ok: boolean;
-  applied_draft_id: string;
-  blueprint: BlueprintResponse;
-  proof_report: BlueprintProveResponse;
 }
 
 const ACTOR_STORAGE_KEY = 'oo_console_actor_id';
@@ -862,15 +696,14 @@ export const consoleApi = {
   getMeta: () => apiFetch<ConsoleMeta>('/api/meta'),
   getSchema: () => apiFetch<SchemaCatalog>('/api/tbox'),
   getBlueprint: () => apiFetch<BlueprintResponse>('/api/blueprint'),
-  proveBlueprint: (forceRefresh = false) =>
-    apiFetch<BlueprintProveResponse>('/api/blueprint/prove', {
+  staticCheckBlueprint: (forceRefresh = false) =>
+    apiFetch<BlueprintStaticCheckResponse>('/api/blueprint/static-check', {
       method: 'POST',
       body: JSON.stringify({ force_refresh: forceRefresh }),
     }),
   blueprintExpertChat: (
     message: string,
     opts?: {
-      draft_id?: string | null;
       history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     }
   ) =>
@@ -878,22 +711,9 @@ export const consoleApi = {
       method: 'POST',
       body: JSON.stringify({
         message,
-        ...(opts?.draft_id ? { draft_id: opts.draft_id } : {}),
         ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
       }),
     }),
-  getBlueprintDraft: (draftId: string) =>
-    apiFetch<M1DraftResponse>(`/api/blueprint/drafts/${encodeURIComponent(draftId)}`),
-  deleteBlueprintDraft: (draftId: string) =>
-    apiFetch<{ ok: boolean; draft_id: string; deleted: boolean }>(
-      `/api/blueprint/drafts/${encodeURIComponent(draftId)}`,
-      { method: 'DELETE' }
-    ),
-  applyBlueprintDraft: (draftId: string) =>
-    apiFetch<M1DraftApplyResponse>(
-      `/api/blueprint/drafts/${encodeURIComponent(draftId)}/apply`,
-      { method: 'POST' }
-    ),
   listObjects: (typeName: string, opts?: { status?: string; q?: string }) => {
     const params = new URLSearchParams();
     if (opts?.status) params.set('status', opts.status);
