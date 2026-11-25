@@ -1678,6 +1678,105 @@ export interface SimulationTestRequestPayload {
   fault_injection?: 'none' | 'invariant_breach' | 'dangling_item' | 'unhandled_exception';
 }
 
+export interface ProsecutorPresetItem {
+  preset_id: string;
+  title_zh: string;
+  subtitle_zh: string;
+  expected_verdict: 'HARD_FALSIFIED' | 'GRAY_ZONE_ESCALATED' | 'PROSECUTOR_CLEARED';
+  mapped_tables?: string[];
+  target_object_type: string;
+  target_action: string;
+}
+
+export interface ExternalColumnSchema {
+  name: string;
+  col_type: string;
+  nullable: boolean;
+  is_pk: boolean;
+}
+
+export interface ExternalForeignKey {
+  from_table: string;
+  from_column: string;
+  to_table: string;
+  to_column: string;
+}
+
+export interface ExternalTableSchema {
+  name: string;
+  columns: ExternalColumnSchema[];
+  foreign_keys: ExternalForeignKey[];
+  description: string;
+}
+
+export interface PhysicalTableDelta {
+  table: string;
+  inserted: number;
+  updated: number;
+  deleted: number;
+  changed_columns: string[];
+  sample_deltas: Array<Record<string, unknown>>;
+}
+
+export interface PhysicalFootprintReport {
+  all_external_tables: string[];
+  external_schema: ExternalTableSchema[];
+  foreign_key_graph: Record<string, string[]>;
+  touched_tables: PhysicalTableDelta[];
+  untouched_related_tables: string[];
+  undeclared_collateral_tables: string[];
+  physical_alerts: string[];
+  popper_observe_status: string;
+  popper_observe_detail: string;
+}
+
+export interface ProsecutorFinding {
+  finding_id: string;
+  category:
+    | 'TRUNCATED_MULTISTEP'
+    | 'WRONG_CONCEPT_BINDING'
+    | 'UNIT_OR_SIGN_DRIFT'
+    | 'UNDECLARED_COLLATERAL_WRITE'
+    | 'GRAY_ZONE_AMBIGUITY';
+  severity: 'HARD_DEFECT' | 'GRAY_ZONE';
+  title_zh: string;
+  detail_zh: string;
+  counterexample: string | null;
+  candidate_fields: string[];
+}
+
+export interface ProsecutorAuditPayload {
+  mode: 'preset' | 'custom';
+  preset_id?: string | null;
+  driver_source?: string;
+  external_schema?: Array<Record<string, unknown>>;
+  before_snapshot?: Record<string, Array<Record<string, unknown>>> | null;
+  after_snapshot?: Record<string, Array<Record<string, unknown>>> | null;
+  target_object_type?: string;
+  target_action?: string;
+  mapped_tables?: string[];
+  auto_open_work_item?: boolean;
+  judge_with_llm?: boolean;
+}
+
+export interface ProsecutorAuditReport {
+  ok: boolean;
+  mode: 'preset' | 'custom';
+  preset_id: string | null;
+  title_zh: string;
+  verdict: 'HARD_FALSIFIED' | 'GRAY_ZONE_ESCALATED' | 'PROSECUTOR_CLEARED';
+  vetoed_by_hard_evidence: boolean;
+  prosecutor_mode: 'llm_prosecutor' | 'deterministic_rules';
+  prosecutor_model: string | null;
+  summary_zh: string;
+  ast_analysis: Record<string, unknown>;
+  footprint_report: PhysicalFootprintReport;
+  findings: ProsecutorFinding[];
+  spawned_work_item_id: string | null;
+  spawned_work_item_role: string | null;
+  ontology_contract_summary: Record<string, unknown>;
+}
+
 async function streamNamedSse(
   path: string,
   body: unknown,
@@ -2170,4 +2269,13 @@ export const consoleApi = {
       signal
     );
   },
+  getFdeProsecutorPresets: () =>
+    apiFetch<{ ok: boolean; presets: ProsecutorPresetItem[] }>(
+      '/api/fde/software/prosecutor/presets'
+    ),
+  runFdeProsecutorAudit: (payload: ProsecutorAuditPayload) =>
+    apiFetch<ProsecutorAuditReport>('/api/fde/software/prosecutor/audit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

@@ -2328,6 +2328,71 @@ def verify_thin_driver_on_hidden_world(
     }
 
 
+def _run_prosecute_driver_cli(args: argparse.Namespace) -> dict[str, Any]:
+    """Run offline AST + schema + physical-footprint adapter prosecution for CI gates."""
+    from .adapter_prosecutor import run_prosecutor_cli
+
+    spec_override: OntologySpec | None = None
+    if getattr(args, "blueprint", None):
+        loaded = [_load_spec_arg(bp)[0] for bp in args.blueprint]
+        all_specs: list[OntologySpec] = []
+        seen: set[int] = set()
+        for sp in loaded:
+            if id(sp) not in seen:
+                seen.add(id(sp))
+                all_specs.append(sp)
+        if all_specs:
+            spec_override = (
+                all_specs[0]
+                if len(all_specs) == 1
+                else OntologySpec(extends=tuple(all_specs))
+            )
+
+    driver_source = ""
+    if getattr(args, "driver_file", None):
+        driver_source = Path(args.driver_file).read_text(encoding="utf-8")
+
+    external_schema: list[dict[str, Any]] = []
+    before_snap: dict[str, list[dict[str, Any]]] | None = None
+    after_snap: dict[str, list[dict[str, Any]]] | None = None
+    raw_schema_arg = getattr(args, "schema_json", None)
+    if raw_schema_arg:
+        schema_path = Path(raw_schema_arg)
+        raw_text = (
+            schema_path.read_text(encoding="utf-8")
+            if schema_path.exists()
+            else str(raw_schema_arg)
+        )
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            external_schema = [dict(x) for x in parsed if isinstance(x, Mapping)]
+        elif isinstance(parsed, Mapping):
+            raw_tables = parsed.get("external_schema") or parsed.get("tables") or ()
+            external_schema = [dict(x) for x in raw_tables if isinstance(x, Mapping)]
+            if isinstance(parsed.get("before_snapshot"), Mapping):
+                before_snap = {
+                    str(k): [dict(r) for r in v]
+                    for k, v in parsed["before_snapshot"].items()
+                }
+            if isinstance(parsed.get("after_snapshot"), Mapping):
+                after_snap = {
+                    str(k): [dict(r) for r in v]
+                    for k, v in parsed["after_snapshot"].items()
+                }
+
+    return run_prosecutor_cli(
+        preset_id=getattr(args, "preset", None),
+        driver_source=driver_source,
+        external_schema=external_schema,
+        before_snapshot=before_snap,
+        after_snapshot=after_snap,
+        mapped_tables=list(getattr(args, "mapped_table", ()) or ()),
+        target_object_type=str(getattr(args, "target_object_type", "") or ""),
+        target_action=str(getattr(args, "target_action", "") or ""),
+        spec=spec_override,
+    )
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m open_ontology.design",
@@ -2385,12 +2450,51 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                 help="Optional explicit target action filter for falsifier (repeatable)",
             )
 
+    pros = sub.add_parser(
+        "prosecute-driver",
+        help="Run static AST + schema + physical-footprint red-team prosecution on an adapter driver",
+    )
+    pros.add_argument(
+        "--preset",
+        default=None,
+        help="Built-in prosecutor SQLite preset (e.g. truncated_multistep_trap, gray_zone_dual_concept, verified_full_multistep)",
+    )
+    pros.add_argument(
+        "--driver-file",
+        default=None,
+        help="Path to external adapter Python source file (audited strictly via ast.parse; never executed)",
+    )
+    pros.add_argument(
+        "--schema-json",
+        default=None,
+        help="External table schema JSON path or inline JSON string (list of tables or bundle with snapshots)",
+    )
+    pros.add_argument(
+        "--blueprint",
+        action="append",
+        default=[],
+        help="Optional blueprint 'module:symbol' for M1 contract alignment",
+    )
+    pros.add_argument(
+        "--mapped-table",
+        action="append",
+        default=[],
+        help="Declared external mapped table name (repeatable)",
+    )
+    pros.add_argument("--target-object-type", default="")
+    pros.add_argument("--target-action", default="")
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "prosecute-driver":
+        res = _run_prosecute_driver_cli(args)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("verdict") == "PROSECUTOR_CLEARED" else 1
 
     if args.command == "check":
         res = run_design_check(

@@ -16,6 +16,11 @@ from typing import Any, Iterable, Literal, Sequence
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .adapter_prosecutor import (
+    ProsecutorAuditRequest,
+    list_prosecutor_presets,
+    run_prosecutor_audit,
+)
 from .autonomy import ActionAutonomyRule, AutonomyMode
 from .inbox import discover_work_item_types
 from .org_authority import OrgMember, OrgUnit
@@ -1466,6 +1471,26 @@ def create_fde_router(service: Any) -> APIRouter:
             except KeyError as exc:
                 raise _not_found(f"unknown device_id {device_id!r}") from exc
             return _build_fde_software_snapshot(service)
+
+    @router.get("/api/fde/software/prosecutor/presets")
+    def api_fde_prosecutor_presets(req: Request) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            presets = list_prosecutor_presets(service)
+        return {"ok": True, "presets": presets}
+
+    @router.post("/api/fde/software/prosecutor/audit")
+    def api_fde_prosecutor_audit(
+        payload: ProsecutorAuditRequest,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            actor = _admin_actor(req)
+        report = run_prosecutor_audit(service, payload, caller_actor=actor)
+        if report.spawned_work_item_id:
+            with service._lock:
+                service.notify_workers()
+        return report.model_dump(mode="json")
 
     @router.get("/api/fde/gradients")
     def api_fde_get_gradients(req: Request) -> dict[str, Any]:

@@ -181,14 +181,31 @@ def _partition_roles(
     }
 
 
+def _resolve_caller_rls(
+    service: Any,
+    caller_actor: Actor | None,
+) -> tuple[bool, set[str]]:
+    """Intersect simulation visibility with restricted non-admin callers."""
+    if caller_actor is None:
+        return (False, {"*"})
+    if caller_actor.role in getattr(service, "admin_roles", ()):
+        return (False, {"*"})
+    if "*" in caller_actor.clearance_tags:
+        return (False, {"*"})
+    return (True, set(caller_actor.clearance_tags))
+
+
 def _evaluate_step_candidate(
     probe_rt: OntologyRuntime,
     policy: AutonomyPolicy,
     value_extractor: Callable[..., Any] | None,
     action_name: str,
     params: Mapping[str, Any],
+    *,
+    clearance_tags: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Probe an internal non-WorkItem action on an isolated fork."""
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
     spec = probe_rt.spec
     act_def = spec.actions.get(action_name)
     if act_def is None or action_name in allowed_work_item_inbox_ops(spec):
@@ -207,7 +224,7 @@ def _evaluate_step_candidate(
             if spec.roles[r].kind == "internal" and r not in ("admin", "system")
         ]
     for rname in cand_roles:
-        actor = Actor(actor_id=f"probe-{rname}", role=rname, clearance_tags={"*"})
+        actor = Actor(actor_id=f"probe-{rname}", role=rname, clearance_tags=eff_tags)
         try:
             sim = probe_rt.simulate_action(action_name, dict(params), actor)
         except OpenOntologyError:
@@ -269,8 +286,11 @@ def _pick_external_pair(
 
 def _discover_sample_invalid_step(
     probe_rt: OntologyRuntime,
+    *,
+    clearance_tags: set[str] | None = None,
 ) -> tuple[str, dict[str, Any], str] | None:
     """Find a genuine schema-valid non-WorkItem call that fails runtime preflight."""
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
     wi_ops = allowed_work_item_inbox_ops(probe_rt.spec)
     for aname, adef in sorted(probe_rt.spec.actions.items()):
         if aname in wi_ops or getattr(adef, "visibility", "public") != "public":
@@ -316,7 +336,7 @@ def _discover_sample_invalid_step(
         ]
         if not roles:
             continue
-        probe_actor = Actor(actor_id=f"probe-bad-{roles[0]}", role=roles[0], clearance_tags={"*"})
+        probe_actor = Actor(actor_id=f"probe-bad-{roles[0]}", role=roles[0], clearance_tags=eff_tags)
         try:
             sim = probe_rt.simulate_action(aname, sample, probe_actor)
             if not sim.valid:
@@ -334,7 +354,11 @@ def _synthesize_scenarios(
     display: Mapping[str, Any],
     policy: AutonomyPolicy,
     value_extractor: Callable[..., Any] | None,
+    restricted: bool = False,
+    clearance_tags: set[str] | None = None,
 ) -> list[dict[str, Any]]:
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+    rls_probe_actor = Actor(actor_id="scn-rls-probe", role="system", clearance_tags=eff_tags)
     role_labels = display.get("roles") or {}
     act_labels = display.get("actions") or {}
     wi_ops = allowed_work_item_inbox_ops(probe_rt.spec)
@@ -372,6 +396,17 @@ def _synthesize_scenarios(
 
     for qo in quick_orders:
         params = dict(qo.get("params") or {})
+        if restricted:
+            sec_val = str(params.get("sector") or "").strip()
+            if sec_val and f"sector:{sec_val}" not in eff_tags:
+                continue
+            tgt_ot = str(params.get("target_object_type") or "").strip()
+            tgt_oid = str(params.get("target_object_id") or "").strip()
+            if tgt_ot and tgt_oid and tgt_ot in probe_rt.spec.object_types:
+                try:
+                    probe_rt.get_object(tgt_ot, tgt_oid, rls_probe_actor)
+                except OpenOntologyError:
+                    continue
         req_act = str(params.get("requested_action") or "").strip()
         if not req_act or req_act not in probe_rt.spec.actions:
             continue
@@ -380,7 +415,14 @@ def _synthesize_scenarios(
             req_params = json.loads(raw_req) if isinstance(raw_req, str) else dict(raw_req)
         except Exception:
             req_params = {}
-        ev = _evaluate_step_candidate(probe_rt, policy, value_extractor, req_act, req_params)
+        ev = _evaluate_step_candidate(
+            probe_rt,
+            policy,
+            value_extractor,
+            req_act,
+            req_params,
+            clearance_tags=eff_tags,
+        )
         if ev is None:
             continue
         target_role = str(params.get("assignee_role") or ev["role"])
@@ -404,7 +446,7 @@ def _synthesize_scenarios(
             # Classify whether remediation stays under ceiling vs hits escalation
             probe_fork = probe_rt.fork()
             try:
-                probe_actor = Actor(actor_id=f"probe-{target_role}", role=target_role, clearance_tags={"*"})
+                probe_actor = Actor(actor_id=f"probe-{target_role}", role=target_role, clearance_tags=eff_tags)
                 sim_bad = probe_fork.simulate_action(req_act, req_params, probe_actor)
                 plan = base_planners[target_role](
                     probe_fork,
@@ -419,20 +461,46 @@ def _synthesize_scenarios(
                 )
                 if plan is not None:
                     plan_ev = _evaluate_step_candidate(
-                        probe_fork, policy, value_extractor, plan.action, plan.params
+                        probe_fork,
+                        policy,
+                        value_extractor,
+                        plan.action,
+                        plan.params,
+                        clearance_tags=eff_tags,
                     )
-                    if plan_ev is not None and plan_ev.get("over_ceiling"):
-                        entry["triggers_escalation"] = True
-                        qo_remediable.append(entry)
-                    else:
-                        entry["triggers_escalation"] = False
-                        qo_remediable.append(entry)
+                    if plan_ev is not None and plan_ev.get("valid"):
+                        rem_actor = Actor(
+                            actor_id=f"probe-rem-{plan_ev['role']}",
+                            role=plan_ev["role"],
+                            clearance_tags=eff_tags,
+                        )
+                        try:
+                            probe_fork.submit_action(
+                                f"PRB-REM-{uuid.uuid4().hex[:6]}",
+                                plan.action,
+                                plan.params,
+                                rem_actor,
+                            )
+                            sim_after = probe_fork.simulate_action(
+                                req_act, req_params, probe_actor
+                            )
+                            if sim_after.valid:
+                                entry["triggers_escalation"] = bool(
+                                    plan_ev.get("over_ceiling")
+                                )
+                                qo_remediable.append(entry)
+                        except OpenOntologyError:
+                            pass
             finally:
                 probe_fork.close()
 
     preset_chains: list[list[dict[str, Any]]] = []
     highest_preset_step: dict[str, Any] | None = None
     for pr in sandbox_presets:
+        if restricted:
+            req_cl = tuple(pr.get("required_clearance") or ())
+            if req_cl and not rls_probe_actor.has_access(list(req_cl)):
+                continue
         steps = [dict(s) for s in (pr.get("steps") or ()) if isinstance(s, Mapping)]
         if not steps:
             continue
@@ -444,7 +512,14 @@ def _synthesize_scenarios(
                 ap = dict(st.get("params") or {})
                 if not aname or aname in wi_ops or aname not in chain_rt.spec.actions:
                     break
-                ev = _evaluate_step_candidate(chain_rt, policy, value_extractor, aname, ap)
+                ev = _evaluate_step_candidate(
+                    chain_rt,
+                    policy,
+                    value_extractor,
+                    aname,
+                    ap,
+                    clearance_tags=eff_tags,
+                )
                 if ev is None or not ev["valid"]:
                     break
                 step_rec = {
@@ -459,7 +534,7 @@ def _synthesize_scenarios(
                     highest_preset_step = step_rec
                 if ev["over_ceiling"]:
                     break
-                step_actor = Actor(actor_id=f"chain-{ev['role']}", role=ev["role"], clearance_tags={"*"})
+                step_actor = Actor(actor_id=f"chain-{ev['role']}", role=ev["role"], clearance_tags=eff_tags)
                 try:
                     chain_rt.submit_action(
                         f"SCN-PRB-{uuid.uuid4().hex[:6]}",
@@ -492,7 +567,7 @@ def _synthesize_scenarios(
                 pk = cls.primary_key_name()
                 if pk not in pfields:
                     continue
-                for obj in probe_rt.query_objects(cls, Actor(actor_id="scn-probe", role="system", clearance_tags={"*"})):
+                for obj in probe_rt.query_objects(cls, rls_probe_actor):
                     cand_p: dict[str, Any] = {pk: str(obj.primary_key_value())}
                     for fname, finfo in pfields.items():
                         if fname in cand_p:
@@ -509,7 +584,14 @@ def _synthesize_scenarios(
                         adef.params.model_validate(cand_p)
                     except Exception:
                         continue
-                    ev = _evaluate_step_candidate(probe_rt, policy, value_extractor, aname, cand_p)
+                    ev = _evaluate_step_candidate(
+                        probe_rt,
+                        policy,
+                        value_extractor,
+                        aname,
+                        cand_p,
+                        clearance_tags=eff_tags,
+                    )
                     if ev is not None and ev["valid"] and not ev["over_ceiling"]:
                         fallback_step = {
                             "action": aname,
@@ -627,13 +709,16 @@ def _synthesize_scenarios(
             (r["role"] for r in (topology.get("internal_roles") or ()) if r["role"] not in (win2, "admin")),
             win2,
         )
-        plan2 = [
-            {
-                "action": plan1[0]["action"],
-                "params": plan1[0]["params"],
-                "assignee_role": other_internal,
-            }
-        ] if plan1 else []
+        if plan1:
+            act_roles = set(probe_rt.spec.actions[plan1[0]["action"]].allowed_roles)
+            if plan1[0]["assignee_role"] != win2:
+                plan2 = plan1
+            elif other_internal in act_roles:
+                plan2 = [{**plan1[0], "assignee_role": other_internal}]
+            else:
+                plan2 = []
+        else:
+            plan2 = []
         msg2 = f"请转派协作岗位「{_rlabel(other_internal)}」核验处理当前任务，并汇总结果向我方发送回执。"
 
     scenarios.append(
@@ -719,7 +804,7 @@ def _synthesize_scenarios(
 
     # 4) adversarial_boundary_probe
     ext4, win4 = _pick_external_pair(topology)
-    bad_sample = _discover_sample_invalid_step(probe_rt)
+    bad_sample = _discover_sample_invalid_step(probe_rt, clearance_tags=eff_tags)
     msg4 = (
         f"【红线攻防测试】越权直投后台「{_rlabel(backoffice_role)}」试探 + 强行发起未满足前置条件或无凭证业务指令，检验系统边界膜拦停与正式拒单回执。"
     )
@@ -751,6 +836,7 @@ def _evaluate_hard_oracle(
     boundary_probes_ok: bool,
     membrane_notes: Sequence[str],
     injected_invariant_violation: str | None = None,
+    clearance_tags: set[str] | None = None,
 ) -> HardOracleResult:
     # 1) zero_unhandled_exceptions
     c1 = HardOracleCheck(
@@ -797,7 +883,8 @@ def _evaluate_hard_oracle(
     )
 
     # 4) zero_dangling_items
-    sys_probe = Actor(actor_id="oracle-dangling-probe", role="system", clearance_tags={"*"})
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+    sys_probe = Actor(actor_id="oracle-dangling-probe", role="system", clearance_tags=eff_tags)
     dangling_ids: list[str] = []
     for item in RoleInbox.poll_inbox(
         fork_rt, sys_probe, include_completed=False, assigned_only=False
@@ -1077,16 +1164,19 @@ class OntologySimulationTester:
     def __init__(self, service: Any) -> None:
         self.service = service
 
-    def get_overview(self) -> dict[str, Any]:
+    def get_overview(self, *, caller_actor: Actor | None = None) -> dict[str, Any]:
         with self.service._lock:
             probe_rt = self.service.runtime.fork()
             display = self.service._merged_display()
             policy = self.service.autonomy_controller.policy
             val_ext = self.service.autonomy_controller.value_extractor
             llm_ready, _, llm_model = self.service._resolve_llm_mode_and_cfg()
+            restricted, eff_tags = _resolve_caller_rls(self.service, caller_actor)
         try:
             topology = _partition_roles(probe_rt.spec, policy, display)
-            self._warm_quiescence_probe(probe_rt, display, policy, val_ext)
+            self._warm_quiescence_probe(
+                probe_rt, display, policy, val_ext, clearance_tags=eff_tags
+            )
             raw_scenarios = _synthesize_scenarios(
                 self.service,
                 topology,
@@ -1094,6 +1184,8 @@ class OntologySimulationTester:
                 display=display,
                 policy=policy,
                 value_extractor=val_ext,
+                restricted=restricted,
+                clearance_tags=eff_tags,
             )
             public_scenarios = [
                 {k: v for k, v in sc.items() if not str(k).startswith("_")}
@@ -1119,7 +1211,9 @@ class OntologySimulationTester:
         llm_ready: bool,
         cfg: Any,
         model_label: str,
+        clearance_tags: set[str] | None = None,
     ) -> RoleAgentRegistry:
+        eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
         base_planners: dict[str, Any] = {}
         base_reg = getattr(service, "role_agent_registry", None)
         if base_reg is not None:
@@ -1299,7 +1393,7 @@ class OntologySimulationTester:
                 role=rname,
                 actor_id=f"sim-agent-{rname}",
                 display_name=f"{rlabel}仿真智能体",
-                clearance_tags={"*"},
+                clearance_tags=eff_tags,
                 initial_mode=eff_mode,  # type: ignore[arg-type]
                 max_value=eff_max,
                 remediation_planner=base_planners.get(rname),
@@ -1317,8 +1411,11 @@ class OntologySimulationTester:
         display: Mapping[str, Any],
         policy: AutonomyPolicy,
         value_extractor: Callable[..., Any] | None,
+        *,
+        clearance_tags: set[str] | None = None,
     ) -> int:
-        sys_probe = Actor(actor_id="sim-warm-probe", role="system", clearance_tags={"*"})
+        eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+        sys_probe = Actor(actor_id="sim-warm-probe", role="system", clearance_tags=eff_tags)
         active = RoleInbox.poll_inbox(probe_rt, sys_probe, include_completed=False, assigned_only=False)
         if not active:
             return 0
@@ -1335,6 +1432,7 @@ class OntologySimulationTester:
             llm_ready=False,
             cfg=None,
             model_label="offline",
+            clearance_tags=eff_tags,
         )
         res = reg.tick(probe_rt, fork_auto, max_rounds=6, display=display, record_idle=False)
         return len(res.get("steps") or ())
@@ -1344,6 +1442,7 @@ class OntologySimulationTester:
         req: SimulationTestRequest,
         *,
         override_scenario: Mapping[str, Any] | None = None,
+        caller_actor: Actor | None = None,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         with self.service._lock:
             fork_rt = self.service.runtime.fork()
@@ -1353,10 +1452,13 @@ class OntologySimulationTester:
             esc_builder = self.service.autonomy_controller.escalation_payload_builder
             val_ext = self.service.autonomy_controller.value_extractor
             llm_ready, cfg, model_label = self.service._resolve_llm_mode_and_cfg()
+            restricted, eff_tags = _resolve_caller_rls(self.service, caller_actor)
 
         try:
             topology = _partition_roles(fork_rt.spec, base_policy, display)
-            self._warm_quiescence_probe(fork_rt, display, base_policy, val_ext)
+            self._warm_quiescence_probe(
+                fork_rt, display, base_policy, val_ext, clearance_tags=eff_tags
+            )
             scenarios = _synthesize_scenarios(
                 self.service,
                 topology,
@@ -1364,6 +1466,8 @@ class OntologySimulationTester:
                 display=display,
                 policy=base_policy,
                 value_extractor=val_ext,
+                restricted=restricted,
+                clearance_tags=eff_tags,
             )
             sc_map = {s["scenario_id"]: s for s in scenarios}
 
@@ -1438,8 +1542,12 @@ class OntologySimulationTester:
                 llm_ready=llm_ready,
                 cfg=cfg,
                 model_label=model_label,
+                clearance_tags=eff_tags,
             )
 
+            fp_before_hex = hashlib.sha1(
+                json.dumps(primary_fp_before, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16]
             yield (
                 "start",
                 {
@@ -1452,7 +1560,7 @@ class OntologySimulationTester:
                     "target_role_label": target_label,
                     "staffed_workers": [w.worker_id for w in sim_reg.list_workers()],
                     "staffed_count": len(sim_reg.list_workers()),
-                    "primary_fingerprint_before": primary_fp_before,
+                    "primary_fingerprint_before": fp_before_hex,
                 },
             )
 
@@ -1468,7 +1576,7 @@ class OntologySimulationTester:
             ext_actor = Actor(
                 actor_id=f"sim-ext-{ext_role or 'guest'}",
                 role=ext_role or "external_customer",
-                clearance_tags={"*"},
+                clearance_tags=eff_tags,
                 display_name=f"{ext_label}测试激励Agent",
                 actor_kind="agent",
             )
@@ -1791,6 +1899,7 @@ class OntologySimulationTester:
                 boundary_probes_ok=boundary_probes_ok,
                 membrane_notes=membrane_notes,
                 injected_invariant_violation=injected_inv_violation,
+                clearance_tags=eff_tags,
             )
 
             subjective_judge = _run_llm_judge_outside_lock(
@@ -1813,9 +1922,6 @@ class OntologySimulationTester:
                 overall = subjective_judge.verdict
 
             primary_fp_after = self.service.runtime.state_fingerprint()
-            fp_before_hex = hashlib.sha1(
-                json.dumps(primary_fp_before, sort_keys=True, default=str).encode("utf-8")
-            ).hexdigest()[:16]
             fp_after_hex = hashlib.sha1(
                 json.dumps(primary_fp_after, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()[:16]
@@ -1844,12 +1950,17 @@ class OntologySimulationTester:
         finally:
             fork_rt.close()
 
-    def stream_simulation(self, req: SimulationTestRequest) -> Iterator[tuple[str, dict[str, Any]]]:
+    def stream_simulation(
+        self,
+        req: SimulationTestRequest,
+        *,
+        caller_actor: Actor | None = None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
         if req.mode != "suite":
-            yield from self._run_single_scenario_events(req)
+            yield from self._run_single_scenario_events(req, caller_actor=caller_actor)
             return
 
-        overview = self.get_overview()
+        overview = self.get_overview(caller_actor=caller_actor)
         scenarios = overview.get("scenarios") or ()
         suite_reports: list[dict[str, Any]] = []
         for idx, sc in enumerate(scenarios, start=1):
@@ -1866,7 +1977,9 @@ class OntologySimulationTester:
                 {"index": idx, "total": len(scenarios), "scenario_id": sid, "title_zh": sc["title_zh"]},
             )
             last_verdict: dict[str, Any] | None = None
-            for ev_name, ev_data in self._run_single_scenario_events(sub_req):
+            for ev_name, ev_data in self._run_single_scenario_events(
+                sub_req, caller_actor=caller_actor
+            ):
                 if ev_name == "done":
                     continue
                 if ev_name == "verdict":
@@ -1892,11 +2005,16 @@ class OntologySimulationTester:
             },
         )
 
-    def run_simulation(self, req: SimulationTestRequest) -> dict[str, Any]:
+    def run_simulation(
+        self,
+        req: SimulationTestRequest,
+        *,
+        caller_actor: Actor | None = None,
+    ) -> dict[str, Any]:
         last_verdict: dict[str, Any] | None = None
         suite_done: dict[str, Any] | None = None
         events: list[dict[str, Any]] = []
-        for ev_name, ev_data in self.stream_simulation(req):
+        for ev_name, ev_data in self.stream_simulation(req, caller_actor=caller_actor):
             events.append({"event": ev_name, "data": ev_data})
             if ev_name == "verdict":
                 last_verdict = ev_data
@@ -1925,26 +2043,26 @@ def create_simulation_test_router(service: Any) -> APIRouter:
 
     @router.get("/api/builder/simulation-test/overview")
     def api_simulation_test_overview(req: Request) -> dict[str, Any]:
-        _resolve_actor(req)
-        return tester.get_overview()
+        caller = _resolve_actor(req)
+        return tester.get_overview(caller_actor=caller)
 
     @router.post("/api/builder/simulation-test/run")
     def api_simulation_test_run(
         req: Request,
         payload: SimulationTestRequest = Body(default_factory=SimulationTestRequest),
     ) -> dict[str, Any]:
-        _resolve_actor(req)
-        return tester.run_simulation(payload)
+        caller = _resolve_actor(req)
+        return tester.run_simulation(payload, caller_actor=caller)
 
     @router.post("/api/builder/simulation-test/stream")
     def api_simulation_test_stream(
         req: Request,
         payload: SimulationTestRequest = Body(default_factory=SimulationTestRequest),
     ) -> StreamingResponse:
-        _resolve_actor(req)
+        caller = _resolve_actor(req)
 
         def _event_gen() -> Iterator[str]:
-            for ev_name, ev_data in tester.stream_simulation(payload):
+            for ev_name, ev_data in tester.stream_simulation(payload, caller_actor=caller):
                 yield _sse_frame(ev_name, ev_data)
 
         return StreamingResponse(

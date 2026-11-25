@@ -30,6 +30,7 @@ from .fde_surfaces import (
     provision_role_agent_instance,
     render_driver_scaffold,
 )
+from .adapter_prosecutor import ProsecutorAuditRequest, run_prosecutor_audit
 from .org_authority import OrgMember, OrgUnit
 from .spec import Actor, OpenOntologyError
 from .sql_shell import OntologySqlShell
@@ -209,6 +210,42 @@ def _build_fde_copilot_tools() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "prosecute_software_adapter",
+                "description": (
+                    "外部软件适配器物理写足迹（ΔS_ext）与红队检察官联合审计："
+                    "检测多步事务半截子漏写、越界写未声明表、草稿概念绑定、分/元量纲换算缺失，"
+                    "以及多列候选口径灰区自动投递内部治理消歧工单。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["preset", "custom"],
+                            "description": "审计模式：preset 运行内置 SQLite 沙箱用例；custom 对传入 Python 驱动源码执行纯 AST 静态审计。",
+                        },
+                        "preset_id": {
+                            "type": "string",
+                            "enum": [
+                                "truncated_multistep_trap",
+                                "gray_zone_dual_concept",
+                                "verified_full_multistep",
+                            ],
+                        },
+                        "driver_source": {"type": "string"},
+                        "mapped_tables": {"type": "array", "items": {"type": "string"}},
+                        "target_object_type": {"type": "string"},
+                        "target_action": {"type": "string"},
+                        "auto_open_work_item": {"type": "boolean"},
+                        "judge_with_llm": {"type": "boolean"},
+                    },
+                    "additionalProperties": True,
+                },
+            },
+        },
     ]
 
 
@@ -228,7 +265,8 @@ def _build_fde_copilot_system_prompt(service: Any, actor: Actor) -> str:
         "2. 当 FDE 要求「挂岗位 Agent / 生成数字员工」时，优先调用 `provision_role_agent`（默认 `initial_mode='SHADOW'` 安全实习上岗），"
         "向 FDE 明确汇报生成的 `actor_id`、`worker_id`、权限标签范围与编译后的 `System Prompt` 关键约束，并可用 `run_agent_sightline_sql` 立即验真权限边界；\n"
         "3. 当 FDE 要求热切外部软件连接器时调 `set_software_driver_status`；当要求接入全新外部软件时，调用 `generate_software_driver_scaffold` 输出标准 Python 驱动骨架与离线五关交接清单，绝不宣称在 Web 内热执行未知外部代码；\n"
-        "4. 回答使用简明专业中文，严禁编造不存在的工具、字段、动作或 API 路径。"
+        "4. 当 FDE 要求审查外部适配器是否存在假阳性伪通过、漏写关联副表、越界写旁路表、量纲漂移或字段口径灰区时，调用 `prosecute_software_adapter` 执行 ΔS_ext 物理写足迹 + AST 红队检察官审计；\n"
+        "5. 回答使用简明专业中文，严禁编造不存在的工具、字段、动作或 API 路径。"
     )
 
 
@@ -240,6 +278,63 @@ def _execute_fde_copilot_tool(
     tool_trace: list[dict[str, Any]],
     applied_actions: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], bool]:
+    if tool_name == "prosecute_software_adapter":
+        try:
+            with service._lock:
+                service._require_admin_ops(actor)
+            raw_mode = str(args.get("mode") or "").strip().lower()
+            if raw_mode not in ("preset", "custom"):
+                raw_mode = (
+                    "custom" if str(args.get("driver_source") or "").strip() else "preset"
+                )
+            req_obj = ProsecutorAuditRequest(
+                mode=raw_mode,  # type: ignore[arg-type]
+                preset_id=(
+                    str(args.get("preset_id") or "truncated_multistep_trap").strip()
+                    if raw_mode == "preset"
+                    else None
+                ),
+                driver_source=str(args.get("driver_source") or ""),
+                mapped_tables=[
+                    str(t).strip()
+                    for t in (args.get("mapped_tables") or ())
+                    if str(t).strip()
+                ],
+                target_object_type=str(args.get("target_object_type") or "").strip(),
+                target_action=str(args.get("target_action") or "").strip(),
+                auto_open_work_item=bool(args.get("auto_open_work_item", True)),
+                judge_with_llm=bool(args.get("judge_with_llm", True)),
+            )
+            report = run_prosecutor_audit(service, req_obj, caller_actor=actor)
+            mutated = bool(report.spawned_work_item_id)
+            if mutated:
+                with service._lock:
+                    service.notify_workers()
+            summary = f"红队检察官审计 [{report.verdict}]：{report.summary_zh[:72]}"
+            tool_trace.append({"tool": tool_name, "summary": summary, "ok": True})
+            payload_dict = report.model_dump(mode="json")
+            if mutated:
+                applied_actions.append(
+                    {
+                        "kind": "adapter_prosecutor_disambiguation",
+                        "summary": summary,
+                        "verdict": report.verdict,
+                        "work_item_id": report.spawned_work_item_id,
+                        "assignee_role": report.spawned_work_item_role,
+                    }
+                )
+            return (payload_dict, mutated)
+        except (OpenOntologyError, ValueError, KeyError, TypeError) as exc:
+            err_code = getattr(exc, "code", None) or "FDE_TOOL_ERROR"
+            tool_trace.append(
+                {
+                    "tool": tool_name,
+                    "summary": f"工具执行失败：{str(exc)[:60]}",
+                    "ok": False,
+                }
+            )
+            return ({"ok": False, "error_code": err_code, "error": str(exc)}, False)
+
     with service._lock:
         try:
             if tool_name == "inspect_fde_topology":
