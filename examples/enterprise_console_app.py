@@ -95,13 +95,23 @@ def apply_huashi_mfg_overlay(base_spec: OntologySpec) -> OntologySpec:
         "O2cOrder",
         fields={"sales_channel": (str, "direct"), "risk_note": (str, "")},
         owned_fields=("sales_channel", "risk_note"),
+        masked_fields={"risk_note": ("sales_manager", "finance_director", "admin", "steward")},
     )
     ov.extend_object(
         "P2pPurchaseOrder",
         fields={"plant_cost_center": (str, "CC-HQ"), "buyer_note": (str, "")},
         owned_fields=("plant_cost_center", "buyer_note"),
+        masked_fields={"buyer_note": ("procurement_manager", "finance_director", "admin", "steward")},
     )
     ov.extend_object("WorkOrder", fields={"production_line": (str, "LINE-A1")}, owned_fields=("production_line",))
+    ov.extend_object(
+        "MaterialConsumption",
+        masked_fields={"unit_cost_cents": ("finance_director", "finance", "plant_manager", "admin", "steward")},
+    )
+    ov.extend_object(
+        "O2cCustomerProfile",
+        masked_fields={"credit_limit": ("finance_director", "finance", "sales_manager", "admin", "steward")},
+    )
 
     def _guard_no_open_high_ticket_win(ctx: Any, params: Any) -> None:
         deal = ctx.require(ctx.spec.get_object_type("CrmDeal"), params.deal_id)

@@ -401,13 +401,17 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
             row_cnt = 0
         if row_cnt == 0 and not masked_cols:
             continue
+        ordered_cols: list[str] = []
+        for col in [cls.primary_key_name(), *masked_cols, *cls.model_fields.keys()]:
+            if col in cls.model_fields and col not in ordered_cols:
+                ordered_cols.append(col)
         table_hints.append(
             {
                 "table": ot_name,
                 "display_label": str(obj_labels.get(ot_name) or ot_name),
                 "row_count": row_cnt,
                 "masked_columns": masked_cols,
-                "sample_columns": list(cls.model_fields.keys())[:6],
+                "sample_columns": ordered_cols[: max(6, 1 + len(masked_cols))],
             }
         )
     table_hints.sort(key=lambda t: (0 if t["masked_columns"] else 1, -t["row_count"], t["table"]))

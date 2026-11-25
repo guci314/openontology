@@ -42,6 +42,15 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
     () => sampleActors.find((a) => a.actor_id === selectedActorId) || sampleActors[0] || null,
     [sampleActors, selectedActorId]
   );
+  const actorByRole = useMemo(() => {
+    const byRole = new Map<string, (typeof sampleActors)[number]>();
+    for (const actor of sampleActors) {
+      if (!byRole.has(actor.role)) {
+        byRole.set(actor.role, actor);
+      }
+    }
+    return byRole;
+  }, [sampleActors]);
 
   const primaryHint = agentsData?.table_hints[0] || null;
   const maskedHint =
@@ -104,7 +113,26 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
             <div
               key={ag.role}
               data-testid={`fde-agent-role-${ag.role}`}
-              className="rounded-xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-xs"
+              role={actorByRole.has(ag.role) ? 'button' : undefined}
+              tabIndex={actorByRole.has(ag.role) ? 0 : undefined}
+              onClick={() => {
+                const matched = actorByRole.get(ag.role);
+                if (matched) setSelectedActorId(matched.actor_id);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  const matched = actorByRole.get(ag.role);
+                  if (matched) {
+                    e.preventDefault();
+                    setSelectedActorId(matched.actor_id);
+                  }
+                }
+              }}
+              className={`rounded-xl border p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-xs transition-colors ${
+                selectedSample?.role === ag.role
+                  ? 'border-indigo-400 bg-indigo-50/30 ring-1 ring-indigo-300/60'
+                  : 'border-slate-200/80 bg-white'
+              } ${actorByRole.has(ag.role) ? 'cursor-pointer hover:border-indigo-300' : ''}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -321,17 +349,33 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
                               <tr key={idx}>
                                 {sqlResult.columns.map((col) => {
                                   const raw = row[col];
-                                  const isMasked = raw === '***' || raw === '***MASKED***';
+                                  const isMaskedCol = sqlResult.masked_columns.some(
+                                    (mc) => mc === col || mc.endsWith(`.${col}`)
+                                  );
+                                  const isMasked =
+                                    raw === '***' || raw === '***MASKED***' || isMaskedCol;
+                                  const displayVal = isMasked
+                                    ? raw === '***' || raw === '***MASKED***'
+                                      ? String(raw)
+                                      : '***MASKED***'
+                                    : raw === null || raw === undefined
+                                      ? '—'
+                                      : String(raw);
                                   return (
                                     <td
                                       key={col}
+                                      title={
+                                        isMasked
+                                          ? `列级脱敏生效 (原始类型掩码值: ${String(raw)})`
+                                          : undefined
+                                      }
                                       className={`max-w-[200px] truncate whitespace-nowrap px-3 py-1.5 ${
                                         isMasked
                                           ? 'bg-amber-50/80 font-bold text-amber-700'
                                           : 'text-slate-700'
                                       }`}
                                     >
-                                      {raw === null || raw === undefined ? '—' : String(raw)}
+                                      {displayVal}
                                     </td>
                                   );
                                 })}

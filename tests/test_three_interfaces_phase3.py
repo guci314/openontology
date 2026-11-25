@@ -142,6 +142,71 @@ def test_fde_agents_sightline_sql_rls_masking_and_rbac() -> None:
             for a in j_agents["agents"]
             for t in a["mcp_tools"]
         )
+        # Standalone enterprise overlay declares non-zero masked_fields & table_hints
+        shopfloor_agent = next(a for a in j_agents["agents"] if a["role"] == "shopfloor")
+        assert "MaterialConsumption.unit_cost_cents" in shopfloor_agent["masked_fields"]
+        hints_by_table = {h["table"]: h for h in j_agents["table_hints"]}
+        expected_masked = {
+            "MaterialConsumption": ("consumption_id", "unit_cost_cents"),
+            "O2cCustomerProfile": ("profile_id", "credit_limit"),
+            "P2pPurchaseOrder": ("po_id", "buyer_note"),
+            "O2cOrder": ("order_id", "risk_note"),
+        }
+        for tbl, (pk_col, masked_col) in expected_masked.items():
+            assert tbl in hints_by_table, f"Missing {tbl} in table_hints"
+            hint = hints_by_table[tbl]
+            assert masked_col in hint["masked_columns"]
+            assert pk_col in hint["sample_columns"]
+            assert masked_col in hint["sample_columns"]
+
+        # Standalone enterprise masking & anti-side-channel demo (act-north-sf on MaterialConsumption)
+        r_sf_masked = client.post(
+            "/api/fde/agents/sightline-sql",
+            headers=cfo_hdr,
+            json={
+                "role": "shopfloor",
+                "actor_id": "act-north-sf",
+                "sql": "SELECT consumption_id, unit_cost_cents FROM MaterialConsumption",
+            },
+        )
+        assert r_sf_masked.status_code == 200
+        j_sf = r_sf_masked.json()
+        assert j_sf["ok"] is True
+        assert j_sf["row_count"] >= 1
+        assert any(col.endswith("unit_cost_cents") for col in j_sf["masked_columns"])
+        # Kernel ColumnMaskingAspect masks int columns to 0 without __mask_defaults__
+        assert all(row["unit_cost_cents"] == 0 for row in j_sf["rows"])
+
+        r_cfo_unmasked = client.post(
+            "/api/fde/agents/sightline-sql",
+            headers=cfo_hdr,
+            json={
+                "role": "finance_director",
+                "actor_id": "act-cfo",
+                "sql": "SELECT consumption_id, unit_cost_cents FROM MaterialConsumption LIMIT 2",
+            },
+        )
+        assert r_cfo_unmasked.status_code == 200
+        j_cfo_mc = r_cfo_unmasked.json()
+        assert j_cfo_mc["ok"] is True
+        assert j_cfo_mc["masked_columns"] == []
+        assert all(
+            isinstance(row["unit_cost_cents"], int) and row["unit_cost_cents"] > 0
+            for row in j_cfo_mc["rows"]
+        )
+
+        r_sf_side = client.post(
+            "/api/fde/agents/sightline-sql",
+            headers=cfo_hdr,
+            json={
+                "role": "shopfloor",
+                "actor_id": "act-north-sf",
+                "sql": "SELECT * FROM MaterialConsumption WHERE unit_cost_cents IS NOT NULL",
+            },
+        )
+        assert r_sf_side.status_code == 200
+        assert r_sf_side.json()["ok"] is False
+        assert r_sf_side.json()["error_code"] == "SQL_MASKED_FIELD_PREDICATE_FORBIDDEN"
 
         # RLS row count comparison via sightline-sql (CFO vs South shopfloor / North PM)
         r_sql_cfo = client.post(
@@ -516,21 +581,30 @@ def test_playwright_phase3_fde_workbench_and_responsive_headers(tmp_path: Path) 
                 page.click('[data-testid="fde-member-toggle-act-fin"]')
             page.wait_for_load_state("networkidle")
 
-            # 2) /fde/agents: execute live SQL Sightline preset + side-channel block
+            # 2) /fde/agents: clicking left role card syncs Sightline actor + masked projection + side-channel block
             page.click('[data-testid="fde-nav-agents"]')
             page.wait_for_selector('[data-testid="fde-agents-page"]')
             page.click('[data-testid="fde-sql-preset-basic"]')
             page.wait_for_selector('[data-testid="fde-sightline-results"]')
 
+            page.click('[data-testid="fde-agent-role-shopfloor"]')
+            selected_actor = page.input_value('[data-testid="fde-sightline-actor-select"]')
+            assert selected_actor in ("act-north-sf", "act-south-sf"), selected_actor
+
+            masked_btn = page.locator('[data-testid="fde-sql-preset-masked"]')
+            assert masked_btn.count() > 0
+            masked_btn.click()
+            page.wait_for_selector('[data-testid="fde-sightline-results"]')
+            masked_txt = page.inner_text('[data-testid="fde-sightline-results"]')
+            assert "***" in masked_txt
+
             side_btn = page.locator('[data-testid="fde-sql-preset-sidechannel"]')
-            if side_btn.count() > 0:
-                # Select a role that doesn't have clearance for all masked fields if available
-                page.select_option('[data-testid="fde-sightline-actor-select"]', "act-wh")
-                side_btn.click()
-                page.wait_for_selector('[data-testid="fde-sightline-blocked"]')
-                assert "SQL_MASKED_FIELD_PREDICATE_FORBIDDEN" in page.inner_text(
-                    '[data-testid="fde-sightline-blocked"]'
-                )
+            assert side_btn.count() > 0
+            side_btn.click()
+            page.wait_for_selector('[data-testid="fde-sightline-blocked"]')
+            assert "SQL_MASKED_FIELD_PREDICATE_FORBIDDEN" in page.inner_text(
+                '[data-testid="fde-sightline-blocked"]'
+            )
 
             # 3) /fde/software: inspect native kernel / external software panel
             page.click('[data-testid="fde-nav-software"]')

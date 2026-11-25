@@ -381,6 +381,14 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
                               {formatScopeTag(tag, meta.display)}
                             </span>
                           ))}
+                          {m.clearance_tags.length > 4 && (
+                            <span
+                              data-testid="fde-org-clearance-overflow"
+                              className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+                            >
+                              +{m.clearance_tags.length - 4}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 text-center">

@@ -177,9 +177,36 @@ export const FdeGradientsView: React.FC<FdeGradientsViewProps> = ({
                       {item.actor_role_label} ({item.actor_id})
                     </span>
                     <span className="text-slate-600">{item.action_label}</span>
-                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                      {item.triage_status}
-                    </span>
+                    {(() => {
+                      const st = item.triage_status;
+                      const badgeMap: Record<string, { label: string; cls: string }> = {
+                        OPEN: {
+                          label: '待分诊 · OPEN',
+                          cls: 'bg-amber-50 text-amber-800 ring-1 ring-amber-200',
+                        },
+                        ADOPTED_FOR_M1: {
+                          label: '已采纳进M1 · ADOPTED_FOR_M1',
+                          cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200',
+                        },
+                        KEPT_AS_OVERLAY: {
+                          label: '保留为Overlay · KEPT_AS_OVERLAY',
+                          cls: 'bg-blue-50 text-blue-700 ring-1 ring-blue-200',
+                        },
+                        DISMISSED: {
+                          label: '已归档 · DISMISSED',
+                          cls: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200',
+                        },
+                      };
+                      const b = badgeMap[st] || {
+                        label: st,
+                        cls: 'bg-slate-100 text-slate-700 ring-1 ring-slate-200',
+                      };
+                      return (
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${b.cls}`}>
+                          {b.label}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <div className="flex items-center gap-2">
                     {item.diff_summary.length > 0 && (
