@@ -26,12 +26,16 @@ from typing import Any, Callable, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .blueprint import (
+    ActionBlueprint,
+    DeclarativeBlueprint,
+    ObjectTypeBlueprint,
+    blueprint_fingerprint,
+    export_spec_blueprint,
+)
 from .drivers import DeviceDriverRegistry, MountedDevice
 from .induction import (
     AdapterMappingSpec,
-    CrucibleContext,
-    CustomerOverlaySpec,
-    DeclarativeBlueprint,
     DifferentialFalsifier,
     EntityMappingSpec,
     EntityResolutionDecision,
@@ -40,16 +44,8 @@ from .induction import (
     ExternalFieldProfile,
     ExternalPhenomenonProfile,
     FieldTransformSpec,
-    SeedOntology,
     SourceEntityBatch,
-    SymbolicCrucible,
-    apply_overlay,
-    apply_overlay_to_spec,
     apply_resolution_decisions,
-    blueprint_fingerprint,
-    compile_blueprint,
-    compose_blueprints,
-    export_spec_blueprint,
     inject_crosswalk_into_mapping,
     merge_projected_phenomena,
     project_external_phenomenon,
@@ -57,7 +53,6 @@ from .induction import (
     resolve_entities,
     toposort_entity_mappings,
 )
-from .induction.decompiler import _validate_decompiled_alignment
 from .induction.phenomenon import _apply_field_transform
 from .settlement import DEVICE_STATE_MISMATCH, DeviceStateMismatchError, SourceBridge, call_observe
 from .spec import Actor, InvariantError, OntologySpec, OpenOntologyError
@@ -119,7 +114,6 @@ _ALLOWED_THIN_DRIVER_MODULES: frozenset[str] = frozenset(
         "open_ontology.spec",
         "open_ontology.drivers",
         "open_ontology.induction.phenomenon",
-        "open_ontology.induction.dsl",
     }
 )
 _ALLOWED_THIN_DRIVER_ROOT_EXPORTS: dict[str, frozenset[str]] = {
@@ -260,16 +254,11 @@ def _load_json_file(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _load_blueprint_with_specs(arg: str) -> tuple[DeclarativeBlueprint, tuple[OntologySpec, ...]]:
-    p = Path(arg)
-    if p.is_file() or arg.endswith(".json"):
-        if not p.is_file():
-            raise FileNotFoundError(f"blueprint file not found: {arg}")
-        raw = _load_json_file(p)
-        return DeclarativeBlueprint.model_validate(raw), ()
+def _load_spec_arg(arg: str) -> tuple[OntologySpec, str]:
+    """Load an ``OntologySpec`` from ``'module.path:symbol'`` (accepting spec, builder fn, or blueprint fn)."""
     if ":" not in arg:
         raise ValueError(
-            f"blueprint argument {arg!r} must be a .json path or 'module.path:symbol'"
+            f"ontology spec argument {arg!r} must be 'module.path:symbol' resolving to an OntologySpec"
         )
     mod_name, attr_name = arg.split(":", 1)
     mod = importlib.import_module(mod_name)
@@ -278,35 +267,41 @@ def _load_blueprint_with_specs(arg: str) -> tuple[DeclarativeBlueprint, tuple[On
     if isinstance(loaded, OntologySpec):
         ont_map = loaded.display.get("ontologies") or {}
         mid = list(ont_map.keys())[-1] if ont_map else mod_name.rsplit(".", 1)[-1]
-        bp = export_spec_blueprint(loaded, model_id=mid)
-        return bp, (loaded,)
+        return loaded, mid
     if isinstance(loaded, DeclarativeBlueprint):
-        specs = tuple(getattr(loaded, "_base_specs", ()))
-        if not specs:
-            mod_spec = getattr(mod, "spec", None)
-            if isinstance(mod_spec, OntologySpec):
-                specs = (mod_spec,)
-                loaded._base_specs = specs
-        return loaded, specs
-    return DeclarativeBlueprint.model_validate(loaded), ()
+        mod_spec = getattr(mod, "spec", None)
+        if isinstance(mod_spec, OntologySpec):
+            return mod_spec, loaded.model_id
+        for fn_name in ("build_enterprise_standard_spec", "build_medauto_spec", "build_spec"):
+            builder = getattr(mod, fn_name, None)
+            if callable(builder):
+                cand = builder()
+                if isinstance(cand, OntologySpec):
+                    return cand, loaded.model_id
+    raise ValueError(f"argument {arg!r} did not resolve to an OntologySpec")
 
 
-def _load_blueprint_arg(arg: str) -> DeclarativeBlueprint:
-    return _load_blueprint_with_specs(arg)[0]
-
-
-def _load_seed_arg(arg: str | None) -> SeedOntology | None:
-    if not arg:
-        return None
-    if ":" not in arg:
-        raise ValueError(f"seed argument {arg!r} must be 'module.path:ATTR'")
-    mod_name, attr_name = arg.split(":", 1)
-    mod = importlib.import_module(mod_name)
-    target = getattr(mod, attr_name)
-    loaded = target() if callable(target) else target
-    if not isinstance(loaded, SeedOntology):
-        raise ValueError(f"seed {arg!r} did not resolve to SeedOntology")
-    return loaded
+def _load_python_overlay_callable(arg: str) -> Callable[[OntologySpec], OntologySpec]:
+    """Load a Code-First Python overlay callable from a ``.py`` path or ``'module.path:func'``."""
+    p = Path(arg)
+    if p.is_file() and p.suffix == ".py":
+        mod_name = f"open_ontology_design_overlay_{abs(hash(str(p.resolve())))}"
+        mod_spec = importlib.util.spec_from_file_location(mod_name, str(p))
+        if mod_spec is None or mod_spec.loader is None:
+            raise ImportError(f"failed to load overlay module from {p}")
+        module = importlib.util.module_from_spec(mod_spec)
+        mod_spec.loader.exec_module(module)
+        fn = getattr(module, "apply_customer_overlay", None)
+        if callable(fn):
+            return fn
+        raise AttributeError(f"{p} must define callable apply_customer_overlay(base_spec)")
+    if ":" in arg:
+        loaded = load_symbol_arg(arg)
+        if callable(loaded):
+            return loaded
+    raise FileNotFoundError(
+        f"overlay argument {arg!r} must be a Python .py file defining apply_customer_overlay or 'module:func'"
+    )
 
 
 def load_symbol_arg(arg: str) -> Any:
@@ -716,6 +711,144 @@ def _row_matches_filter_compat(row: dict[str, Any], flt: Any) -> bool:
     return _row_matches_filter(row, flt)
 
 
+def _validate_mapping_alignment(
+    *,
+    effective_bp: DeclarativeBlueprint,
+    external_profile: ExternalPhenomenonProfile,
+    mapping: AdapterMappingSpec,
+    projected_objects: Sequence[dict[str, Any]],
+    required_object_types: Sequence[str],
+    required_actions: Sequence[str],
+) -> list[str]:
+    """Domain-agnostic structural alignment & bidirectional enum coverage checks."""
+    errors: list[str] = []
+    ot_by_name: dict[str, ObjectTypeBlueprint] = {ot.name: ot for ot in effective_bp.object_types}
+    act_by_name: dict[str, ActionBlueprint] = {a.name: a for a in effective_bp.actions}
+    source_tables = {e.table_name: e for e in external_profile.entities}
+
+    mapped_types: set[str] = set()
+    em_by_type: dict[str, EntityMappingSpec] = {}
+    for em in mapping.entity_mappings:
+        if em.target_object_type not in ot_by_name:
+            errors.append(
+                f"UNKNOWN_TARGET_OBJECT_TYPE: entity mapping references unknown target {em.target_object_type!r}"
+            )
+            continue
+        ot = ot_by_name[em.target_object_type]
+        mapped_types.add(em.target_object_type)
+        em_by_type[em.target_object_type] = em
+        if em.id_transform.target_field != ot.primary_key:
+            errors.append(
+                f"PRIMARY_KEY_MAPPING_MISMATCH: {em.target_object_type} id_transform.target_field="
+                f"{em.id_transform.target_field!r} must match primary_key={ot.primary_key!r}"
+            )
+        if em.source_table in source_tables and not em.id_transform.source_field:
+            errors.append(
+                f"MISSING_ID_SOURCE_FIELD: {em.target_object_type} id_transform requires source_field"
+            )
+
+    for req_ot in required_object_types:
+        if req_ot not in mapped_types:
+            errors.append(
+                f"MISSING_REQUIRED_OBJECT_MAPPING: target object type {req_ot!r} has no EntityMappingSpec"
+            )
+
+    req_fields_by_ot: dict[str, list[str]] = {}
+    for ot in effective_bp.object_types:
+        needed: list[str] = [ot.primary_key]
+        for f in ot.fields:
+            if (f.required or f.primary_key) and f.default is None and not f.owned and f.name not in needed:
+                needed.append(f.name)
+        for rel in ot.relations:
+            if rel.required and not rel.owned and rel.field not in needed:
+                needed.append(rel.field)
+        req_fields_by_ot[ot.name] = needed
+
+    seen_missing_fields: set[tuple[str, str]] = set()
+    seen_invalid_states: set[tuple[str, str, Any]] = set()
+    for entry in projected_objects:
+        tname = str(entry.get("object_type") or "")
+        ot = ot_by_name.get(tname)
+        if ot is None:
+            continue
+        data = entry.get("data") or {}
+        for req_f in req_fields_by_ot.get(tname, ()):
+            val = data.get(req_f)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                sig = (tname, req_f)
+                if sig not in seen_missing_fields:
+                    seen_missing_fields.add(sig)
+                    errors.append(
+                        f"MISSING_REQUIRED_FIELD_PROJECTION: projected {tname} record is missing required "
+                        f"field/relation {req_f!r}"
+                    )
+        if ot.transitions and ot.status_field and ot.status_field in data:
+            st_val = data.get(ot.status_field)
+            if st_val is not None and str(st_val) not in ot.transitions:
+                st_sig = (tname, ot.status_field, str(st_val))
+                if st_sig not in seen_invalid_states:
+                    seen_invalid_states.add(st_sig)
+                    errors.append(
+                        f"INVALID_FSM_STATE_PROJECTION: {tname}.{ot.status_field}={st_val!r} is not in "
+                        f"target transitions {sorted(ot.transitions)}; use kind='enum_map'"
+                    )
+
+    bound_actions: set[str] = set()
+    for b in mapping.action_bindings:
+        bound_actions.add(b.action_name)
+        act = act_by_name.get(b.action_name)
+        if act is None:
+            errors.append(
+                f"UNKNOWN_ACTION_BINDING: action_binding references unknown target action {b.action_name!r}"
+            )
+            continue
+        if b.target_object_type not in ot_by_name:
+            errors.append(
+                f"UNKNOWN_ACTION_TARGET: action_binding {b.action_name!r} targets unknown {b.target_object_type!r}"
+            )
+            continue
+        if source_tables and b.external_table not in source_tables:
+            errors.append(
+                f"UNKNOWN_EXTERNAL_TABLE: action_binding {b.action_name!r} references missing external table {b.external_table!r}"
+            )
+        param_names = {p.name for p in act.params}
+        if b.id_param not in param_names:
+            errors.append(
+                f"ACTION_ID_PARAM_MISMATCH: action_binding {b.action_name!r} id_param={b.id_param!r} "
+                f"not found in action params {sorted(param_names)}"
+            )
+        ot = ot_by_name[b.target_object_type]
+        if ot.transitions and b.expected_state_after:
+            if b.expected_state_after not in ot.transitions:
+                errors.append(
+                    f"INVALID_BINDING_TARGET_STATE: action_binding {b.action_name!r} "
+                    f"expected_state_after={b.expected_state_after!r} is not a valid state of {ot.name}"
+                )
+        em = em_by_type.get(b.target_object_type)
+        if em is not None:
+            if b.id_prefix != em.id_transform.prefix:
+                errors.append(
+                    f"ACTION_ID_PREFIX_MISMATCH: action_binding {b.action_name!r} id_prefix={b.id_prefix!r} "
+                    f"must match {em.target_object_type} id_transform.prefix={em.id_transform.prefix!r}"
+                )
+            if b.expected_state_field and b.expected_state_after:
+                sf_tf = next((tf for tf in em.field_transforms if tf.target_field == b.expected_state_field), None)
+                if sf_tf is not None and sf_tf.kind == "enum_map":
+                    if b.expected_state_after not in (sf_tf.enum_map or {}).values():
+                        errors.append(
+                            f"MISSING_REVERSE_ENUM_TARGET: {em.target_object_type}.{sf_tf.target_field} uses enum_map "
+                            f"but lacks a source key mapping to action {b.action_name!r} "
+                            f"expected_state_after={b.expected_state_after!r}"
+                        )
+
+    for req_act in required_actions:
+        if req_act not in bound_actions:
+            errors.append(
+                f"MISSING_REQUIRED_ACTION_BINDING: required target action {req_act!r} has no ActionExecutionBinding"
+            )
+    return errors
+
+
 def _filter_alignment_errors_for_design(
     effective_bp: DeclarativeBlueprint,
     mapping: AdapterMappingSpec,
@@ -1073,63 +1206,32 @@ def _prepare_design_context(
     device_reports: list[dict[str, Any]] = []
     resolution_summary: dict[str, Any] | None = None
 
-    # 1. Blueprint composition + overlay + compilation
+    # 1. OntologySpec composition + optional Python overlay + read-only blueprint projection
     base_specs_tuple: tuple[OntologySpec, ...] = ()
     try:
-        seed_obj = _load_seed_arg(seed)
-        loaded_pairs = [_load_blueprint_with_specs(bp_arg) for bp_arg in blueprints]
-        loaded_bps = [bp for bp, _ in loaded_pairs]
-        if not loaded_bps:
+        _ = seed  # legacy no-op flag retained for CLI compatibility
+        loaded_specs = [_load_spec_arg(bp_arg) for bp_arg in blueprints]
+        if not loaded_specs:
             raise InvariantError("at least one --blueprint is required", code="EMPTY_OBJECT_TYPES")
         all_specs: list[OntologySpec] = []
         seen_spec_ids: set[int] = set()
-        for _, specs in loaded_pairs:
-            for sp in specs:
-                if id(sp) not in seen_spec_ids:
-                    seen_spec_ids.add(id(sp))
-                    all_specs.append(sp)
+        for sp, _mid in loaded_specs:
+            if id(sp) not in seen_spec_ids:
+                seen_spec_ids.add(id(sp))
+                all_specs.append(sp)
         base_specs_tuple = tuple(all_specs)
-
-        if len(loaded_bps) == 1:
-            base_bp = copy.deepcopy(loaded_bps[0])
-            if model_id:
-                base_bp.model_id = model_id
-        else:
-            target_mid = model_id or f"{loaded_bps[0].model_id}_composed"
-            base_bp = compose_blueprints(loaded_bps, model_id=target_mid, version=loaded_bps[0].version)
-
-        ov_spec: CustomerOverlaySpec | None = None
+        compiled_spec = (
+            all_specs[0]
+            if len(all_specs) == 1
+            else OntologySpec(extends=tuple(all_specs))
+        )
         if overlay:
-            ov_path = Path(overlay)
-            if not ov_path.is_file():
-                raise FileNotFoundError(f"overlay file not found: {overlay}")
-            ov_spec = CustomerOverlaySpec.model_validate(_load_json_file(ov_path))
-            effective_bp = apply_overlay(base_bp, ov_spec)
-        else:
-            effective_bp = base_bp
-
-        if ov_spec is not None and all(len(specs) > 0 for _, specs in loaded_pairs) and base_specs_tuple:
-            unified_base = (
-                base_specs_tuple[0]
-                if len(base_specs_tuple) == 1
-                else OntologySpec(extends=list(base_specs_tuple))
-            )
-            if base_bp.model_id not in (unified_base.display.get("ontologies") or {}):
-                unified_base = apply_overlay_to_spec(unified_base, CustomerOverlaySpec())
-                unified_base.update_display(
-                    {"ontologies": {base_bp.model_id: base_bp.description or base_bp.model_id}}
-                )
-            compiled_spec = apply_overlay_to_spec(
-                unified_base,
-                ov_spec,
-                seed_ontology=seed_obj,
-            )
-        else:
-            compiled_spec = compile_blueprint(
-                effective_bp,
-                seed_ontology=seed_obj,
-                base_specs=base_specs_tuple,
-            )
+            ov_fn = _load_python_overlay_callable(overlay)
+            compiled_spec = ov_fn(compiled_spec)
+        target_mid = model_id or (
+            loaded_specs[0][1] if len(loaded_specs) == 1 else f"{loaded_specs[0][1]}_composed"
+        )
+        effective_bp = export_spec_blueprint(compiled_spec, model_id=target_mid)
         bp_fp = blueprint_fingerprint(effective_bp)
     except Exception as exc:
         code = getattr(exc, "code", None) or type(exc).__name__
@@ -1142,7 +1244,6 @@ def _prepare_design_context(
             "roles": [],
             "effective_bp": None,
             "compiled_spec": None,
-            "seed_obj": None,
             "base_specs": base_specs_tuple,
             "device_contexts": [],
             "device_reports": device_reports,
@@ -1179,7 +1280,6 @@ def _prepare_design_context(
             "roles": list(effective_bp.roles),
             "effective_bp": effective_bp,
             "compiled_spec": compiled_spec,
-            "seed_obj": seed_obj,
             "device_contexts": [],
             "device_reports": device_reports,
             "resolution_summary": resolution_summary,
@@ -1482,7 +1582,7 @@ def _prepare_design_context(
                 )
 
         req_ots = list(dict.fromkeys([*dctx.owned_object_types, *dctx.shared_object_types]))
-        raw_align_errors = _validate_decompiled_alignment(
+        raw_align_errors = _validate_mapping_alignment(
             effective_bp=effective_bp,
             external_profile=dctx.profile,
             mapping=dctx.mapping,
@@ -1527,7 +1627,6 @@ def _prepare_design_context(
         "roles": list(effective_bp.roles),
         "effective_bp": effective_bp,
         "compiled_spec": compiled_spec,
-        "seed_obj": seed_obj,
         "base_specs": base_specs_tuple,
         "device_contexts": loaded_devices,
         "device_reports": device_reports,
@@ -1826,7 +1925,6 @@ def run_design_verify(
 
     effective_bp: DeclarativeBlueprint = prep["effective_bp"]
     compiled_spec: OntologySpec = prep["compiled_spec"]
-    seed_obj: SeedOntology | None = prep["seed_obj"]
     device_contexts: list[_LoadedDeviceContext] = prep["device_contexts"]
     merged_m0: list[dict[str, Any]] = prep["merged_m0"]
 
@@ -1845,18 +1943,28 @@ def run_design_verify(
         ],
     )
 
-    crucible_report = SymbolicCrucible().evaluate(
-        effective_bp,
-        CrucibleContext(
-            mode="genesis",
-            m0_objects=merged_m0,
-            seed_ontology=seed_obj,
-            adapter_mapping=combined_mapping,
-            base_specs=prep.get("base_specs", ()),
-        ),
-    )
-    crucible_passed = bool(crucible_report.passed)
-    crucible_feedback = crucible_report.diagnostic_feedback()
+    # Sandbox hydration + invariant check on merged M0 snapshot
+    from .runtime import OntologyRuntime
+
+    crucible_passed = True
+    crucible_feedback = "OK"
+    if merged_m0:
+        check_rt = OntologyRuntime(compiled_spec, db_path=":memory:")
+        try:
+            order = {name: idx for idx, name in enumerate(compiled_spec.object_types)}
+            for entry in sorted(merged_m0, key=lambda e: order.get(str(e.get("object_type") or ""), 9999)):
+                tname = str(entry.get("object_type") or "")
+                if tname not in compiled_spec.object_types:
+                    continue
+                cls = compiled_spec.get_object_type(tname)
+                check_rt.put_object(cls(**dict(entry.get("data") or {})))
+            check_rt.check_invariants()
+        except Exception as exc:
+            crucible_passed = False
+            crucible_feedback = f"{getattr(exc, 'code', None) or type(exc).__name__}: {exc}"
+        finally:
+            check_rt.close()
+
     if not crucible_passed:
         _add_error(errors, error_codes, crucible_feedback, code="CRUCIBLE_FAILED")
         return {
@@ -1906,12 +2014,10 @@ def run_design_verify(
                 max_waves=max_waves,
             )
             fal_report = falsifier.evaluate(
-                blueprint=effective_bp,
+                spec=compiled_spec,
                 adapter_mapping=combined_mapping,
                 sandbox=sandbox,
-                seed_ontology=seed_obj,
                 target_actions=target_actions,
-                base_specs=prep.get("base_specs", ()),
             )
             fal_dict = fal_report.to_dict()
             for ce in fal_report.counterexamples:
@@ -2220,43 +2326,6 @@ def verify_thin_driver_on_hidden_world(
         "ast_errors": [],
         "oob_tamper_result": oob_result,
     }
-
-
-def _load_overlay_arg(arg: str) -> CustomerOverlaySpec:
-    stripped = str(arg).strip()
-    if stripped.startswith("{"):
-        return CustomerOverlaySpec.model_validate(json.loads(stripped))
-    p = Path(arg)
-    if p.is_file() or arg.endswith(".json"):
-        if not p.is_file():
-            raise FileNotFoundError(f"overlay file not found: {arg}")
-        return CustomerOverlaySpec.model_validate(_load_json_file(p))
-    if ":" in arg:
-        loaded = load_symbol_arg(arg)
-        resolved = loaded() if callable(loaded) else loaded
-        if isinstance(resolved, CustomerOverlaySpec):
-            return copy.deepcopy(resolved)
-        if isinstance(resolved, Mapping):
-            return CustomerOverlaySpec.model_validate(resolved)
-    raise FileNotFoundError(f"overlay argument {arg!r} must be a .json path or 'module:symbol'")
-
-
-def _load_composed_blueprint(
-    blueprints: Sequence[str],
-    *,
-    model_id: str | None = None,
-) -> DeclarativeBlueprint:
-    loaded_pairs = [_load_blueprint_with_specs(bp_arg) for bp_arg in blueprints]
-    loaded_bps = [bp for bp, _ in loaded_pairs]
-    if not loaded_bps:
-        raise InvariantError("at least one --blueprint is required", code="EMPTY_OBJECT_TYPES")
-    if len(loaded_bps) == 1:
-        base_bp = copy.deepcopy(loaded_bps[0])
-        if model_id:
-            base_bp.model_id = model_id
-        return base_bp
-    target_mid = model_id or f"{loaded_bps[0].model_id}_composed"
-    return compose_blueprints(loaded_bps, model_id=target_mid, version=loaded_bps[0].version)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

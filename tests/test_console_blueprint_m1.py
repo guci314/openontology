@@ -68,12 +68,12 @@ def test_blueprint_enterprise_standalone_rls_and_tripartite_kinetics() -> None:
         assert cfo_bp["ok"] is True
         summary = cfo_bp["summary"]
         assert summary["object_type_count"] == 29
-        assert summary["rule_action_count"] == 24
-        assert summary["edit_function_action_count"] == 9
+        assert summary["rule_action_count"] == 0
+        assert summary["edit_function_action_count"] == 33
         assert summary["action_count"] == (
             summary["rule_action_count"] + summary["edit_function_action_count"]
         )
-        assert summary["edit_function_count"] == 9
+        assert summary["edit_function_count"] == 33
         assert summary["function_count"] == 3
         assert summary["invariant_count"] >= 13
         assert summary["fsm_object_count"] >= 20
@@ -99,20 +99,18 @@ def test_blueprint_enterprise_standalone_rls_and_tripartite_kinetics() -> None:
         wc_fields = {f["name"]: f for f in wc["fields"]}
         assert wc_fields["card_id"]["ownership"] == "ontology_owned"
 
-        # Tripartite action kinds: declarative rule vs audited edit_function
+        # Code-First tripartite kinetics: all governed actions delegate to native Python edit_function
         act_by_name = {a["name"]: a for a in cfo_bp["actions"]}
-        rule_act = act_by_name["annotate_order_risk_note"]
-        assert rule_act["implementation_kind"] == "rule"
-        assert rule_act["edit_function_name"] is None
-        assert rule_act["rule_summary"]["precondition_count"] == 1
-        assert rule_act["rule_summary"]["mutation_count"] == 1
-        assert "O2cOrder" in rule_act["touched_object_types"]
+        overlay_act = act_by_name["annotate_order_risk_note"]
+        assert overlay_act["implementation_kind"] == "edit_function"
+        assert overlay_act["edit_function_name"] == "annotate_order_risk_note"
+        assert overlay_act["rule_summary"] is None
+        assert "O2cOrder" in overlay_act["touched_object_types"]
 
         post_inv_act = act_by_name["post_o2c_invoice"]
-        assert post_inv_act["implementation_kind"] == "rule"
-        assert post_inv_act["edit_function_name"] is None
-        assert post_inv_act["rule_summary"]["precondition_count"] == 3
-        assert post_inv_act["rule_summary"]["mutation_count"] == 2
+        assert post_inv_act["implementation_kind"] == "edit_function"
+        assert post_inv_act["edit_function_name"] == "post_o2c_invoice"
+        assert post_inv_act["rule_summary"] is None
 
         ef_act = act_by_name["complete_work_card"]
         assert ef_act["implementation_kind"] == "edit_function"
@@ -159,9 +157,9 @@ def test_blueprint_starship_blind_and_coupled_ownership() -> None:
             "object_type_count": 2,
             "link_count": 1,
             "action_count": 2,
-            "rule_action_count": 2,
-            "edit_function_action_count": 0,
-            "edit_function_count": 0,
+            "rule_action_count": 0,
+            "edit_function_action_count": 2,
+            "edit_function_count": 2,
             "function_count": 1,
             "invariant_count": 1,
             "fsm_object_count": 1,
@@ -353,8 +351,8 @@ def test_blueprint_playwright_e2e_enterprise_and_starship() -> None:
             assert hdr_1440 is not None and hdr_1440["height"] <= 76
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
-            # Filter declarative rules & run deterministic static check
-            page.click('[data-testid="action-filter-rule"]')
+            # Filter native edit_function actions & run deterministic static check
+            page.click('[data-testid="action-filter-edit_function"]')
             page.wait_for_selector('[data-testid="blueprint-action-annotate_order_risk_note"]')
             page.click('[data-testid="blueprint-tab-primitives"]')
             page.click('[data-testid="blueprint-tab-invariants"]')
@@ -455,22 +453,16 @@ def test_blueprint_playwright_e2e_enterprise_and_starship() -> None:
     assert bad_responses == [], f"HTTP >=400 responses: {bad_responses}"
 
 
-def test_wo33_doal_dogfooding_expressiveness_and_z3_hoare_proofs() -> None:
-    """Verify WO-33 register_rule_action(s), >=70% DOAL Rule ratio, and Z3 Hoare proofs."""
+def test_code_first_edit_function_kinetics_and_static_health_checks() -> None:
+    """Verify Code-First native Python edit_function binding, readonly blueprint export, and static health checks."""
     from pydantic import BaseModel
 
     from open_ontology import Actor, InvariantError, ObjectType, OntologyRuntime, OntologySpec
-    from open_ontology.induction import (
-        ActionBlueprint,
-        ActionMutationSpec,
-        InvariantRuleSpec,
-        export_spec_blueprint,
-        register_rule_action,
-        register_rule_actions,
-    )
+    from open_ontology.blueprint import export_spec_blueprint
+    from open_ontology.overlay import OverlayBuilder
     from examples.std_enterprise_world_model import build_enterprise_standard_spec
 
-    # 1. Unit check for register_rule_action / register_rule_actions
+    # 1. Unit check for native Python @spec.edit_function + declare_action + OverlayBuilder + export_spec_blueprint
     class CustomBumpParams(BaseModel):
         item_id: str
         delta: int
@@ -485,121 +477,58 @@ def test_wo33_doal_dogfooding_expressiveness_and_z3_hoare_proofs() -> None:
     unit_spec.role("worker", "Operator")
     unit_spec.object_type(_Widget)
 
-    bad_ef_bp = ActionBlueprint(name="bad_ef", edit_function="some_ef")
-    with pytest.raises(InvariantError) as e_ef:
-        register_rule_action(unit_spec, bad_ef_bp)
-    assert e_ef.value.code == "INVALID_ACTION_RULE"
+    @unit_spec.edit_function("bump_widget", CustomBumpParams, touched_object_types=("_Widget",))
+    def _bump_widget(ctx, params: CustomBumpParams) -> None:
+        if params.delta <= 0:
+            raise InvariantError("delta must be positive", code="NON_POSITIVE_DELTA")
+        w = ctx.require(_Widget, params.item_id)
+        ctx.modify(w, count=w.count + params.delta)
 
-    bad_role_bp = ActionBlueprint(name="bad_role", allowed_roles=["ghost_role"])
-    with pytest.raises(InvariantError) as e_role:
-        register_rule_action(unit_spec, bad_role_bp)
-    assert e_role.value.code == "UNKNOWN_ROLE"
-
-    bad_ref_bp = ActionBlueprint(
-        name="bad_ref",
-        allowed_roles=["worker"],
-        mutations=[
-            ActionMutationSpec(
-                op="modify",
-                object_type="_Widget",
-                id_param="item_id",
-                set_fields={"count": {"ref": "obj.nonexistent"}},
-            )
-        ],
+    act_def = unit_spec.declare_action(
+        "bump_widget",
+        edit_function="bump_widget",
+        allowed_roles=("worker",),
+        description="Bump Widget",
     )
-    with pytest.raises(InvariantError):
-        register_rule_action(unit_spec, bad_ref_bp, params_cls=CustomBumpParams)
-
-    bump_bp = ActionBlueprint(
-        name="bump_widget",
-        display_label="Bump Widget",
-        allowed_roles=["worker"],
-        preconditions=[
-            InvariantRuleSpec(
-                name="positive_delta",
-                code="NON_POSITIVE_DELTA",
-                target_type="_Widget",
-                id_param="item_id",
-                must_hold={"op": "gt", "left": {"ref": "param.delta"}, "right": {"lit": 0}},
-            )
-        ],
-        mutations=[
-            ActionMutationSpec(
-                op="modify",
-                object_type="_Widget",
-                id_param="item_id",
-                set_fields={
-                    "count": {"op": "add", "left": {"ref": "obj.count"}, "right": {"ref": "param.delta"}}
-                },
-            )
-        ],
-    )
-    act_def = register_rule_actions(unit_spec, [(bump_bp, CustomBumpParams)])[0]
-    assert act_def.implementation_kind == "rule"
-    assert act_def.edit_function is None
+    assert act_def.implementation_kind == "edit_function"
+    assert act_def.edit_function == "bump_widget"
     assert act_def.params is CustomBumpParams
-    assert hasattr(act_def.handler, "__declarative_mutations__")
-    exported_unit = export_spec_blueprint(unit_spec, model_id="unit_rule_test")
-    exported_act = next(a for a in exported_unit.actions if a.name == "bump_widget")
-    assert len(exported_act.mutations) == 1
-    assert exported_act.display_label == "Bump Widget"
 
-    rt_unit = OntologyRuntime(unit_spec, db_path=":memory:")
+    ov = OverlayBuilder(unit_spec, overlay_id="widget_ext")
+    ov.extend_object("_Widget", fields={"x_note": (str, "")}, owned_fields=("x_note",))
+    ext_unit_spec = ov.build()
+
+    exported_unit = export_spec_blueprint(ext_unit_spec, model_id="unit_code_first_test")
+    exported_act = next(a for a in exported_unit.actions if a.name == "bump_widget")
+    assert exported_act.implementation_kind == "edit_function"
+    assert exported_act.edit_function == "bump_widget"
+
+    rt_unit = OntologyRuntime(ext_unit_spec, db_path=":memory:")
     try:
         op_actor = Actor(actor_id="op-1", role="worker", clearance_tags={"*"})
-        rt_unit.put_object(_Widget(item_id="W-1", count=3))
+        WCls = ext_unit_spec.get_object_type("_Widget")
+        rt_unit.put_object(WCls(item_id="W-1", count=3))
         rt_unit.submit_action("BUMP-1", "bump_widget", {"item_id": "W-1", "delta": 4}, op_actor)
-        assert rt_unit.get_object(_Widget, "W-1", op_actor).count == 7
+        assert rt_unit.get_object(WCls, "W-1", op_actor).count == 7
     finally:
         rt_unit.close()
 
-    # 2. Verify exact Rule vs EditFunction partition across Enterprise & Starship
-    expected_efs = {
-        "close_fiscal_period",
-        "complete_work_card",
-        "issue_material_to_work_order",
-        "offboard_employee",
-        "open_work_card",
-        "post_journal_entry",
-        "record_production_output",
-        "reparent_department",
-        "reverse_journal_entry",
-    }
-
+    # 2. Verify all actions across Standard Enterprise, Console, and Starship are native edit_function
     std_spec = build_enterprise_standard_spec()
-    std_rule_names = sorted(
-        k for k, a in std_spec.actions.items() if a.implementation_kind == "rule"
-    )
-    std_ef_names = {
-        k for k, a in std_spec.actions.items() if a.implementation_kind == "edit_function"
-    }
     assert len(std_spec.actions) == 31
-    assert len(std_rule_names) == 22
-    assert std_ef_names == expected_efs
+    assert all(a.implementation_kind == "edit_function" for a in std_spec.actions.values())
 
     ent_svc = build_console_service(mode="standalone", demo_actor_switch=False)
     try:
         ent_spec = ent_svc.runtime.spec
-        ent_rule_names = sorted(
-            k for k, a in ent_spec.actions.items() if a.implementation_kind == "rule"
-        )
-        ent_ef_names = {
-            k for k, a in ent_spec.actions.items() if a.implementation_kind == "edit_function"
-        }
         assert len(ent_spec.actions) == 33
-        assert len(ent_rule_names) == 24
-        assert ent_ef_names == expected_efs
-        assert len(ent_rule_names) / len(ent_spec.actions) >= 0.70
+        assert all(a.implementation_kind == "edit_function" for a in ent_spec.actions.values())
 
         star_svc = build_starship_console(demo_actor_switch=False)
         try:
             star_spec = star_svc.runtime.spec
-            assert sorted(
-                k for k, a in star_spec.actions.items() if a.implementation_kind == "rule"
-            ) == ["jump_sector", "refuel_ship"]
-            assert not any(
-                a.implementation_kind == "edit_function" for a in star_spec.actions.values()
-            )
+            assert sorted(star_spec.actions.keys()) == ["jump_sector", "refuel_ship"]
+            assert all(a.implementation_kind == "edit_function" for a in star_spec.actions.values())
 
             rep_ent = ent_svc.run_static_check(ent_svc.default_actor)
             assert rep_ent["verdict"] == "HEALTHY"

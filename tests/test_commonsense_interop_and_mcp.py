@@ -17,21 +17,14 @@ from open_ontology import (
     DeviceDriverRegistry,
     InvariantError,
     OntologyRuntime,
+    OntologySpec,
     PermissionDeniedError,
     SourceBridge,
 )
 from open_ontology.drivers import MountedDevice
-from open_ontology.induction import (
-    CustomerOverlaySpec,
-    DeclarativeBlueprint,
-    InvariantRuleSpec,
-    apply_overlay,
-    compile_blueprint,
-    compose_blueprints,
-)
 from open_ontology.mcp_server import OntologyMCPServer, start_mcp_http_server
+from open_ontology.overlay import OverlayBuilder
 
-from examples.business_ontology import BUSINESS_SEED_ONTOLOGY
 from examples.commonsense_exchange import (
     ALLOWED_COMMONSENSE_TYPES,
     CommonsenseEnvelope,
@@ -39,10 +32,10 @@ from examples.commonsense_exchange import (
     P2pCommonsensePort,
     validate_commonsense_envelope,
 )
-from examples.std_core_ontology import build_std_core_blueprint
-from examples.std_crm_ontology import build_std_crm_blueprint
-from examples.std_o2c_ontology import build_std_o2c_blueprint
-from examples.std_p2p_ontology import build_std_p2p_blueprint
+from examples.std_core_ontology import spec as std_core_spec
+from examples.std_crm_ontology import spec as std_crm_spec
+from examples.std_o2c_ontology import spec as std_o2c_spec
+from examples.std_p2p_ontology import spec as std_p2p_spec
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,46 +43,36 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # ---------------------------------------------------------------------------
 # Factories for real subprocess CLI stdio test & HTTP MCP tests
 # ---------------------------------------------------------------------------
-def _seed_o2c_mcp_runtime(*, include_crm_overlay: bool = False) -> tuple[OntologyRuntime, dict[str, Any]]:
-    bps = [build_std_core_blueprint(), build_std_o2c_blueprint()]
-    if include_crm_overlay:
-        bps = [build_std_core_blueprint(), build_std_crm_blueprint(), build_std_o2c_blueprint()]
-    base = compose_blueprints(bps, model_id="mcp_o2c_demo", version="1.0.0")
-    if include_crm_overlay:
-        overlay = CustomerOverlaySpec(
-            overlay_id="steel_seller_ticket_guard",
-            base_model_id=base.model_id,
-            target_version="1.1.0",
-            add_action_preconditions={
-                "confirm_o2c_order": [
-                    InvariantRuleSpec(
-                        name="no_open_urgent_ticket_before_order_confirm",
-                        code="URGENT_TICKET_BLOCKS_ORDER",
-                        target_type="O2cOrder",
-                        id_param="order_id",
-                        must_hold={
-                            "op": "not_exists",
-                            "object_type": "CrmTicket",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {"op": "eq", "left": {"ref": "target.account.party"}, "right": {"ref": "obj.customer.party"}},
-                                    {"op": "in", "left": {"ref": "target.priority"}, "right": {"lit": ["HIGH", "URGENT"]}},
-                                    {"op": "in", "left": {"ref": "target.status"}, "right": {"lit": ["OPEN", "IN_PROGRESS"]}},
-                                ],
-                            },
-                        },
-                        description="Customer has unresolved HIGH/URGENT CrmTicket blocking order confirmation.",
-                    )
-                ]
-            },
-            restrict_allowed_roles={
-                "resolve_crm_ticket": ["support_agent", "ops", "steward", "admin"],
-            },
-        )
-        base = apply_overlay(base, overlay)
+def _apply_urgent_ticket_blocks_order_overlay(base_spec: OntologySpec, *, restrict_resolve: bool = False) -> OntologySpec:
+    ov = OverlayBuilder(base_spec, overlay_id="steel_seller_ticket_guard")
 
-    spec = compile_blueprint(base, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    def _guard_urgent_ticket(ctx: Any, params: Any) -> None:
+        order = ctx.require("O2cOrder", params.order_id)
+        cust = ctx.require("O2cCustomerProfile", str(order.customer))
+        cust_party = str(cust.party)
+        ticket_cls = ctx.spec.get_object_type("CrmTicket")
+        acc_cls = ctx.spec.get_object_type("CrmAccount")
+        for tk in ctx.query(ticket_cls):
+            if tk.priority in ("HIGH", "URGENT") and tk.status in ("OPEN", "IN_PROGRESS"):
+                acc = ctx.get(acc_cls, str(tk.account))
+                if acc is not None and str(acc.party) == cust_party:
+                    raise InvariantError(
+                        "Customer has unresolved HIGH/URGENT CrmTicket blocking order confirmation.",
+                        code="URGENT_TICKET_BLOCKS_ORDER",
+                    )
+
+    ov.add_precondition("confirm_o2c_order", _guard_urgent_ticket)
+    if restrict_resolve:
+        ov.restrict_roles("resolve_crm_ticket", ("support_agent", "ops", "steward", "admin"))
+    return ov.build()
+
+
+def _seed_o2c_mcp_runtime(*, include_crm_overlay: bool = False) -> tuple[OntologyRuntime, dict[str, Any]]:
+    if include_crm_overlay:
+        base_spec = OntologySpec(extends=(std_core_spec, std_crm_spec, std_o2c_spec))
+        spec = _apply_urgent_ticket_blocks_order_overlay(base_spec, restrict_resolve=True)
+    else:
+        spec = OntologySpec(extends=(std_core_spec, std_o2c_spec))
     rt = OntologyRuntime(spec, db_path=":memory:")
     admin = Actor(actor_id="seed-admin", role="admin", clearance_tags={"*"})
 
@@ -532,48 +515,15 @@ def _make_steel_buyer_seller_worlds(
     *,
     seller_urgent_ticket: bool = False,
 ) -> tuple[OntologyRuntime, P2pCommonsensePort, OntologyRuntime, O2cCommonsensePort, dict[str, Actor]]:
-    p2p_bp = build_std_p2p_blueprint()
-    p2p_spec = compile_blueprint(p2p_bp, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    p2p_spec = OntologySpec(extends=(std_core_spec, std_p2p_spec))
     buyer_rt = OntologyRuntime(p2p_spec, db_path=":memory:")
 
     if seller_urgent_ticket:
-        base_seller = compose_blueprints(
-            [build_std_core_blueprint(), build_std_crm_blueprint(), build_std_o2c_blueprint()],
-            model_id="steel_seller_crm_o2c",
-            version="1.0.0",
-        )
-        overlay = CustomerOverlaySpec(
-            overlay_id="steel_seller_urgent_ticket_guard",
-            base_model_id=base_seller.model_id,
-            target_version="1.1.0",
-            add_action_preconditions={
-                "confirm_o2c_order": [
-                    InvariantRuleSpec(
-                        name="no_open_urgent_ticket_before_order_confirm",
-                        code="URGENT_TICKET_BLOCKS_ORDER",
-                        target_type="O2cOrder",
-                        id_param="order_id",
-                        must_hold={
-                            "op": "not_exists",
-                            "object_type": "CrmTicket",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {"op": "eq", "left": {"ref": "target.account.party"}, "right": {"ref": "obj.customer.party"}},
-                                    {"op": "in", "left": {"ref": "target.priority"}, "right": {"lit": ["HIGH", "URGENT"]}},
-                                    {"op": "in", "left": {"ref": "target.status"}, "right": {"lit": ["OPEN", "IN_PROGRESS"]}},
-                                ],
-                            },
-                        },
-                    )
-                ]
-            },
-        )
-        seller_bp = apply_overlay(base_seller, overlay)
+        base_seller = OntologySpec(extends=(std_core_spec, std_crm_spec, std_o2c_spec))
+        seller_spec = _apply_urgent_ticket_blocks_order_overlay(base_seller, restrict_resolve=False)
     else:
-        seller_bp = build_std_o2c_blueprint()
+        seller_spec = OntologySpec(extends=(std_core_spec, std_o2c_spec))
 
-    seller_spec = compile_blueprint(seller_bp, seed_ontology=BUSINESS_SEED_ONTOLOGY)
     seller_rt = OntologyRuntime(seller_spec, db_path=":memory:")
 
     admin = Actor(actor_id="sys-admin", role="admin", clearance_tags={"*"})

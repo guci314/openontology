@@ -1126,7 +1126,7 @@ class ConsoleService:
         *,
         spec_override: Any | None = None,
     ) -> tuple[Any, str, str, str]:
-        from .induction.dsl import blueprint_fingerprint, export_spec_blueprint
+        from .blueprint import blueprint_fingerprint, export_spec_blueprint
 
         target_spec = spec_override or self.runtime.spec
         ont_raw = target_spec.display.get("ontologies") or {}
@@ -1358,15 +1358,7 @@ class ConsoleService:
         actions_out: list[dict[str, Any]] = []
         for act_def in sorted(target_spec.actions.values(), key=lambda a: a.name):
             aname = act_def.name
-            act_bp = bp_actions.get(aname)
             touched = list(act_def.touched_object_types or ())
-            if not touched and act_bp is not None:
-                seen_t: list[str] = []
-                for mut in act_bp.mutations:
-                    if mut.object_type not in seen_t:
-                        seen_t.append(mut.object_type)
-                if seen_t:
-                    touched = seen_t
             if not touched and act_def.params is not None:
                 inferred: list[str] = []
                 for pname in getattr(act_def.params, "model_fields", {}):
@@ -1374,31 +1366,6 @@ class ConsoleService:
                     if mapped and mapped not in inferred:
                         inferred.append(mapped)
                 touched = inferred
-
-            rule_summary: dict[str, Any] | None = None
-            if act_def.implementation_kind == "rule":
-                pres = list(act_bp.preconditions) if act_bp is not None else []
-                muts = list(act_bp.mutations) if act_bp is not None else []
-                rule_summary = {
-                    "precondition_count": len(pres),
-                    "preconditions": [
-                        {
-                            "name": p.name,
-                            "code": p.code,
-                            "description": p.description,
-                        }
-                        for p in pres
-                    ],
-                    "mutation_count": len(muts),
-                    "mutations": [
-                        {
-                            "op": m.op,
-                            "object_type": m.object_type,
-                            "set_fields": sorted(str(k) for k in m.set_fields.keys()),
-                        }
-                        for m in muts
-                    ],
-                }
 
             act_status = (
                 "draft_added"
@@ -1418,18 +1385,8 @@ class ConsoleService:
                     "in_role_scope": aname in scoped_action_names,
                     "touched_object_types": touched,
                     "params_schema": _enrich_action_params_schema(act_def),
-                    "rule_summary": rule_summary,
-                    "contract": (
-                        {
-                            "modifies": list(act_def.modifies),
-                            "creates": list(act_def.creates),
-                            "deletes": list(act_def.deletes),
-                            "ensures": [dict(e) if isinstance(e, Mapping) else e for e in act_def.ensures],
-                        }
-                        if act_def.implementation_kind == "edit_function"
-                        and (act_def.modifies or act_def.creates or act_def.deletes or act_def.ensures)
-                        else None
-                    ),
+                    "rule_summary": None,
+                    "contract": None,
                     "autonomy_mode": self._resolve_action_autonomy_label(aname, actor),
                     "draft_status": act_status,
                 }
@@ -1697,7 +1654,7 @@ class ConsoleService:
         blueprint_fingerprint: str,
         display: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Deterministic zero-Z3 static health check over an OntologySpec."""
+        """Deterministic static health check over an OntologySpec."""
         t0 = time.perf_counter()
         obj_labels = display.get("objects") or {}
         ot_map = dict(target_spec.object_types)

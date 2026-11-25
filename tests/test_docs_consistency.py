@@ -133,7 +133,8 @@ def test_living_docs_synced_with_runtime_design_split_and_no_retired_symbols():
     retired_re = re.compile(
         r"(?<![A-Za-z0-9_])("
         r"PENDING_APPROVAL|ApprovalGateAspect|post_approval|settle_approval|"
-        r"approve_action|reject_action|approval_rule|approver_roles|plan_mcts"
+        r"approve_action|reject_action|approval_rule|approver_roles|plan_mcts|"
+        r"declare_rule_action|contract_gate|apply_overlay_to_spec|SymbolicCrucible|CustomerOverlaySpec"
         r")(?![A-Za-z0-9_])"
     )
     living_paths = (
@@ -163,7 +164,8 @@ def test_living_docs_synced_with_runtime_design_split_and_no_retired_symbols():
         "Gate 7",
         "Gate 8",
         "EditFunctionDef",
-        "apply_overlay_to_spec",
+        "OverlayBuilder",
+        "export_spec_blueprint",
     ):
         assert anchor in combined, f"活文档缺少现行关键架构锚点：{anchor}"
     assert "Gate 6" in combined or "Runtime 对 Design-Time" in combined
@@ -177,7 +179,8 @@ def test_living_docs_synced_with_runtime_design_split_and_no_retired_symbols():
         "Gate 7",
         "Gate 8",
         "EditFunctionDef",
-        "apply_overlay_to_spec",
+        "OverlayBuilder",
+        "export_spec_blueprint",
     ):
         assert anchor in readme_doc, f"README.md 缺少生产运行壳或门禁锚点：{anchor}"
         assert anchor in arch_doc, f"docs/ARCHITECTURE.md 缺少生产运行壳或门禁锚点：{anchor}"

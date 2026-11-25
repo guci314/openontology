@@ -2,438 +2,184 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
-from examples.business_ontology import BUSINESS_SEED_ONTOLOGY, WorkCard, settle_work_card
-from examples.std_core_ontology import STD_ROLES, build_std_core_blueprint
-from examples.std_crm_ontology import build_std_crm_blueprint, spec as std_crm_spec
-from examples.std_o2c_ontology import build_std_o2c_blueprint, spec as std_o2c_spec
-from open_ontology import Actor, InvariantError, OntologyRuntime, PermissionDeniedError, UnknownRoleError
+from examples.business_ontology import WorkCard, settle_work_card
+from examples.std_core_ontology import STD_ROLES, build_std_core_blueprint, spec as std_core_spec
+from examples.std_crm_ontology import spec as std_crm_spec
+from examples.std_o2c_ontology import spec as std_o2c_spec
+from open_ontology import (
+    Actor,
+    InvariantError,
+    ObjectType,
+    OntologyRuntime,
+    OntologySpec,
+    PermissionDeniedError,
+    UnknownRoleError,
+)
+from open_ontology.blueprint import export_spec_blueprint
 from open_ontology.induction import (
-    ActionBlueprint,
-    ActionMutationSpec,
     AdapterMappingSpec,
     CrosswalkTable,
-    CustomerOverlaySpec,
-    DeclarativeBlueprint,
     EntityMappingSpec,
     EntityResolutionDecision,
     EntityResolutionSpec,
     ExternalEntityProfile,
     ExternalFieldProfile,
     ExternalPhenomenonProfile,
-    FieldSpec,
     FieldTransformSpec,
-    InvariantRuleSpec,
-    ObjectTypeBlueprint,
-    ScopedViewBlueprint,
     SourceEntityBatch,
     SourceRef,
-    apply_overlay,
     apply_resolution_decisions,
     build_resolution_task_intent,
-    compile_blueprint,
-    compose_blueprints,
     inject_crosswalk_into_mapping,
     merge_projected_phenomena,
     project_external_phenomenon,
     resolve_entities,
 )
+from open_ontology.overlay import OverlayBuilder
 
 
-def _composed_enterprise_bp() -> DeclarativeBlueprint:
-    return compose_blueprints(
-        [
-            build_std_core_blueprint(),
-            build_std_crm_blueprint(),
-            build_std_o2c_blueprint(),
-        ],
-        model_id="std_enterprise_unified",
-        version="1.0.0",
-        seed_ontology_id="business_ontology",
-    )
+def _composed_enterprise_spec() -> OntologySpec:
+    return OntologySpec(extends=(std_core_spec, std_crm_spec, std_o2c_spec))
 
 
 # ---------------------------------------------------------------------------
-# Part 1: Closed-Role Whitelist Red Tests & Monotonic add_roles Governance
+# Part 1: Closed-Role Whitelist Red Tests & Monotonic add_role Governance
 # ---------------------------------------------------------------------------
 def test_1_composed_standard_blueprints_merge_std_roles() -> None:
     core_bp = build_std_core_blueprint()
-    composed = _composed_enterprise_bp()
+    spec = _composed_enterprise_spec()
+    composed_bp = export_spec_blueprint(spec, model_id="std_enterprise_unified", version="1.0.0")
     expected = [role_name for role_name, _ in STD_ROLES]
-    assert core_bp.roles == expected
-    assert composed.roles == expected
-    spec = compile_blueprint(composed, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    assert set(core_bp.roles) == set(expected)
+    assert set(composed_bp.roles) == set(expected)
     assert set(spec.roles.keys()) == set(expected)
 
 
-@pytest.mark.parametrize(
-    ("surface", "overlay_payload"),
-    [
-        (
-            "restrict_allowed_roles",
-            {"restrict_allowed_roles": {"win_crm_deal": ["sales_rep", "finace_director"]}},
-        ),
-        (
-            "update_revert_roles",
-            {"update_revert_roles": {"complete_work_card": ["steward", "finace_director"]}},
-        ),
-        (
-            "add_views",
-            {
-                "add_views": [
-                    ScopedViewBlueprint(
-                        name="bad_role_view",
-                        roles=["finace_director"],
-                        object_types=["CrmDeal"],
-                        actions=["win_crm_deal"],
-                    )
-                ]
-            },
-        ),
-        (
-            "add_actions_allowed_roles",
-            {
-                "add_actions": [
-                    ActionBlueprint(
-                        name="tag_deal_priority",
-                        allowed_roles=["finace_director"],
-                        params=[FieldSpec(name="deal_id", field_type="str", required=True)],
-                        mutations=[
-                            ActionMutationSpec(
-                                op="modify",
-                                object_type="CrmDeal",
-                                id_param="deal_id",
-                                set_fields={"loss_reason": {"lit": "TAGGED"}},
-                            )
-                        ],
-                    )
-                ]
-            },
-        ),
-        (
-            "add_actions_revert_roles",
-            {
-                "add_actions": [
-                    ActionBlueprint(
-                        name="tag_deal_priority",
-                        allowed_roles=["steward"],
-                        revert_roles=["finace_director"],
-                        params=[FieldSpec(name="deal_id", field_type="str", required=True)],
-                    )
-                ]
-            },
-        ),
-        (
-            "add_fields_masked_roles",
-            {
-                "add_fields": {
-                    "O2cOrder": [
-                        FieldSpec(
-                            name="margin_rate",
-                            field_type="float",
-                            default=0.0,
-                            owned=True,
-                            masked_roles=("finace_director",),
-                        )
-                    ]
-                }
-            },
-        ),
-        (
-            "precondition_actor_role_in",
-            {
-                "add_action_preconditions": {
-                    "confirm_o2c_order": [
-                        InvariantRuleSpec(
-                            name="bad_role_gate_in",
-                            code="APPROVAL_REQUIRED_DIRECTOR",
-                            target_type="O2cOrder",
-                            id_param="order_id",
-                            must_hold={
-                                "op": "in",
-                                "left": {"ref": "actor.role"},
-                                "right": {"lit": ["steward", "finace_director"]},
-                            },
-                        )
-                    ]
-                }
-            },
-        ),
-        (
-            "precondition_actor_role_eq",
-            {
-                "add_action_preconditions": {
-                    "win_crm_deal": [
-                        InvariantRuleSpec(
-                            name="bad_role_gate_eq",
-                            code="APPROVAL_REQUIRED_DIRECTOR",
-                            target_type="CrmDeal",
-                            id_param="deal_id",
-                            when={"op": "gt", "left": {"ref": "obj.amount"}, "right": {"lit": 1000}},
-                            must_hold={
-                                "op": "eq",
-                                "left": {"ref": "actor.role"},
-                                "right": {"lit": "finace_director"},
-                            },
-                        )
-                    ]
-                }
-            },
-        ),
-        (
-            "precondition_actor_role_ne_reversed",
-            {
-                "add_action_preconditions": {
-                    "win_crm_deal": [
-                        InvariantRuleSpec(
-                            name="bad_role_gate_ne",
-                            code="ROLE_FORBIDDEN",
-                            target_type="CrmDeal",
-                            id_param="deal_id",
-                            must_hold={
-                                "op": "ne",
-                                "left": {"lit": "finace_director"},
-                                "right": {"ref": "actor.role"},
-                            },
-                        )
-                    ]
-                }
-            },
-        ),
-        (
-            "precondition_actor_role_not_in",
-            {
-                "add_action_preconditions": {
-                    "confirm_o2c_order": [
-                        InvariantRuleSpec(
-                            name="bad_role_gate_not_in",
-                            code="ROLE_BLOCKED",
-                            target_type="O2cOrder",
-                            id_param="order_id",
-                            must_hold={
-                                "op": "not_in",
-                                "left": {"ref": "actor.role"},
-                                "right": {"lit": ["finace_director"]},
-                            },
-                        )
-                    ]
-                }
-            },
-        ),
-        (
-            "add_invariants_actor_role_typo",
-            {
-                "add_invariants": [
-                    InvariantRuleSpec(
-                        name="bad_inv_role",
-                        code="BAD_INV_ROLE",
-                        target_type="CrmDeal",
-                        must_hold={
-                            "op": "eq",
-                            "left": {"ref": "actor.role"},
-                            "right": {"lit": "finace_director"},
-                        },
-                    )
-                ]
-            },
-        ),
-    ],
-)
-def test_2_closed_role_rejects_typos_across_all_overlay_surfaces(
-    surface: str,
-    overlay_payload: dict[str, Any],
-) -> None:
-    composed = _composed_enterprise_bp()
-    with pytest.raises(InvariantError) as exc_info:
-        apply_overlay(composed, overlay_payload)
-    assert exc_info.value.code == "UNKNOWN_ROLE", (
-        f"{surface} raised {exc_info.value.code!r} instead of 'UNKNOWN_ROLE'"
-    )
+def test_2_closed_role_rejects_typos_across_overlay_and_spec_surfaces() -> None:
+    base = _composed_enterprise_spec()
 
+    # 1) OverlayBuilder.restrict_roles rejects typo role with UNKNOWN_ROLE
+    ov_restrict = OverlayBuilder(base, overlay_id="bad_restrict_role")
+    with pytest.raises(InvariantError) as exc_r:
+        ov_restrict.restrict_roles("win_crm_deal", ("sales_rep", "finace_director"))
+    assert exc_r.value.code == "UNKNOWN_ROLE"
 
-def test_3_compile_blueprint_also_enforces_closed_roles_directly() -> None:
-    bp_bad_expr = DeclarativeBlueprint(
-        model_id="closed_role_compile_check",
-        version="1.0.0",
-        roles=["admin", "steward", "finance_director"],
-        object_types=[
-            ObjectTypeBlueprint(
-                name="BudgetRequest",
-                primary_key="req_id",
-                fields=[
-                    FieldSpec(name="req_id", field_type="str", primary_key=True, required=True),
-                    FieldSpec(name="approved", field_type="bool", default=False),
-                ],
-            )
-        ],
-        actions=[
-            ActionBlueprint(
-                name="approve_budget",
-                allowed_roles=["steward", "finance_director"],
-                params=[FieldSpec(name="req_id", field_type="str", required=True)],
-                preconditions=[
-                    InvariantRuleSpec(
-                        name="director_only_typo",
-                        code="APPROVAL_REQUIRED",
-                        target_type="BudgetRequest",
-                        id_param="req_id",
-                        must_hold={
-                            "op": "eq",
-                            "left": {"ref": "actor.role"},
-                            "right": {"lit": "finace_director"},
-                        },
-                    )
-                ],
-                mutations=[
-                    ActionMutationSpec(
-                        op="modify",
-                        object_type="BudgetRequest",
-                        id_param="req_id",
-                        set_fields={"approved": {"lit": True}},
-                    )
-                ],
-            )
-        ],
-    )
-    with pytest.raises(InvariantError) as exc_expr:
-        compile_blueprint(bp_bad_expr)
-    assert exc_expr.value.code == "UNKNOWN_ROLE"
+    # 2) OverlayBuilder.add_action rejects unknown allowed_roles / revert_roles with UnknownRoleError
+    class _FlagDealParams(BaseModel):
+        deal_id: str
 
-    bp_bad_action_role = copy.deepcopy(bp_bad_expr)
-    bp_bad_action_role.actions[0].preconditions = []
-    bp_bad_action_role.actions[0].allowed_roles = ["finace_director"]
+    ov_act = OverlayBuilder(base, overlay_id="bad_action_role")
+
+    @ov_act.add_edit_function("tag_deal_priority", _FlagDealParams)
+    def _tag_deal(ctx: Any, params: _FlagDealParams) -> None:
+        deal = ctx.require("CrmDeal", params.deal_id)
+        ctx.modify(deal, loss_reason="TAGGED")
+
     with pytest.raises(UnknownRoleError):
-        compile_blueprint(bp_bad_action_role)
+        ov_act.add_action("tag_deal_priority", edit_function="tag_deal_priority", allowed_roles=("finace_director",))
+
+    with pytest.raises(UnknownRoleError):
+        ov_act.add_action(
+            "tag_deal_priority_rev",
+            edit_function="tag_deal_priority",
+            allowed_roles=("steward",),
+            revert_roles=("finace_director",),
+        )
+
+
+def test_3_spec_declares_closed_roles_directly() -> None:
+    spec = OntologySpec()
+    for r in ("admin", "steward", "finance_director"):
+        spec.role(r)
+
+    class BudgetRequest(ObjectType):
+        __primary_key__ = "req_id"
+        req_id: str
+        approved: bool = False
+
+    class ApproveParams(BaseModel):
+        req_id: str
+
+    spec.object_type(BudgetRequest)
+
+    @spec.edit_function("approve_budget", ApproveParams)
+    def _approve_budget(ctx: Any, params: ApproveParams) -> None:
+        req = ctx.require(BudgetRequest, params.req_id)
+        ctx.modify(req, approved=True)
+
+    with pytest.raises(UnknownRoleError):
+        spec.declare_action("approve_budget", edit_function="approve_budget", allowed_roles=("finace_director",))
 
 
 def test_4_add_roles_unlocks_custom_extensions_but_forbids_expanding_standard_actions() -> None:
-    composed = _composed_enterprise_bp()
+    base = _composed_enterprise_spec()
+    ov = OverlayBuilder(base, overlay_id="regional_cfo_overlay")
+    ov.add_role("regional_cfo", "Regional CFO")
+    ov.add_role("audit_observer", "Audit observer")
+    ov.extend_object("CrmDeal", fields={"x_secret_discount_floor": (float, 0.1)}, owned_fields=("x_secret_discount_floor",))
 
-    custom_overlay = CustomerOverlaySpec(
-        overlay_id="regional_cfo_overlay",
-        base_model_id=composed.model_id,
-        add_roles=["regional_cfo", "audit_observer"],
-        add_fields={
-            "CrmDeal": [
-                FieldSpec(
-                    name="secret_discount_floor",
-                    field_type="float",
-                    default=0.1,
-                    owned=True,
-                    masked_roles=("audit_observer",),
-                )
-            ]
-        },
-        add_actions=[
-            ActionBlueprint(
-                name="flag_deal_for_cfo_review",
-                allowed_roles=["regional_cfo"],
-                params=[
-                    FieldSpec(name="deal_id", field_type="str", required=True),
-                    FieldSpec(name="note", field_type="str", default="CFO_FLAG"),
-                ],
-                mutations=[
-                    ActionMutationSpec(
-                        op="modify",
-                        object_type="CrmDeal",
-                        id_param="deal_id",
-                        set_fields={"loss_reason": {"ref": "param.note"}},
-                    )
-                ],
-            )
-        ],
-        add_action_preconditions={
-            "confirm_o2c_order": [
-                InvariantRuleSpec(
-                    name="ultra_high_order_requires_regional_cfo",
-                    code="APPROVAL_REQUIRED_REGIONAL_CFO",
-                    target_type="O2cOrder",
-                    id_param="order_id",
-                    when={"op": "gt", "left": {"ref": "obj.amount_total"}, "right": {"lit": 500_000.0}},
-                    must_hold={
-                        "op": "in",
-                        "left": {"ref": "actor.role"},
-                        "right": {"lit": ["regional_cfo", "finance_director", "admin"]},
-                    },
-                )
-            ]
-        },
-        add_views=[
-            ScopedViewBlueprint(
-                name="audit_observer_view",
-                roles=["audit_observer", "regional_cfo"],
-                object_types=["CrmDeal", "O2cOrder"],
-                actions=["flag_deal_for_cfo_review"],
-            )
-        ],
-    )
-    extended = apply_overlay(composed, custom_overlay)
+    class _FlagDealParams(BaseModel):
+        deal_id: str
+        note: str = "CFO_FLAG"
+
+    @ov.add_edit_function("flag_deal_for_cfo_review", _FlagDealParams)
+    def _flag_deal(ctx: Any, params: _FlagDealParams) -> None:
+        deal = ctx.require("CrmDeal", params.deal_id)
+        ctx.modify(deal, loss_reason=params.note)
+
+    ov.add_action("flag_deal_for_cfo_review", edit_function="flag_deal_for_cfo_review", allowed_roles=("regional_cfo",))
+
+    def _ultra_high_order_guard(ctx: Any, params: Any) -> None:
+        order = ctx.require("O2cOrder", params.order_id)
+        if float(order.amount_total) > 500_000.0 and ctx.actor.role not in ("regional_cfo", "finance_director", "admin"):
+            raise InvariantError("Ultra-high order requires regional CFO approval", code="APPROVAL_REQUIRED_REGIONAL_CFO")
+
+    ov.add_precondition("confirm_o2c_order", _ultra_high_order_guard)
+    extended = ov.build()
     assert "regional_cfo" in extended.roles
     assert "audit_observer" in extended.roles
-    compiled = compile_blueprint(extended, seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    assert "regional_cfo" in compiled.roles
-    assert "audit_observer" in compiled.roles
 
-    # Even with add_roles=["regional_cfo"], expanding a STANDARD action's allowed_roles is STILL rejected
-    expand_std_overlay = CustomerOverlaySpec(
-        overlay_id="illegal_std_role_expansion",
-        base_model_id=composed.model_id,
-        add_roles=["regional_cfo"],
-        restrict_allowed_roles={
-            "confirm_o2c_order": ["sales_rep", "regional_cfo"],
-        },
-    )
+    # Even with add_role("regional_cfo"), expanding a STANDARD action's allowed_roles is STILL rejected
+    ov_bad = OverlayBuilder(base, overlay_id="illegal_std_role_expansion")
+    ov_bad.add_role("regional_cfo", "Regional CFO")
     with pytest.raises(InvariantError) as exc_expand:
-        apply_overlay(composed, expand_std_overlay)
-    assert exc_expand.value.code == "OVERLAY_BREAKS_STANDARD_CONTRACT"
+        ov_bad.restrict_roles("confirm_o2c_order", ("sales_rep", "regional_cfo"))
+    assert exc_expand.value.code == "OVERLAY_ROLE_WIDENING"
 
 
-def test_5_open_role_legacy_blueprint_without_roles_stays_compatible() -> None:
-    open_bp = DeclarativeBlueprint(
-        model_id="legacy_open_roles_bp",
-        version="1.0.0",
-        object_types=[
-            ObjectTypeBlueprint(
-                name="SampleDoc",
-                primary_key="doc_id",
-                fields=[FieldSpec(name="doc_id", field_type="str", primary_key=True, required=True)],
-            )
-        ],
-        actions=[
-            ActionBlueprint(
-                name="touch_doc",
-                allowed_roles=["any_custom_role_1"],
-                params=[FieldSpec(name="doc_id", field_type="str", required=True)],
-            )
-        ],
-    )
-    overlaid = apply_overlay(
-        open_bp,
-        CustomerOverlaySpec(
-            restrict_allowed_roles={"touch_doc": ["any_custom_role_1"]},
-            add_action_preconditions={
-                "touch_doc": [
-                    InvariantRuleSpec(
-                        name="open_role_gate",
-                        code="NEED_CUSTOM_ROLE",
-                        target_type="SampleDoc",
-                        id_param="doc_id",
-                        must_hold={
-                            "op": "eq",
-                            "left": {"ref": "actor.role"},
-                            "right": {"lit": "any_custom_role_1"},
-                        },
-                    )
-                ]
-            },
-        ),
-    )
-    spec = compile_blueprint(overlaid)
+def test_5_open_role_legacy_spec_without_roles_stays_compatible() -> None:
+    open_spec = OntologySpec()
+
+    class SampleDoc(ObjectType):
+        __primary_key__ = "doc_id"
+        doc_id: str
+
+    class TouchParams(BaseModel):
+        doc_id: str
+
+    open_spec.object_type(SampleDoc)
+
+    @open_spec.edit_function("touch_doc", TouchParams)
+    def _touch_doc(ctx: Any, params: TouchParams) -> None:
+        ctx.require(SampleDoc, params.doc_id)
+
+    open_spec.declare_action("touch_doc", edit_function="touch_doc", allowed_roles=("any_custom_role_1",))
+
+    ov = OverlayBuilder(open_spec, overlay_id="open_role_overlay")
+    ov.restrict_roles("touch_doc", ("any_custom_role_1",))
+
+    def _custom_role_guard(ctx: Any, params: Any) -> None:
+        if ctx.actor.role != "any_custom_role_1":
+            raise InvariantError("Need custom role", code="NEED_CUSTOM_ROLE")
+
+    ov.add_precondition("touch_doc", _custom_role_guard)
+    spec = ov.build()
     assert spec.roles == {}
     rt = OntologyRuntime(spec, ":memory:")
     try:
@@ -458,53 +204,29 @@ def test_6_standard_crm_and_o2c_finance_director_escalation_and_narrowing() -> N
     assert "finance_director" in std_o2c_spec.get_action("complete_o2c_delivery").allowed_roles
     assert "finance_director" in std_crm_spec.get_action("win_crm_deal").allowed_roles
 
-    composed = _composed_enterprise_bp()
+    base = _composed_enterprise_spec()
     for action_name in ("confirm_o2c_order", "complete_o2c_delivery", "win_crm_deal"):
-        act = next(a for a in composed.actions if a.name == action_name)
-        assert "finance_director" in act.allowed_roles
+        assert "finance_director" in base.get_action(action_name).allowed_roles
 
     # Overlay narrows confirm_o2c_order for >50k orders and complete_o2c_delivery/win_crm_deal to finance_director
-    overlay = CustomerOverlaySpec(
-        overlay_id="finance_director_escalation",
-        base_model_id=composed.model_id,
-        restrict_allowed_roles={
-            "confirm_o2c_order": ["sales_rep", "finance_director", "steward", "admin"],
-            "complete_o2c_delivery": ["warehouse", "finance_director", "admin"],
-            "win_crm_deal": ["sales_rep", "finance_director", "admin"],
-        },
-        add_action_preconditions={
-            "confirm_o2c_order": [
-                InvariantRuleSpec(
-                    name="large_order_finance_director_gate",
-                    code="APPROVAL_REQUIRED_FINANCE_DIRECTOR",
-                    target_type="O2cOrder",
-                    id_param="order_id",
-                    when={"op": "gt", "left": {"ref": "obj.amount_total"}, "right": {"lit": 50_000.0}},
-                    must_hold={
-                        "op": "in",
-                        "left": {"ref": "actor.role"},
-                        "right": {"lit": ["finance_director", "admin"]},
-                    },
-                )
-            ],
-            "win_crm_deal": [
-                InvariantRuleSpec(
-                    name="large_deal_win_finance_director_gate",
-                    code="APPROVAL_REQUIRED_FINANCE_DIRECTOR_DEAL",
-                    target_type="CrmDeal",
-                    id_param="deal_id",
-                    when={"op": "gt", "left": {"ref": "obj.amount"}, "right": {"lit": 50_000.0}},
-                    must_hold={
-                        "op": "eq",
-                        "left": {"ref": "actor.role"},
-                        "right": {"lit": "finance_director"},
-                    },
-                )
-            ],
-        },
-    )
-    eff_bp = apply_overlay(composed, overlay)
-    spec = compile_blueprint(eff_bp, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    ov = OverlayBuilder(base, overlay_id="finance_director_escalation")
+    ov.restrict_roles("confirm_o2c_order", ("sales_rep", "finance_director", "steward", "admin"))
+    ov.restrict_roles("complete_o2c_delivery", ("warehouse", "finance_director", "admin"))
+    ov.restrict_roles("win_crm_deal", ("sales_rep", "finance_director", "admin"))
+
+    def _guard_large_order_fd(ctx: Any, params: Any) -> None:
+        order = ctx.require("O2cOrder", params.order_id)
+        if float(order.amount_total) > 50_000.0 and ctx.actor.role not in ("finance_director", "admin"):
+            raise InvariantError("Large order requires finance_director approval", code="APPROVAL_REQUIRED_FINANCE_DIRECTOR")
+
+    def _guard_large_deal_fd(ctx: Any, params: Any) -> None:
+        deal = ctx.require("CrmDeal", params.deal_id)
+        if float(deal.amount) > 50_000.0 and ctx.actor.role != "finance_director":
+            raise InvariantError("Large deal win requires finance_director approval", code="APPROVAL_REQUIRED_FINANCE_DIRECTOR_DEAL")
+
+    ov.add_precondition("confirm_o2c_order", _guard_large_order_fd)
+    ov.add_precondition("win_crm_deal", _guard_large_deal_fd)
+    spec = ov.build()
     rt = OntologyRuntime(spec, ":memory:")
     try:
         admin = Actor(actor_id="adm-1", role="admin", clearance_tags={"*"})
@@ -811,8 +533,7 @@ def test_10_l4_gray_zone_work_card_steward_confirm_and_reject_persistence() -> N
         assert 0.55 <= cand.score < 0.90
 
     # Mount M1 WorkCard(card_kind="HUMAN_TASK") via domain-agnostic build_resolution_task_intent
-    core_spec = compile_blueprint(build_std_core_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    rt = OntologyRuntime(core_spec, ":memory:")
+    rt = OntologyRuntime(std_core_spec, ":memory:")
     try:
         ops = Actor(actor_id="ops-1", role="ops")
         steward = Actor(actor_id="steward-1", role="steward")
@@ -1132,41 +853,25 @@ def test_11_e2e_inject_crosswalk_and_merge_projected_phenomena_triggers_cross_sy
     assert parties[0]["data"]["legal_name"] == "Huayu Precision Manufacturing Co., Ltd."
     assert parties[0]["data"]["tax_id"] == "91310000MA1FL0012X"
 
-    composed = _composed_enterprise_bp()
-    cross_sys_bp = apply_overlay(
-        composed,
-        CustomerOverlaySpec(
-            overlay_id="cross_system_party_guard",
-            base_model_id=composed.model_id,
-            add_action_preconditions={
-                "confirm_o2c_order": [
-                    InvariantRuleSpec(
-                        name="block_o2c_order_on_open_critical_crm_ticket",
+    ov = OverlayBuilder(_composed_enterprise_spec(), overlay_id="cross_system_party_guard")
+
+    def _block_o2c_on_open_critical_ticket(ctx: Any, params: Any) -> None:
+        order = ctx.require("O2cOrder", params.order_id)
+        cust = ctx.require("O2cCustomerProfile", str(order.customer))
+        cust_party = str(cust.party)
+        ticket_cls = ctx.spec.get_object_type("CrmTicket")
+        acc_cls = ctx.spec.get_object_type("CrmAccount")
+        for tk in ctx.query(ticket_cls):
+            if tk.priority in ("HIGH", "URGENT") and tk.status in ("OPEN", "IN_PROGRESS"):
+                acc = ctx.get(acc_cls, str(tk.account))
+                if acc is not None and str(acc.party) == cust_party:
+                    raise InvariantError(
+                        "Open critical CRM ticket blocks order confirmation",
                         code="OPEN_CRITICAL_CRM_TICKET_BLOCKS_ORDER",
-                        target_type="O2cOrder",
-                        id_param="order_id",
-                        must_hold={
-                            "op": "not_exists",
-                            "object_type": "CrmTicket",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.account.party"},
-                                        "right": {"ref": "obj.customer.party"},
-                                    },
-                                    {"op": "in", "left": {"ref": "target.priority"}, "right": {"lit": ["HIGH", "URGENT"]}},
-                                    {"op": "in", "left": {"ref": "target.status"}, "right": {"lit": ["OPEN", "IN_PROGRESS"]}},
-                                ],
-                            },
-                        },
                     )
-                ]
-            },
-        ),
-    )
-    spec = compile_blueprint(cross_sys_bp, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+
+    ov.add_precondition("confirm_o2c_order", _block_o2c_on_open_critical_ticket)
+    spec = ov.build()
     rt = OntologyRuntime(spec, ":memory:")
     try:
         admin = Actor(actor_id="adm-1", role="admin", clearance_tags={"*"})

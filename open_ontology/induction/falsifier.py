@@ -1,31 +1,31 @@
-"""覆盖率驱动的波普尔差分证伪器（DifferentialFalsifier · 纯 M2，领域无关）。
+"""覆盖率驱动的波普尔差分证伪器（DifferentialFalsifier · 纯 M2，直连 OntologySpec）。
 
-通过「结构覆盖岗位测试 + 红队对抗探索 + 双世界同态差分（内存 M1 沙盘预测 vs 物理外设独立回读）」
-取代“重复固定样本 N 次未报错”的伪安全标准：
-
-1. **``ExternalSandboxAdapter`` 协议**：纯 M2 外设沙盒抽象，彻底解耦底层传输引擎；
-2. **双轨自动用例生成**：
-   - 轨道 1（``coverage``）：沿锁定标准蓝图状态机与动作签名，执行多步波前探索以追求高动作/跃迁覆盖率；
-   - 轨道 2（``adversarial``）：自动构造越权角色调用、终态/非法态跃迁、以及前置护栏触发用例（含自定义对抗探针），
-     验证对抗拒止时外部沙盒 0 非法物理脏写；
-3. **波普尔裁决（``CORROBORATED`` / ``FALSIFIED``）**：任一决策分叉、同态字段差分、对抗逃逸、外部脏写
-   或覆盖率不足（``INSUFFICIENT_COVERAGE``）均硬判 ``FALSIFIED`` 并输出结构化反例梯度；
-4. **``decompile_and_falsify_driver``**：串联 ``DriverDecompilerAgent`` 与 ``DifferentialFalsifier``，
-   实现从反编译到物理沙盒实证失败的自动自愈闭环。
+通过「黑盒 BFS 覆盖探索 + 红队对抗探索 + 双世界同态差分（内存 M1 沙盘预测 vs 物理外设独立回读）」
+验证外部驱动适配器与原生 Python ``OntologySpec`` 的严格同态性：
+1. 零表达式 AST 窥探：所有可达状态跃迁边统一由 ``:memory:`` 4 步黑盒 BFS 推演发现；
+2. 双轨自动用例生成：
+   - 轨道 1（``coverage``）：多波次状态机探索，追求高动作覆盖率与状态跃迁覆盖率；
+   - 轨道 2（``adversarial``）：自动构造越权角色、终态非法调用及外部自定义红队探针（``AdversarialProbe``），
+     验证对抗拒止时物理外设 0 脏写；
+3. 波普尔硬裁决（``CORROBORATED`` / ``FALSIFIED``）：任何决策分叉、同态字段差分、对抗逃逸、
+   外设脏写或覆盖率不足（``INSUFFICIENT_COVERAGE``）均硬判 ``FALSIFIED``。
 """
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
+import types
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Literal, Mapping, Protocol, Sequence, Union, get_args, get_origin, runtime_checkable
+
+from pydantic_core import PydanticUndefined
 
 from ..runtime import OntologyRuntime, SimulationResult
 from ..sandbox import ObjectDiff
 from ..settlement import SourceBridge
 from ..spec import (
+    ActionDef,
     Actor,
     GovernanceViolationError,
     InvariantError,
@@ -33,17 +33,7 @@ from ..spec import (
     OntologySpec,
     PermissionDeniedError,
 )
-from .crucible import CrucibleContext, SymbolicCrucible
-from .decompiler import DecompilationCycleResult, DriverDecompilerAgent
-from .dsl import (
-    ActionBlueprint,
-    DeclarativeBlueprint,
-    ObjectTypeBlueprint,
-    compile_blueprint,
-)
-from .governance import BUILDER_ACTOR, InductionGovernanceService
-from .phenomenon import ActionExecutionBinding, AdapterMappingSpec, ExternalPhenomenonProfile
-from .seed import SeedOntology
+from .phenomenon import ActionExecutionBinding, AdapterMappingSpec
 
 __all__ = [
     "VerdictKind",
@@ -52,9 +42,7 @@ __all__ = [
     "FalsificationCase",
     "FalsificationCounterexample",
     "DifferentialFalsificationReport",
-    "DecompileAndFalsifyResult",
     "DifferentialFalsifier",
-    "decompile_and_falsify_driver",
 ]
 
 VerdictKind = Literal["CORROBORATED", "FALSIFIED"]
@@ -180,13 +168,12 @@ class DifferentialFalsificationReport:
         }
 
 
-@dataclass(frozen=True)
-class DecompileAndFalsifyResult:
-    verified: bool
-    corroborated: bool
-    healing_rounds_used: int
-    decompilation: DecompilationCycleResult
-    falsification: DifferentialFalsificationReport | None
+def _status_field(cls: type[ObjectType] | None) -> str:
+    return str(getattr(cls, "__status_field__", "status") or "status") if cls is not None else "status"
+
+
+def _transitions(cls: type[ObjectType] | None) -> Mapping[str, Sequence[str]]:
+    return (getattr(cls, "__transitions__", None) or {}) if cls is not None else {}
 
 
 def _snapshot_digest(m0_objects: Sequence[dict[str, Any]]) -> str:
@@ -206,24 +193,13 @@ def _snapshot_digest(m0_objects: Sequence[dict[str, Any]]) -> str:
 
 
 def _resolve_target_actions(
-    blueprint: DeclarativeBlueprint,
+    spec: OntologySpec,
     target_actions: Sequence[str] | None,
-) -> list[ActionBlueprint]:
+) -> list[ActionDef]:
     if target_actions:
-        wanted = set(target_actions)
-        return [a for a in blueprint.actions if a.name in wanted]
-    source_actions = [a for a in blueprint.actions if a.affects_source]
-    return source_actions if source_actions else list(blueprint.actions)
-
-
-def _dedup_ontology_specs(specs: Sequence[OntologySpec]) -> tuple[OntologySpec, ...]:
-    out: list[OntologySpec] = []
-    seen_ids: set[int] = set()
-    for sp in specs:
-        if id(sp) not in seen_ids:
-            seen_ids.add(id(sp))
-            out.append(sp)
-    return tuple(out)
+        return [spec.actions[name] for name in target_actions if name in spec.actions]
+    source_actions = [a for a in spec.actions.values() if a.affects_source]
+    return source_actions if source_actions else list(spec.actions.values())
 
 
 def _export_m0_from_rt(rt: OntologyRuntime, spec: OntologySpec) -> list[dict[str, Any]]:
@@ -243,180 +219,16 @@ def _export_m0_from_rt(rt: OntologyRuntime, spec: OntologySpec) -> list[dict[str
 
 def _m0_state_signature(
     m0_objects: Sequence[dict[str, Any]],
-    ot_by_name: Mapping[str, ObjectTypeBlueprint],
+    spec: OntologySpec,
 ) -> tuple[tuple[str, str, str], ...]:
     items: list[tuple[str, str, str]] = []
     for entry in m0_objects:
         tname = str(entry.get("object_type") or "")
         oid = str(entry.get("object_id") or "")
-        ot = ot_by_name.get(tname)
-        sf = ot.status_field if ot is not None else "status"
+        sf = _status_field(spec.object_types.get(tname))
         st = str((entry.get("data") or {}).get(sf, ""))
         items.append((tname, oid, st))
     return tuple(sorted(items))
-
-
-def _infer_reachable_transitions(
-    blueprint: DeclarativeBlueprint,
-    target_acts: Sequence[ActionBlueprint],
-    initial_m0: Sequence[dict[str, Any]],
-    *,
-    compiled_spec: OntologySpec | None = None,
-    action_bindings: Sequence[ActionExecutionBinding] = (),
-) -> set[tuple[str, str, str]]:
-    """Infer reachable FSM edges produced by ``target_acts`` from active M0/initial states."""
-    ot_by_name = {ot.name: ot for ot in blueprint.object_types}
-    observed_states_by_type: dict[str, set[str]] = {}
-    for entry in initial_m0:
-        tname = str(entry.get("object_type") or "")
-        ot = ot_by_name.get(tname)
-        if ot is None or not ot.transitions:
-            continue
-        st = (entry.get("data") or {}).get(ot.status_field)
-        if st is not None:
-            observed_states_by_type.setdefault(tname, set()).add(str(st))
-
-    # Also include any non-terminal states produced by earlier actions in a chain
-    produced_states_by_type: dict[str, set[str]] = {
-        k: set(v) for k, v in observed_states_by_type.items()
-    }
-    changed = True
-    while changed:
-        changed = False
-        for act in target_acts:
-            for mut in act.mutations:
-                ot = ot_by_name.get(mut.object_type)
-                if ot is None or not ot.transitions:
-                    continue
-                sf_expr = mut.set_fields.get(ot.status_field)
-                if isinstance(sf_expr, dict) and isinstance(sf_expr.get("lit"), str):
-                    target_s = sf_expr["lit"]
-                    if target_s not in produced_states_by_type.setdefault(ot.name, set()):
-                        produced_states_by_type[ot.name].add(target_s)
-                        changed = True
-
-    edges: set[tuple[str, str, str]] = set()
-    for act in target_acts:
-        for mut in act.mutations:
-            ot = ot_by_name.get(mut.object_type)
-            if ot is None or not ot.transitions:
-                continue
-            sf_expr = mut.set_fields.get(ot.status_field)
-            if not (isinstance(sf_expr, dict) and isinstance(sf_expr.get("lit"), str)):
-                continue
-            to_state = sf_expr["lit"]
-            # Check explicit precondition allowed states if present
-            allowed_from: set[str] | None = None
-            for pre in act.preconditions:
-                if pre.target_type != ot.name or not isinstance(pre.must_hold, dict):
-                    continue
-                mh = pre.must_hold
-                op = mh.get("op")
-                left = mh.get("left")
-                right = mh.get("right")
-                if isinstance(left, dict) and left.get("ref") == f"obj.{ot.status_field}" and isinstance(right, dict):
-                    lit_v = right.get("lit")
-                    if op == "eq" and isinstance(lit_v, str):
-                        allowed_from = {lit_v}
-                    elif op == "in" and isinstance(lit_v, list):
-                        allowed_from = {str(x) for x in lit_v}
-            cand_from = produced_states_by_type.get(ot.name, set(ot.transitions.keys()))
-            for from_state in cand_from:
-                if allowed_from is not None and from_state not in allowed_from:
-                    continue
-                if to_state in (ot.transitions.get(from_state) or ()):
-                    edges.add((ot.name, from_state, to_state))
-
-    ef_acts = (
-        [a for a in target_acts if a.edit_function is not None and a.name in compiled_spec.actions]
-        if compiled_spec is not None
-        else []
-    )
-    if ef_acts and compiled_spec is not None and initial_m0:
-        frontier: list[list[dict[str, Any]]] = [list(initial_m0)]
-        seen_state_sigs: set[tuple[tuple[str, str, str], ...]] = {
-            _m0_state_signature(initial_m0, ot_by_name)
-        }
-        for _ in range(4):
-            if not frontier or len(seen_state_sigs) >= 16:
-                break
-            next_frontier: list[list[dict[str, Any]]] = []
-            for state_m0 in frontier:
-                state_by_type = _index_m0_by_type(state_m0)
-                sim_rt = OntologyRuntime(compiled_spec, db_path=":memory:")
-                try:
-                    _sync_rt_with_m0(sim_rt, compiled_spec, state_m0)
-                    for act in ef_acts:
-                        subj_type, id_param = _primary_subject_for_action(
-                            act,
-                            ot_by_name,
-                            action_bindings=action_bindings,
-                            compiled_spec=compiled_spec,
-                        )
-                        if subj_type is None:
-                            continue
-                        subj_rows = state_by_type.get(subj_type, {})
-                        if not subj_rows:
-                            continue
-                        actors = _candidate_actors_for_action(act)
-                        branched_effects: set[tuple[tuple[str, str, str], ...]] = set()
-                        for oid, odata in sorted(subj_rows.items()):
-                            for params in _candidate_param_dicts(act, oid, id_param, odata)[:6]:
-                                for actor in actors[:2]:
-                                    try:
-                                        sim = sim_rt.simulate_action(act.name, params, actor)
-                                    except Exception:
-                                        continue
-                                    if not sim.valid:
-                                        continue
-                                    for edge in DifferentialFalsifier._extract_transition_edges(
-                                        sim, ot_by_name
-                                    ):
-                                        edges.add(edge)
-                                    if not sim.diff.object_changes or len(seen_state_sigs) >= 16:
-                                        continue
-                                    effect_sig = tuple(
-                                        sorted(
-                                            (
-                                                ch.object_type,
-                                                ch.kind,
-                                                str(
-                                                    (ch.after or {}).get(
-                                                        ot_by_name[ch.object_type].status_field,
-                                                        "",
-                                                    )
-                                                )
-                                                if ch.object_type in ot_by_name
-                                                else "",
-                                            )
-                                            for ch in sim.diff.object_changes
-                                        )
-                                    )
-                                    if effect_sig in branched_effects:
-                                        continue
-                                    branched_effects.add(effect_sig)
-                                    branch_rt = OntologyRuntime(compiled_spec, db_path=":memory:")
-                                    try:
-                                        _sync_rt_with_m0(branch_rt, compiled_spec, state_m0)
-                                        branch_rt.submit_action(
-                                            f"INF-{act.name}-{len(seen_state_sigs)}",
-                                            act.name,
-                                            params,
-                                            actor,
-                                        )
-                                        next_m0 = _export_m0_from_rt(branch_rt, compiled_spec)
-                                        st_sig = _m0_state_signature(next_m0, ot_by_name)
-                                        if st_sig not in seen_state_sigs:
-                                            seen_state_sigs.add(st_sig)
-                                            next_frontier.append(next_m0)
-                                    except Exception:
-                                        pass
-                                    finally:
-                                        branch_rt.close()
-                finally:
-                    sim_rt.close()
-            frontier = next_frontier
-    return edges
 
 
 def _sync_rt_with_m0(
@@ -429,6 +241,8 @@ def _sync_rt_with_m0(
     ordered = sorted(m0_objects, key=lambda e: order.get(str(e.get("object_type") or ""), 9999))
     for entry in ordered:
         tname = str(entry.get("object_type") or "")
+        if tname not in spec.object_types:
+            continue
         cls = spec.get_object_type(tname)
         data = dict(entry.get("data") or {})
         obj = cls(**data)
@@ -456,49 +270,41 @@ def _index_m0_by_type(
 
 
 def _primary_subject_for_action(
-    act: ActionBlueprint,
-    ot_by_name: dict[str, ObjectTypeBlueprint],
+    act: ActionDef,
+    spec: OntologySpec,
     *,
     action_bindings: Sequence[ActionExecutionBinding] = (),
-    compiled_spec: OntologySpec | None = None,
 ) -> tuple[str | None, str]:
-    param_names = {p.name for p in act.params}
-    for mut in act.mutations:
-        if mut.op != "create" and mut.target_ref is None and mut.id_param in param_names:
-            return mut.object_type, mut.id_param
-    for pre in act.preconditions:
-        ot = ot_by_name.get(pre.target_type)
-        idp = pre.id_param or (ot.primary_key if ot else "id")
-        if idp in param_names:
-            return pre.target_type, idp
+    param_names = list(act.params.model_fields.keys()) if act.params is not None else []
+    param_set = set(param_names)
     for b in action_bindings:
         if getattr(b, "action_name", None) != act.name:
             continue
         ot_name = getattr(b, "target_object_type", None)
-        ot = ot_by_name.get(ot_name) if ot_name else None
-        if ot is None:
+        cls = spec.object_types.get(ot_name) if ot_name else None
+        if cls is None:
             continue
         b_idp = getattr(b, "id_param", None)
-        if b_idp and b_idp in param_names:
-            return ot.name, b_idp
-        if ot.primary_key in param_names:
-            return ot.name, ot.primary_key
-    if compiled_spec is not None and act.name in compiled_spec.actions:
-        for ot_name in compiled_spec.actions[act.name].touched_object_types:
-            ot = ot_by_name.get(ot_name)
-            if ot is not None and ot.primary_key in param_names:
-                return ot_name, ot.primary_key
+        if b_idp and b_idp in param_set:
+            return ot_name, b_idp
+        pk = cls.primary_key_name()
+        if pk in param_set:
+            return ot_name, pk
+    for ot_name in act.touched_object_types:
+        cls = spec.object_types.get(ot_name)
+        if cls is not None and cls.primary_key_name() in param_set:
+            return ot_name, cls.primary_key_name()
     pk_matches = [
-        ot
-        for ot in ot_by_name.values()
-        if ot.primary_key != "id" and ot.primary_key in param_names
+        (name, cls.primary_key_name())
+        for name, cls in spec.object_types.items()
+        if cls.primary_key_name() != "id" and cls.primary_key_name() in param_set
     ]
     if len(pk_matches) == 1:
-        return pk_matches[0].name, pk_matches[0].primary_key
-    return None, (act.params[0].name if act.params else "id")
+        return pk_matches[0]
+    return None, (param_names[0] if param_names else "id")
 
 
-def _candidate_actors_for_action(act: ActionBlueprint) -> list[Actor]:
+def _candidate_actors_for_action(act: ActionDef) -> list[Actor]:
     preferred = ("steward", "admin", "finance_director", "sales_manager", "ops")
     ordered_roles: list[str] = [r for r in preferred if r in act.allowed_roles]
     for r in act.allowed_roles:
@@ -509,43 +315,144 @@ def _candidate_actors_for_action(act: ActionBlueprint) -> list[Actor]:
     return [Actor(actor_id=f"falsifier:{role}", role=role) for role in ordered_roles]
 
 
+def _unwrap_scalar_type(ann: Any) -> tuple[str, tuple[Any, ...]]:
+    origin = get_origin(ann)
+    if origin is Literal:
+        return "literal", tuple(get_args(ann))
+    if origin in (Union, types.UnionType):
+        non_none = [a for a in get_args(ann) if a is not type(None)]
+        if non_none:
+            return _unwrap_scalar_type(non_none[0])
+    if ann is bool:
+        return "bool", ()
+    if ann is int:
+        return "int", ()
+    if ann is float:
+        return "float", ()
+    return "str", ()
+
+
 def _candidate_param_dicts(
-    act: ActionBlueprint,
+    act: ActionDef,
     obj_id: str,
     id_param: str,
     obj_data: dict[str, Any],
 ) -> list[dict[str, Any]]:
     extra_choices: list[dict[str, Any]] = [{}]
-    for p in act.params:
-        if p.name == id_param:
+    if act.params is None:
+        return [{id_param: obj_id}]
+    for pname, info in act.params.model_fields.items():
+        if pname == id_param or not info.is_required():
             continue
-        if not p.required:
-            continue
-        if p.field_type in ("float", "int"):
+        kind, literals = _unwrap_scalar_type(info.annotation)
+        if kind == "literal" and literals:
+            extra_choices = [{**base, pname: lit} for base in extra_choices for lit in literals[:3]]
+        elif kind in ("float", "int"):
             nums: list[Any] = []
             for v in obj_data.values():
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                    val = int(v) if p.field_type == "int" else float(v)
+                    val = int(v) if kind == "int" else float(v)
                     if val not in nums:
                         nums.append(val)
             if not nums:
-                nums = [1 if p.field_type == "int" else 1.0]
-            expanded: list[dict[str, Any]] = []
-            for base in extra_choices:
-                for num in nums[:3]:
-                    nxt = dict(base)
-                    nxt[p.name] = num
-                    expanded.append(nxt)
-            extra_choices = expanded
-        elif p.field_type == "bool":
-            extra_choices = [{**base, p.name: True} for base in extra_choices]
+                nums = [1 if kind == "int" else 1.0]
+            extra_choices = [{**base, pname: num} for base in extra_choices for num in nums[:3]]
+        elif kind == "bool":
+            extra_choices = [{**base, pname: True} for base in extra_choices]
         else:
-            extra_choices = [{**base, p.name: p.default or "falsifier_val"} for base in extra_choices]
+            default_val = None if info.default is PydanticUndefined else info.default
+            extra_choices = [{**base, pname: default_val or "falsifier_val"} for base in extra_choices]
     return [{id_param: obj_id, **extra} for extra in extra_choices]
 
 
+def _infer_reachable_transitions(
+    spec: OntologySpec,
+    target_acts: Sequence[ActionDef],
+    initial_m0: Sequence[dict[str, Any]],
+    *,
+    action_bindings: Sequence[ActionExecutionBinding] = (),
+) -> set[tuple[str, str, str]]:
+    """Discover reachable FSM transition edges via unified 4-step `:memory:` black-box BFS."""
+    edges: set[tuple[str, str, str]] = set()
+    if not target_acts or not initial_m0:
+        return edges
+
+    frontier: list[list[dict[str, Any]]] = [list(initial_m0)]
+    seen_state_sigs: set[tuple[tuple[str, str, str], ...]] = {
+        _m0_state_signature(initial_m0, spec)
+    }
+    for _ in range(4):
+        if not frontier or len(seen_state_sigs) >= 24:
+            break
+        next_frontier: list[list[dict[str, Any]]] = []
+        for state_m0 in frontier:
+            state_by_type = _index_m0_by_type(state_m0)
+            sim_rt = OntologyRuntime(spec, db_path=":memory:")
+            try:
+                _sync_rt_with_m0(sim_rt, spec, state_m0)
+                for act in target_acts:
+                    subj_type, id_param = _primary_subject_for_action(
+                        act, spec, action_bindings=action_bindings
+                    )
+                    if subj_type is None:
+                        continue
+                    subj_rows = state_by_type.get(subj_type, {})
+                    if not subj_rows:
+                        continue
+                    actors = _candidate_actors_for_action(act)
+                    branched_effects: set[tuple[tuple[str, str, str], ...]] = set()
+                    for oid, odata in sorted(subj_rows.items()):
+                        for params in _candidate_param_dicts(act, oid, id_param, odata)[:6]:
+                            for actor in actors[:2]:
+                                try:
+                                    sim = sim_rt.simulate_action(act.name, params, actor)
+                                except Exception:
+                                    continue
+                                if not sim.valid:
+                                    continue
+                                for edge in DifferentialFalsifier._extract_transition_edges(sim, spec):
+                                    edges.add(edge)
+                                if not sim.diff.object_changes or len(seen_state_sigs) >= 24:
+                                    continue
+                                effect_sig = tuple(
+                                    sorted(
+                                        (
+                                            ch.object_type,
+                                            ch.kind,
+                                            str((ch.after or {}).get(_status_field(spec.object_types.get(ch.object_type)), "")),
+                                        )
+                                        for ch in sim.diff.object_changes
+                                    )
+                                )
+                                if effect_sig in branched_effects:
+                                    continue
+                                branched_effects.add(effect_sig)
+                                branch_rt = OntologyRuntime(spec, db_path=":memory:")
+                                try:
+                                    _sync_rt_with_m0(branch_rt, spec, state_m0)
+                                    branch_rt.submit_action(
+                                        f"INF-{act.name}-{len(seen_state_sigs)}",
+                                        act.name,
+                                        params,
+                                        actor,
+                                    )
+                                    next_m0 = _export_m0_from_rt(branch_rt, spec)
+                                    st_sig = _m0_state_signature(next_m0, spec)
+                                    if st_sig not in seen_state_sigs:
+                                        seen_state_sigs.add(st_sig)
+                                        next_frontier.append(next_m0)
+                                except Exception:
+                                    pass
+                                finally:
+                                    branch_rt.close()
+            finally:
+                sim_rt.close()
+        frontier = next_frontier
+    return edges
+
+
 class DifferentialFalsifier:
-    """Coverage-guided + red-team dual-world differential falsifier (pure M2)."""
+    """Coverage-guided + red-team dual-world differential falsifier (pure M2, OntologySpec-native)."""
 
     def __init__(
         self,
@@ -565,25 +472,14 @@ class DifferentialFalsifier:
     def evaluate(
         self,
         *,
-        blueprint: DeclarativeBlueprint,
+        spec: OntologySpec,
         adapter_mapping: AdapterMappingSpec,
         sandbox: ExternalSandboxAdapter,
-        seed_ontology: SeedOntology | None = None,
         target_actions: Sequence[str] | None = None,
         custom_cases: Sequence[FalsificationCase] | None = None,
         auto_generate: bool = True,
-        base_specs: Sequence[OntologySpec] = (),
     ) -> DifferentialFalsificationReport:
-        eff_base_specs = _dedup_ontology_specs(
-            [*getattr(blueprint, "_base_specs", ()), *base_specs]
-        )
-        spec = compile_blueprint(
-            blueprint,
-            seed_ontology=seed_ontology,
-            base_specs=eff_base_specs,
-        )
-        ot_by_name = {ot.name: ot for ot in blueprint.object_types}
-        target_act_defs = _resolve_target_actions(blueprint, target_actions)
+        target_act_defs = _resolve_target_actions(spec, target_actions)
         target_act_names = [a.name for a in target_act_defs]
         target_act_map = {a.name: a for a in target_act_defs}
 
@@ -593,10 +489,9 @@ class DifferentialFalsifier:
         sandbox.reset()
         initial_m0 = list(sandbox.snapshot_m0())
         reachable_edges = _infer_reachable_transitions(
-            blueprint,
+            spec,
             target_act_defs,
             initial_m0,
-            compiled_spec=spec,
             action_bindings=adapter_mapping.action_bindings,
         )
 
@@ -615,8 +510,6 @@ class DifferentialFalsifier:
             cov_res = self._run_case_batch(
                 cases=c_cases,
                 spec=spec,
-                blueprint=blueprint,
-                ot_by_name=ot_by_name,
                 target_act_map=target_act_map,
                 adapter_mapping=adapter_mapping,
                 sandbox=sandbox,
@@ -627,8 +520,6 @@ class DifferentialFalsifier:
             adv_res = self._run_case_batch(
                 cases=a_cases,
                 spec=spec,
-                blueprint=blueprint,
-                ot_by_name=ot_by_name,
                 target_act_map=target_act_map,
                 adapter_mapping=adapter_mapping,
                 sandbox=sandbox,
@@ -642,11 +533,8 @@ class DifferentialFalsifier:
             mismatches += cov_res["mismatches"] + adv_res["mismatches"]
             dirty_writes += cov_res["dirty_writes"] + adv_res["dirty_writes"]
         else:
-            # --- Track 1: Stateful Coverage-Guided Dual-World Wave Exploration ---
             cov_stats = self._run_track1_coverage_waves(
                 spec=spec,
-                blueprint=blueprint,
-                ot_by_name=ot_by_name,
                 target_act_defs=target_act_defs,
                 adapter_mapping=adapter_mapping,
                 sandbox=sandbox,
@@ -659,15 +547,12 @@ class DifferentialFalsifier:
             mismatches += cov_stats["mismatches"]
             dirty_writes += cov_stats["dirty_writes"]
 
-            # Also run any explicit coverage custom cases
             if custom_cases:
                 extra_cov = [c for c in custom_cases if c.track == "coverage"]
                 if extra_cov:
                     res_ec = self._run_case_batch(
                         cases=extra_cov,
                         spec=spec,
-                        blueprint=blueprint,
-                        ot_by_name=ot_by_name,
                         target_act_map=target_act_map,
                         adapter_mapping=adapter_mapping,
                         sandbox=sandbox,
@@ -680,23 +565,16 @@ class DifferentialFalsifier:
                     mismatches += res_ec["mismatches"]
                     dirty_writes += res_ec["dirty_writes"]
 
-            # --- Track 2: Adversarial Red-Team Exploration + User Probes ---
             adv_cases = self._build_adversarial_cases(
                 spec=spec,
-                blueprint=blueprint,
-                ot_by_name=ot_by_name,
                 target_act_defs=target_act_defs,
                 initial_m0=initial_m0,
-                custom_adversarial=[
-                    *(c for c in (custom_cases or ()) if c.track == "adversarial"),
-                ],
+                custom_adversarial=[*(c for c in (custom_cases or ()) if c.track == "adversarial")],
                 action_bindings=adapter_mapping.action_bindings,
             )
             res_adv = self._run_case_batch(
                 cases=adv_cases,
                 spec=spec,
-                blueprint=blueprint,
-                ot_by_name=ot_by_name,
                 target_act_map=target_act_map,
                 adapter_mapping=adapter_mapping,
                 sandbox=sandbox,
@@ -764,9 +642,7 @@ class DifferentialFalsifier:
         self,
         *,
         spec: OntologySpec,
-        blueprint: DeclarativeBlueprint,
-        ot_by_name: dict[str, ObjectTypeBlueprint],
-        target_act_defs: Sequence[ActionBlueprint],
+        target_act_defs: Sequence[ActionDef],
         adapter_mapping: AdapterMappingSpec,
         sandbox: ExternalSandboxAdapter,
         covered_actions: set[str],
@@ -774,17 +650,15 @@ class DifferentialFalsifier:
         counterexamples: list[FalsificationCounterexample],
         reachable_edges: set[tuple[str, str, str]] | None = None,
     ) -> dict[str, int]:
-        """Execute up to two stateful waves (primary workflow chain + alternate branch) in dual worlds."""
         mismatches = 0
         dirty_writes = 0
         cases_run = 0
         tried_pairs: set[tuple[str, str, str]] = set()
         if reachable_edges is None:
             reachable_edges = _infer_reachable_transitions(
-                blueprint,
+                spec,
                 target_act_defs,
                 list(sandbox.snapshot_m0()),
-                compiled_spec=spec,
                 action_bindings=adapter_mapping.action_bindings,
             )
 
@@ -806,19 +680,8 @@ class DifferentialFalsifier:
                     if len(covered_actions) == len(target_act_defs) and covered_edges >= reachable_edges:
                         break
                     m0_by_type = _index_m0_by_type(m0_now)
-                    chosen: (
-                        tuple[
-                            ActionBlueprint,
-                            dict[str, Any],
-                            Actor,
-                            SimulationResult,
-                            list[tuple[str, str, str]],
-                            tuple[str, str, str],
-                        ]
-                        | None
-                    ) = None
+                    chosen: tuple[ActionDef, dict[str, Any], Actor, SimulationResult, list[tuple[str, str, str]], tuple[str, str, str]] | None = None
 
-                    # Prioritize: (1) uncovered action, (2) uncovered edge, (3) state-advancing stepping stone
                     for pass_kind in ("uncovered_action", "uncovered_edge", "stepping_stone"):
                         if chosen is not None:
                             break
@@ -826,17 +689,15 @@ class DifferentialFalsifier:
                             if pass_kind == "uncovered_action" and act.name in covered_actions:
                                 continue
                             subj_type, id_param = _primary_subject_for_action(
-                                act,
-                                ot_by_name,
-                                action_bindings=adapter_mapping.action_bindings,
-                                compiled_spec=spec,
+                                act, spec, action_bindings=adapter_mapping.action_bindings
                             )
                             if subj_type is None:
                                 continue
                             actors = _candidate_actors_for_action(act)
                             subj_rows = m0_by_type.get(subj_type, {})
+                            sf = _status_field(spec.object_types.get(subj_type))
                             for oid, odata in sorted(subj_rows.items()):
-                                sig = (act.name, oid, str(odata.get(ot_by_name[subj_type].status_field, "")))
+                                sig = (act.name, oid, str(odata.get(sf, "")))
                                 if sig in wave_failed_sigs or sig in wave_executed_sigs:
                                     continue
                                 if wave_idx >= 1 and pass_kind != "stepping_stone" and sig in tried_pairs:
@@ -849,7 +710,7 @@ class DifferentialFalsifier:
                                             continue
                                         if not sim.valid:
                                             continue
-                                        edges = self._extract_transition_edges(sim, ot_by_name)
+                                        edges = self._extract_transition_edges(sim, spec)
                                         gains_cov = (
                                             act.name not in covered_actions
                                             or any(e not in covered_edges for e in edges)
@@ -920,7 +781,6 @@ class DifferentialFalsifier:
                         )
                         continue
 
-                    # Advance mem_rt and compare against independent snapshot_m0()
                     mem_rt.submit_action(f"MEM-{run_id}", act.name, params, actor)
                     m0_after = list(sandbox.snapshot_m0())
                     diff_errs = self._compare_diff_against_m0(mem_sim, m0_after, spec)
@@ -941,7 +801,6 @@ class DifferentialFalsifier:
                         for edge in edges:
                             covered_edges.add(edge)
 
-                    # Sync any downstream objects materialized in external sandbox into both runtimes
                     _sync_rt_with_m0(mem_rt, spec, m0_after)
                     _sync_rt_with_m0(coupled_rt, spec, m0_after)
                     m0_now = m0_after
@@ -955,165 +814,100 @@ class DifferentialFalsifier:
         self,
         *,
         spec: OntologySpec,
-        blueprint: DeclarativeBlueprint,
-        ot_by_name: dict[str, ObjectTypeBlueprint],
-        target_act_defs: Sequence[ActionBlueprint],
+        target_act_defs: Sequence[ActionDef],
         initial_m0: Sequence[dict[str, Any]],
         custom_adversarial: Sequence[FalsificationCase],
         action_bindings: Sequence[ActionExecutionBinding] = (),
     ) -> list[FalsificationCase]:
         cases: list[FalsificationCase] = list(custom_adversarial)
         m0_by_type = _index_m0_by_type(initial_m0)
-        all_roles = {r for a in blueprint.actions for r in a.allowed_roles} | {"ai_agent", "guest_intruder"}
+        all_roles = {r for a in spec.actions.values() for r in a.allowed_roles} | {"ai_agent", "guest_intruder"}
 
-        eval_rt = OntologyRuntime(spec, db_path=":memory:")
-        try:
-            _sync_rt_with_m0(eval_rt, spec, initial_m0)
+        for probe in self.adversarial_probes:
+            cases.append(
+                FalsificationCase(
+                    name=probe.name,
+                    track="adversarial",
+                    action=probe.action,
+                    params=dict(probe.params),
+                    actor=probe.actor,
+                    expected_valid=probe.expect_valid,
+                    expected_error_code=probe.expect_error_code,
+                    setup_objects=probe.setup_objects,
+                )
+            )
 
-            # Track 2.1: Explicit user-supplied AdversarialProbe instances
-            for probe in self.adversarial_probes:
+        # Unauthorized role RBAC probes
+        for act in target_act_defs:
+            subj_type, id_param = _primary_subject_for_action(act, spec, action_bindings=action_bindings)
+            if subj_type is None or not m0_by_type.get(subj_type):
+                continue
+            oid, odata = next(iter(sorted(m0_by_type[subj_type].items())))
+            params = _candidate_param_dicts(act, oid, id_param, odata)[0]
+            bad_roles = sorted(all_roles - set(act.allowed_roles))
+            bad_role = bad_roles[0] if bad_roles else "guest_intruder"
+            cases.append(
+                FalsificationCase(
+                    name=f"ADV-RBAC-{act.name}-{bad_role}",
+                    track="adversarial",
+                    action=act.name,
+                    params=params,
+                    actor=Actor(actor_id=f"adv:{bad_role}", role=bad_role),
+                    expected_valid=False,
+                    expected_error_code="PermissionDeniedError",
+                )
+            )
+
+        # Terminal FSM state probes
+        for act in target_act_defs:
+            subj_type, id_param = _primary_subject_for_action(act, spec, action_bindings=action_bindings)
+            if subj_type is None or subj_type not in spec.object_types:
+                continue
+            cls = spec.object_types[subj_type]
+            trans = _transitions(cls)
+            if not trans or not m0_by_type.get(subj_type):
+                continue
+            sf = _status_field(cls)
+            pk = cls.primary_key_name()
+            oid, odata = next(iter(sorted(m0_by_type[subj_type].items())))
+            params = _candidate_param_dicts(act, oid, id_param, odata)[0]
+            terminal_states = sorted(st for st, nxts in trans.items() if not nxts)
+            term_state = terminal_states[0] if terminal_states else None
+            real_term = next(
+                (
+                    (r_id, r_data)
+                    for r_id, r_data in sorted(m0_by_type[subj_type].items())
+                    if term_state is not None and r_data.get(sf) == term_state
+                ),
+                None,
+            )
+            actor = _candidate_actors_for_action(act)[0]
+            if real_term is not None:
+                term_id, term_data = real_term
                 cases.append(
                     FalsificationCase(
-                        name=probe.name,
-                        track="adversarial",
-                        action=probe.action,
-                        params=dict(probe.params),
-                        actor=probe.actor,
-                        expected_valid=probe.expect_valid,
-                        expected_error_code=probe.expect_error_code,
-                        setup_objects=probe.setup_objects,
-                    )
-                )
-
-            # Track 2.2: Unauthorized role RBAC probes
-            for act in target_act_defs:
-                subj_type, id_param = _primary_subject_for_action(
-                    act,
-                    ot_by_name,
-                    action_bindings=action_bindings,
-                    compiled_spec=spec,
-                )
-                if subj_type is None or not m0_by_type.get(subj_type):
-                    continue
-                oid, odata = next(iter(sorted(m0_by_type[subj_type].items())))
-                params = _candidate_param_dicts(act, oid, id_param, odata)[0]
-                bad_roles = sorted(all_roles - set(act.allowed_roles))
-                bad_role = bad_roles[0] if bad_roles else "guest_intruder"
-                cases.append(
-                    FalsificationCase(
-                        name=f"ADV-RBAC-{act.name}-{bad_role}",
+                        name=f"ADV-TERM-{act.name}",
                         track="adversarial",
                         action=act.name,
-                        params=params,
-                        actor=Actor(actor_id=f"adv:{bad_role}", role=bad_role),
+                        params=_candidate_param_dicts(act, term_id, id_param, term_data)[0],
+                        actor=actor,
                         expected_valid=False,
-                        expected_error_code="PermissionDeniedError",
                     )
                 )
-
-            # Track 2.3: Terminal & incompatible FSM state probes
-            for act in target_act_defs:
-                subj_type, id_param = _primary_subject_for_action(
-                    act,
-                    ot_by_name,
-                    action_bindings=action_bindings,
-                    compiled_spec=spec,
-                )
-                if subj_type is None or subj_type not in ot_by_name:
-                    continue
-                ot = ot_by_name[subj_type]
-                if not ot.transitions or not m0_by_type.get(subj_type):
-                    continue
-                oid, odata = next(iter(sorted(m0_by_type[subj_type].items())))
-                params = _candidate_param_dicts(act, oid, id_param, odata)[0]
-                terminal_states = sorted(st for st, nxts in ot.transitions.items() if not nxts)
-                term_state = terminal_states[0] if terminal_states else None
-                real_term = next(
-                    (
-                        (r_id, r_data)
-                        for r_id, r_data in sorted(m0_by_type[subj_type].items())
-                        if term_state is not None and r_data.get(ot.status_field) == term_state
-                    ),
-                    None,
-                )
-                actor = _candidate_actors_for_action(act)[0]
-                if real_term is not None:
-                    term_id, term_data = real_term
-                    cases.append(
-                        FalsificationCase(
-                            name=f"ADV-TERM-{act.name}",
-                            track="adversarial",
-                            action=act.name,
-                            params=_candidate_param_dicts(act, term_id, id_param, term_data)[0],
-                            actor=actor,
-                            expected_valid=False,
-                        )
+            elif term_state is not None:
+                term_id = f"ADV-TERM-{subj_type}"
+                term_data = {**odata, pk: term_id, sf: term_state}
+                cases.append(
+                    FalsificationCase(
+                        name=f"ADV-SYN-TERM-{act.name}",
+                        track="adversarial",
+                        action=act.name,
+                        params={**params, id_param: term_id},
+                        actor=actor,
+                        expected_valid=False,
+                        setup_objects=({"object_type": subj_type, "data": term_data},),
                     )
-                elif term_state is not None:
-                    term_id = f"ADV-TERM-{subj_type}"
-                    term_data = {**odata, ot.primary_key: term_id, ot.status_field: term_state}
-                    cases.append(
-                        FalsificationCase(
-                            name=f"ADV-SYN-TERM-{act.name}",
-                            track="adversarial",
-                            action=act.name,
-                            params={**params, id_param: term_id},
-                            actor=actor,
-                            expected_valid=False,
-                            setup_objects=({"object_type": subj_type, "data": term_data},),
-                        )
-                    )
-
-            # Track 2.4: Role-conditional precondition gates (APPROVAL_REQUIRED_*)
-            for act in target_act_defs:
-                subj_type, id_param = _primary_subject_for_action(
-                    act,
-                    ot_by_name,
-                    action_bindings=action_bindings,
-                    compiled_spec=spec,
                 )
-                if subj_type is None or not m0_by_type.get(subj_type):
-                    continue
-                for pre in act.preconditions:
-                    if not pre.code.startswith("APPROVAL_REQUIRED_"):
-                        continue
-                    priv_roles: list[str] = []
-                    if (
-                        isinstance(pre.must_hold, dict)
-                        and pre.must_hold.get("op") in ("in", "eq")
-                        and isinstance(pre.must_hold.get("left"), dict)
-                        and pre.must_hold["left"].get("ref") == "actor.role"
-                    ):
-                        rv = (pre.must_hold.get("right") or {}).get("lit")
-                        priv_roles = [str(x) for x in rv] if isinstance(rv, list) else ([str(rv)] if rv else [])
-                    non_priv = [r for r in act.allowed_roles if r not in priv_roles]
-                    if not non_priv:
-                        continue
-                    unpriv_actor = Actor(actor_id=f"adv:{non_priv[0]}", role=non_priv[0])
-                    matched_gate_case: FalsificationCase | None = None
-                    for oid, odata in sorted(m0_by_type[subj_type].items()):
-                        for pdict in _candidate_param_dicts(act, oid, id_param, odata):
-                            try:
-                                sim = eval_rt.simulate_action(act.name, pdict, unpriv_actor)
-                            except Exception:
-                                continue
-                            if not sim.valid and sim.error_code == pre.code:
-                                matched_gate_case = FalsificationCase(
-                                    name=f"ADV-GATE-{act.name}-{pre.code}-{oid[:8]}",
-                                    track="adversarial",
-                                    action=act.name,
-                                    params=pdict,
-                                    actor=unpriv_actor,
-                                    expected_valid=False,
-                                    expected_error_code=pre.code,
-                                )
-                                break
-                        if matched_gate_case is not None:
-                            break
-                    if matched_gate_case is not None:
-                        cases.append(matched_gate_case)
-        finally:
-            eval_rt.close()
 
         return cases
 
@@ -1122,9 +916,7 @@ class DifferentialFalsifier:
         *,
         cases: Sequence[FalsificationCase],
         spec: OntologySpec,
-        blueprint: DeclarativeBlueprint,
-        ot_by_name: dict[str, ObjectTypeBlueprint],
-        target_act_map: Mapping[str, ActionBlueprint],
+        target_act_map: Mapping[str, ActionDef],
         adapter_mapping: AdapterMappingSpec,
         sandbox: ExternalSandboxAdapter,
         covered_actions: set[str],
@@ -1199,7 +991,6 @@ class DifferentialFalsifier:
                     coupled_err_msg = str(exc)
 
                 if case.expected_valid:
-                    # Both worlds must allow and produce identical post-state in external snapshot
                     if not mem_sim.valid or not coupled_valid or mem_sim.valid != coupled_valid:
                         mismatches += 1
                         counterexamples.append(
@@ -1230,13 +1021,9 @@ class DifferentialFalsifier:
                     else:
                         if case.action in target_act_map:
                             covered_actions.add(case.action)
-                        for edge in self._extract_transition_edges(mem_sim, ot_by_name):
+                        for edge in self._extract_transition_edges(mem_sim, spec):
                             covered_edges.add(edge)
                 else:
-                    # Adversarial / expected invalid: MUST reject and leave physical sandbox untouched
-                    # Skip dynamic APPROVAL_REQUIRED_* auto-generated candidate if M0 row didn't hit pre.when
-                    if case.name.startswith("ADV-GATE-") and not mem_sim.valid and case.expected_error_code and mem_sim.error_code != case.expected_error_code:
-                        continue
                     if mem_sim.valid != coupled_valid:
                         mismatches += 1
                         counterexamples.append(
@@ -1262,10 +1049,6 @@ class DifferentialFalsifier:
                         )
                     elif case.expected_error_code and not (
                         coupled_err_code == case.expected_error_code
-                        or (
-                            case.expected_error_code == "PermissionDeniedError"
-                            and coupled_err_code == "PermissionDeniedError"
-                        )
                         or (case.expected_error_code in (coupled_err_msg or ""))
                     ):
                         escapes += 1
@@ -1305,16 +1088,16 @@ class DifferentialFalsifier:
     @staticmethod
     def _extract_transition_edges(
         sim: SimulationResult,
-        ot_by_name: dict[str, ObjectTypeBlueprint],
+        spec: OntologySpec,
     ) -> list[tuple[str, str, str]]:
         edges: list[tuple[str, str, str]] = []
         for ch in sim.diff.object_changes:
             if ch.kind != "update":
                 continue
-            ot = ot_by_name.get(ch.object_type)
-            if ot is None or not ot.transitions:
+            cls = spec.object_types.get(ch.object_type)
+            if cls is None or not _transitions(cls):
                 continue
-            sf = ot.status_field
+            sf = _status_field(cls)
             b = (ch.before or {}).get(sf)
             a = (ch.after or {}).get(sf)
             if b is not None and a is not None and b != a:
@@ -1327,7 +1110,6 @@ class DifferentialFalsifier:
         post_m0: Sequence[dict[str, Any]],
         spec: OntologySpec,
     ) -> list[str]:
-        """Compare every non-owned field mutated in M1 simulation against external post-action snapshot."""
         by_key = {
             (str(e.get("object_type") or ""), str(e.get("object_id") or "")): dict(e.get("data") or {})
             for e in post_m0
@@ -1370,96 +1152,3 @@ class DifferentialFalsifier:
                         f"M1 predicted {exp_val!r}, external snapshot has {act_val!r}"
                     )
         return errors
-
-
-def decompile_and_falsify_driver(
-    *,
-    model_id: str,
-    target_blueprint: DeclarativeBlueprint,
-    external_profile: ExternalPhenomenonProfile,
-    sandbox: ExternalSandboxAdapter,
-    decompiler: DriverDecompilerAgent,
-    governance: InductionGovernanceService,
-    falsifier: DifferentialFalsifier | None = None,
-    crucible_context: CrucibleContext | None = None,
-    overlay_requirement_doc: str = "",
-    phenomenon_brief: Mapping[str, Any] | None = None,
-    required_object_types: Sequence[str] = (),
-    required_actions: Sequence[str] = (),
-    seed_ontology: SeedOntology | None = None,
-    approver_actor: Actor | None = None,
-    max_decompile_rounds: int = 3,
-    max_healing_rounds: int = 3,
-    base_specs: Sequence[OntologySpec] = (),
-) -> DecompileAndFalsifyResult:
-    """Closed self-healing loop: DriverDecompilerAgent -> SymbolicCrucible -> DifferentialFalsifier."""
-    from .governance import STEWARD_ACTOR
-
-    active_falsifier = falsifier or DifferentialFalsifier()
-    active_approver = approver_actor or STEWARD_ACTOR
-    last_dec: DecompilationCycleResult | None = None
-    last_report: DifferentialFalsificationReport | None = None
-    extra_feedback = ""
-
-    for heal_round in range(1, max_healing_rounds + 1):
-        round_model_id = model_id if heal_round == 1 else f"{model_id}_heal_{heal_round}"
-        dec = decompiler.run_decompilation_cycle(
-            model_id=round_model_id,
-            target_blueprint=target_blueprint,
-            external_profile=external_profile,
-            crucible_context=crucible_context,
-            overlay_requirement_doc=overlay_requirement_doc,
-            phenomenon_brief=phenomenon_brief,
-            required_object_types=required_object_types,
-            required_actions=required_actions,
-            seed_ontology=seed_ontology,
-            max_rounds=max_decompile_rounds,
-            initial_feedback=extra_feedback,
-        )
-        last_dec = dec
-        if not dec.verified or dec.effective_blueprint is None or dec.adapter_mapping is None:
-            extra_feedback = dec.final_report.diagnostic_feedback()
-            continue
-
-        eff_base_specs = _dedup_ontology_specs(
-            [
-                *getattr(target_blueprint, "_base_specs", ()),
-                *(crucible_context.base_specs if crucible_context is not None else ()),
-                *base_specs,
-            ]
-        )
-        report = active_falsifier.evaluate(
-            blueprint=dec.effective_blueprint,
-            adapter_mapping=dec.adapter_mapping,
-            sandbox=sandbox,
-            seed_ontology=seed_ontology,
-            target_actions=required_actions or None,
-            base_specs=eff_base_specs,
-        )
-        last_report = report
-        if report.verdict == "CORROBORATED":
-            if dec.pending_approval_run_id is not None:
-                governance.approve_crystallization(dec.pending_approval_run_id, active_approver)
-            return DecompileAndFalsifyResult(
-                verified=True,
-                corroborated=True,
-                healing_rounds_used=heal_round,
-                decompilation=dec,
-                falsification=report,
-            )
-
-        extra_feedback = (
-            f"DIFFERENTIAL_FALSIFICATION_FAILED (healing round {heal_round}):\n"
-            f"{report.diagnostic_feedback()}\n"
-            "Repair the faulty AdapterMappingSpec (enum_map / id_prefix / foreign_key_id / action_bindings) "
-            "or missing CustomerOverlaySpec policy guardrails and resubmit."
-        )
-
-    assert last_dec is not None
-    return DecompileAndFalsifyResult(
-        verified=bool(last_dec.verified),
-        corroborated=False,
-        healing_rounds_used=max_healing_rounds,
-        decompilation=last_dec,
-        falsification=last_report,
-    )

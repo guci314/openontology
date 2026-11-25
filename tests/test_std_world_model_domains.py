@@ -29,7 +29,6 @@ from typing import Any
 import pytest
 
 from examples.business_ontology import (
-    BUSINESS_SEED_ONTOLOGY,
     WorkCard,
     settle_work_card,
     submit_or_open_work_card,
@@ -44,6 +43,7 @@ from examples.std_core_ontology import (
     TradeCommitment,
     TradeResource,
     build_std_core_blueprint,
+    spec as std_core_spec,
 )
 from examples.std_crm_ontology import build_std_crm_blueprint, spec as std_crm_spec
 from examples.std_h2r_ontology import (
@@ -74,8 +74,8 @@ from examples.std_r2r_ontology import (
     spec as std_r2r_spec,
 )
 from open_ontology import Actor, InvariantError, OntologyRuntime, OntologySpec, PermissionDeniedError
+from open_ontology.blueprint import export_spec_blueprint
 from open_ontology.design import run_design_check, run_design_verify
-from open_ontology.induction import compile_blueprint, compose_blueprints
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +83,7 @@ from open_ontology.induction import compile_blueprint, compose_blueprints
 # ---------------------------------------------------------------------------
 def test_1_std_core_incremental_event_kinds_and_closed_roles() -> None:
     core_bp = build_std_core_blueprint()
-    core_spec = compile_blueprint(core_bp, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    core_spec = std_core_spec
     rt = OntologyRuntime(core_spec, ":memory:")
     try:
         admin = Actor(actor_id="adm-core", role="admin", clearance_tags={"*"})
@@ -346,43 +346,6 @@ def test_2_p2m_positive_full_lifecycle_and_blueprint_parity() -> None:
         assert out.absorbed_cost_cents == 95_000
     finally:
         rt.close()
-
-    # Run identical positive flow on compiled DeclarativeBlueprint!
-    bp_spec = compile_blueprint(build_std_p2m_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    rt_bp = OntologyRuntime(bp_spec, ":memory:")
-    try:
-        actors_bp = _seed_p2m_world(rt_bp, bp_spec)
-        rt_bp.submit_action("BP-REL", "release_work_order", {"work_order_id": "WO-100"}, actors_bp["planner"])
-        rt_bp.submit_action(
-            "BP-ISS",
-            "issue_material_to_work_order",
-            {
-                "consumption_id": "CONS-BP-1",
-                "work_order_id": "WO-100",
-                "input_resource": "RES-RAW-STEEL",
-                "qty": 200.0,
-                "unit_cost_cents": 500,
-                "total_cost_cents": 100_000,
-            },
-            actors_bp["warehouse"],
-        )
-        rt_bp.submit_action(
-            "BP-OUT",
-            "record_production_output",
-            {
-                "output_id": "OUT-BP-1",
-                "work_order_id": "WO-100",
-                "output_resource": "RES-FG-BEAM",
-                "good_qty": 96.0,
-                "scrap_qty": 4.0,
-                "absorbed_cost_cents": 100_000,
-            },
-            actors_bp["shopfloor"],
-        )
-        rt_bp.submit_action("BP-CLOSE", "close_work_order", {"work_order_id": "WO-100"}, actors_bp["planner"])
-        assert rt_bp.get_object("WorkOrder", "WO-100", actors_bp["planner"]).status == "completed"
-    finally:
-        rt_bp.close()
 
 
 def test_3_p2m_red_tests_and_scrap_work_card_t1_settlement() -> None:
@@ -1362,30 +1325,22 @@ def test_8_declarative_blueprint_composition_design_check_and_crucible(
     domain_mod: str,
     builder_name: str,
 ) -> None:
-    core_bp = build_std_core_blueprint()
-    mod = __import__(domain_mod, fromlist=[builder_name])
+    mod = __import__(domain_mod, fromlist=[builder_name, "spec"])
     domain_bp = getattr(mod, builder_name)()
     assert domain_bp.imports == ["std_core_ontology"]
 
-    composed = compose_blueprints(
-        [core_bp, domain_bp],
-        model_id=f"{domain_bp.model_id}_composed_check",
-        version="1.0.0",
-    )
-    compiled = compile_blueprint(composed, seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    assert set(compiled.roles.keys()) == {r for r, _ in STD_ROLES}
+    composed_spec = OntologySpec(extends=(std_core_spec, getattr(mod, "spec")))
+    assert set(composed_spec.roles.keys()) == {r for r, _ in STD_ROLES}
 
     chk = run_design_check(
         blueprints=["examples.std_core_ontology:build_std_core_blueprint", f"{domain_mod}:{builder_name}"],
-        seed="examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
     )
     assert chk["ok"] is True, chk["errors"]
 
     ver = run_design_verify(
         blueprints=["examples.std_core_ontology:build_std_core_blueprint", f"{domain_mod}:{builder_name}"],
-        seed="examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
     )
-    assert ver["ok"] is True, ver["crucible_feedback"]
+    assert ver["ok"] is True, ver
 
     proc = subprocess.run(
         [
@@ -1397,8 +1352,6 @@ def test_8_declarative_blueprint_composition_design_check_and_crucible(
             "examples.std_core_ontology:build_std_core_blueprint",
             "--blueprint",
             f"{domain_mod}:{builder_name}",
-            "--seed",
-            "examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
         ],
         text=True,
         capture_output=True,
@@ -1412,6 +1365,7 @@ def test_8_declarative_blueprint_composition_design_check_and_crucible(
 def test_9_all_six_standard_domains_compose_idempotently_and_match_python_specs() -> None:
     py_unified = OntologySpec(
         extends=(
+            std_core_spec,
             std_crm_spec,
             std_o2c_spec,
             std_p2p_spec,
@@ -1420,107 +1374,32 @@ def test_9_all_six_standard_domains_compose_idempotently_and_match_python_specs(
             std_h2r_spec,
         )
     )
-    bp_unified = compose_blueprints(
-        [
-            build_std_core_blueprint(),
-            build_std_crm_blueprint(),
-            build_std_o2c_blueprint(),
-            build_std_p2p_blueprint(),
-            build_std_p2m_blueprint(),
-            build_std_r2r_blueprint(),
-            build_std_h2r_blueprint(),
-        ],
+    bp_unified = export_spec_blueprint(
+        py_unified,
         model_id="std_six_domains_unified",
         version="1.0.0",
         seed_ontology_id="business_ontology",
     )
-    compiled_unified = compile_blueprint(bp_unified, seed_ontology=BUSINESS_SEED_ONTOLOGY)
 
-    assert bp_unified.imports == [
-        "std_core_ontology",
-        "std_crm_ontology",
-        "std_o2c_ontology",
-        "std_p2p_ontology",
-        "std_p2m_ontology",
-        "std_r2r_ontology",
-        "std_h2r_ontology",
-    ]
-    assert set(py_unified.roles.keys()) == set(compiled_unified.roles.keys())
-    assert set(py_unified.object_types.keys()) == set(compiled_unified.object_types.keys())
-    assert set(py_unified.actions.keys()) == set(compiled_unified.actions.keys())
-    assert set(py_unified.object_properties.keys()) == set(compiled_unified.object_properties.keys())
+    assert set(py_unified.roles.keys()) == set(bp_unified.roles)
+    assert set(py_unified.object_types.keys()) == {ot.name for ot in bp_unified.object_types}
+    assert set(py_unified.actions.keys()) == {act.name for act in bp_unified.actions}
     assert len(py_unified.object_types) == 29
     assert len(py_unified.actions) == 31
+    bp_by_name = {ot.name: ot for ot in bp_unified.object_types}
     for ot_name, py_cls in py_unified.object_types.items():
-        bp_cls = compiled_unified.get_object_type(ot_name)
-        assert py_cls.__primary_key__ == bp_cls.__primary_key__
-        assert py_cls.is_aggregate_root() == bp_cls.is_aggregate_root()
-        assert getattr(py_cls, "__transitions__", {}) == getattr(bp_cls, "__transitions__", {})
-
-    # Smoke-test compiled blueprint execution on R2R and H2R positive paths as well
-    bp_r2r = compile_blueprint(build_std_r2r_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    rt_r2r = OntologyRuntime(bp_r2r, ":memory:")
-    try:
-        actors_r2r = _seed_r2r_world(rt_r2r, bp_r2r)
-        JeBp = bp_r2r.get_object_type("JournalEntry")
-        rt_r2r.put_object(
-            JeBp(
-                entry_id="JE-BP-1",
-                accounting_entity="ENT-HQ",
-                fiscal_period="2026-11",
-                debit_account="1001",
-                credit_account="4001",
-                amount_cents=100_000,
-            ),
-            actor=actors_r2r["admin"],
-        )
-        rt_r2r.submit_action("BP-POST-JE", "post_journal_entry", {"entry_id": "JE-BP-1"}, actors_r2r["finance"])
-        assert rt_r2r.get_object("JournalEntry", "JE-BP-1", actors_r2r["finance"]).status == "posted"
-        assert rt_r2r.get_object("GlAccount", "1001", actors_r2r["finance"]).debit_total_cents == 100_000
-        assert rt_r2r.get_object("GlAccount", "4001", actors_r2r["finance"]).credit_total_cents == 100_000
-    finally:
-        rt_r2r.close()
-
-    bp_h2r = compile_blueprint(build_std_h2r_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    rt_h2r = OntologyRuntime(bp_h2r, ":memory:")
-    try:
-        actors_h2r = _seed_h2r_world(rt_h2r, bp_h2r)
-        rt_h2r.submit_action(
-            "BP-REPARENT",
-            "reparent_department",
-            {"department_id": "DEPT-LINE", "new_parent_id": "DEPT-ROOT"},
-            actors_h2r["hr_admin"],
-        )
-        rt_h2r.submit_action(
-            "BP-GRANT",
-            "grant_authority_mandate",
-            {
-                "mandate_id": "MND-BP-1",
-                "grantor_id": "EMP-MGR",
-                "grantee_id": "EMP-WANG",
-                "role_name": "plant_manager",
-                "ceiling_cents": 300_000,
-            },
-            actors_h2r["mgr_actor"],
-        )
-        assert rt_h2r.get_object("AuthorityMandate", "MND-BP-1", actors_h2r["mgr_actor"]).status == "active"
-    finally:
-        rt_h2r.close()
+        bp_ot = bp_by_name[ot_name]
+        assert py_cls.__primary_key__ == bp_ot.primary_key
+        assert py_cls.is_aggregate_root() == bp_ot.aggregate_root
+        assert {k: list(v) for k, v in (getattr(py_cls, "__transitions__", {}) or {}).items()} == bp_ot.transitions
 
 
 # ---------------------------------------------------------------------------
-# 6. P0 Audit Remediation Red Tests (Python + Compiled DeclarativeBlueprint)
+# 6. P0 Audit Remediation Red Tests (Code-First Native Python Specs)
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("use_blueprint", [False, True])
-def test_10_p0_1_cross_domain_work_card_human_task_and_lifetime_blank_check_red_tests(
-    use_blueprint: bool,
-) -> None:
+def test_10_p0_1_cross_domain_work_card_human_task_and_lifetime_blank_check_red_tests() -> None:
     # 1. P2M: HUMAN_TASK completed by warehouse cannot bypass plant_manager, and 1st approved scrap cannot grant lifetime blank check
-    p2m_spec = (
-        compile_blueprint(build_std_p2m_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-        if use_blueprint
-        else std_p2m_spec
-    )
+    p2m_spec = std_p2m_spec
     rt_p2m = OntologyRuntime(p2m_spec, ":memory:")
     try:
         actors = _seed_p2m_world(rt_p2m, p2m_spec)
@@ -1628,11 +1507,7 @@ def test_10_p0_1_cross_domain_work_card_human_task_and_lifetime_blank_check_red_
         rt_p2m.close()
 
     # 2. R2R: HUMAN_TASK completed by warehouse cannot bypass finance_director on high-value manual journal
-    r2r_spec = (
-        compile_blueprint(build_std_r2r_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-        if use_blueprint
-        else std_r2r_spec
-    )
+    r2r_spec = std_r2r_spec
     rt_r2r = OntologyRuntime(r2r_spec, ":memory:")
     try:
         actors_r2r = _seed_r2r_world(rt_r2r, r2r_spec)
@@ -1674,11 +1549,7 @@ def test_10_p0_1_cross_domain_work_card_human_task_and_lifetime_blank_check_red_
         rt_r2r.close()
 
     # 3. H2R: HUMAN_TASK completed by ops cannot bypass hr_director, and approved MND-ESC-1 on EMP-WANG cannot waive approval for MND-ESC-2
-    h2r_spec = (
-        compile_blueprint(build_std_h2r_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-        if use_blueprint
-        else std_h2r_spec
-    )
+    h2r_spec = std_h2r_spec
     rt_h2r = OntologyRuntime(h2r_spec, ":memory:")
     try:
         actors_h2r = _seed_h2r_world(rt_h2r, h2r_spec)
@@ -1766,15 +1637,8 @@ def test_10_p0_1_cross_domain_work_card_human_task_and_lifetime_blank_check_red_
         rt_h2r.close()
 
 
-@pytest.mark.parametrize("use_blueprint", [False, True])
-def test_11_p0_2_h2r_impersonation_role_escalation_admin_ban_and_grantor_offboard_red_tests(
-    use_blueprint: bool,
-) -> None:
-    h2r_spec = (
-        compile_blueprint(build_std_h2r_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-        if use_blueprint
-        else std_h2r_spec
-    )
+def test_11_p0_2_h2r_impersonation_role_escalation_admin_ban_and_grantor_offboard_red_tests() -> None:
+    h2r_spec = std_h2r_spec
     rt = OntologyRuntime(h2r_spec, ":memory:")
     try:
         actors = _seed_h2r_world(rt, h2r_spec)
@@ -1862,15 +1726,8 @@ def test_11_p0_2_h2r_impersonation_role_escalation_admin_ban_and_grantor_offboar
         rt.close()
 
 
-@pytest.mark.parametrize("use_blueprint", [False, True])
-def test_12_p0_3_r2r_source_event_spoofing_and_nested_reversal_red_tests(
-    use_blueprint: bool,
-) -> None:
-    r2r_spec = (
-        compile_blueprint(build_std_r2r_blueprint(), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-        if use_blueprint
-        else std_r2r_spec
-    )
+def test_12_p0_3_r2r_source_event_spoofing_and_nested_reversal_red_tests() -> None:
+    r2r_spec = std_r2r_spec
     rt = OntologyRuntime(r2r_spec, ":memory:")
     try:
         actors = _seed_r2r_world(rt, r2r_spec)

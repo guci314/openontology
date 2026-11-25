@@ -322,12 +322,19 @@ def build_declarative_spec(
 
             return _handler
 
-        spec.declare_rule_action(
-            name=act_name,
+        act_desc = str(ad.get("description") or ad.get("display") or act_name)
+        spec.edit_function(
+            act_name,
             params=params_cls,
-            handler=_make_handler(target_cls, op, field_name, param_field),
+            description=act_desc,
+            touched_object_types=(target_cls.__name__,),
+        )(_make_handler(target_cls, op, field_name, param_field))
+        spec.declare_action(
+            name=act_name,
+            edit_function=act_name,
             allowed_roles=["admin", "ops", "ai_agent"],
-            description=str(ad.get("description") or ad.get("display") or act_name),
+            description=act_desc,
+            touched_object_types=(target_cls.__name__,),
         )
 
         if ad.get("display"):

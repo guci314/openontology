@@ -1,0 +1,346 @@
+"""Thin Read-Only Blueprint Projection for OntologySpec (Pure M2, <= 500 lines).
+
+Projects a live Python ``OntologySpec`` into deterministic, JSON-serializable
+read-only Pydantic DTOs for the Pure L1 Blueprint explorer, static documentation,
+and AI coding-copilot context. Contains ZERO expression evaluation, ZERO AST
+execution, and ZERO reverse compilation (no ``compile_blueprint``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import types
+from typing import Any, Literal, Union, get_args, get_origin
+
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_core import PydanticUndefined
+
+from .spec import ObjectType, OntologySpec, extract_object_property_meta
+
+__all__ = [
+    "FieldSpec",
+    "RelationSpec",
+    "ObjectTypeBlueprint",
+    "ActionBlueprint",
+    "FunctionBlueprint",
+    "InvariantSummary",
+    "DeclarativeBlueprint",
+    "export_spec_blueprint",
+    "blueprint_fingerprint",
+]
+
+
+class FieldSpec(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    field_type: str = "str"
+    required: bool = False
+    default: Any = None
+    primary_key: bool = False
+    non_negative: bool = False
+    owned: bool = False
+    description: str = ""
+
+
+class RelationSpec(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    field: str
+    target_type: str
+    cardinality: str = "many-to-one"
+    min_cardinality: int = 0
+    max_cardinality: int | None = None
+    inverse_name: str | None = None
+    required: bool = False
+    owned: bool = False
+    description: str = ""
+
+
+class ObjectTypeBlueprint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    extends: str | None = None
+    primary_key: str = "id"
+    title_field: str | None = None
+    aggregate_root: bool = False
+    append_only: bool = False
+    read_only_source: bool = False
+    owned: bool = False
+    status_field: str | None = None
+    initial_statuses: list[str] = Field(default_factory=list)
+    transitions: dict[str, list[str]] = Field(default_factory=dict)
+    fields: list[FieldSpec] = Field(default_factory=list)
+    relations: list[RelationSpec] = Field(default_factory=list)
+    description: str = ""
+    display_label: str = ""
+
+
+class ActionBlueprint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str = ""
+    implementation_kind: Literal["edit_function"] = "edit_function"
+    edit_function: str | None = None
+    allowed_roles: list[str] = Field(default_factory=list)
+    revert_roles: list[str] = Field(default_factory=list)
+    affects_source: bool = True
+    touched_object_types: list[str] = Field(default_factory=list)
+    params: list[FieldSpec] = Field(default_factory=list)
+    display_label: str = ""
+
+
+class FunctionBlueprint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str = ""
+    read_only: bool = True
+    params: list[FieldSpec] = Field(default_factory=list)
+    display_label: str = ""
+
+
+class InvariantSummary(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    code: str = "INVARIANT_VIOLATION"
+    kind: Literal["state", "transition"] = "state"
+    description: str = ""
+
+
+class DeclarativeBlueprint(BaseModel):
+    """Read-only structural snapshot of an ``OntologySpec`` (zero execution semantics)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model_id: str = "ontology_spec"
+    version: str = "1.0.0"
+    description: str = ""
+    seed_ontology_id: str | None = None
+    imports: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(default_factory=list)
+    object_types: list[ObjectTypeBlueprint] = Field(default_factory=list)
+    disjoint_types: list[tuple[str, str]] = Field(default_factory=list)
+    actions: list[ActionBlueprint] = Field(default_factory=list)
+    functions: list[FunctionBlueprint] = Field(default_factory=list)
+    invariants: list[InvariantSummary] = Field(default_factory=list)
+    display: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+
+def _annotation_type_name(ann: Any) -> str:
+    if ann is None or ann is type(None):
+        return "None"
+    origin = get_origin(ann)
+    if origin in (Union, types.UnionType):
+        non_none = [a for a in get_args(ann) if a is not type(None)]
+        if len(non_none) == 1:
+            return _annotation_type_name(non_none[0])
+        return " | ".join(_annotation_type_name(a) for a in non_none)
+    if origin in (list, tuple, set, frozenset):
+        args = get_args(ann)
+        inner = _annotation_type_name(args[0]) if args else "Any"
+        return f"list[{inner}]"
+    if isinstance(ann, type):
+        return ann.__name__
+    return str(ann)
+
+
+def _json_safe_default(value: Any) -> Any:
+    if value is PydanticUndefined or value is ...:
+        return None
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_default(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe_default(v) for k, v in value.items()}
+    return str(value)
+
+
+def _extract_model_params(params_cls: type[BaseModel] | None) -> list[FieldSpec]:
+    if params_cls is None:
+        return []
+    out: list[FieldSpec] = []
+    for fname, info in params_cls.model_fields.items():
+        out.append(
+            FieldSpec(
+                name=fname,
+                field_type=_annotation_type_name(info.annotation),
+                required=bool(info.is_required()),
+                default=_json_safe_default(info.default),
+                description=str(info.description or ""),
+            )
+        )
+    return out
+
+
+def _resolve_extends(ot_name: str, cls: type[ObjectType], ot_map: dict[str, type[ObjectType]]) -> str | None:
+    explicit = getattr(cls, "__extends_type__", None)
+    if explicit and explicit != ot_name and explicit in ot_map:
+        return str(explicit)
+    for base in cls.__mro__[1:]:
+        if base.__name__ in ot_map and base.__name__ != ot_name:
+            return base.__name__
+    return None
+
+
+def export_spec_blueprint(
+    spec: OntologySpec,
+    *,
+    model_id: str = "ontology_spec",
+    version: str = "1.0.0",
+    description: str = "",
+    seed_ontology_id: str | None = None,
+    imports: tuple[str, ...] | list[str] = (),
+) -> DeclarativeBlueprint:
+    """Export an ``OntologySpec`` to a read-only :class:`DeclarativeBlueprint` snapshot."""
+    display = {str(k): {str(dk): str(dv) for dk, dv in v.items()} for k, v in (spec.display or {}).items() if isinstance(v, dict)}
+    obj_labels = display.get("objects", {})
+    act_labels = display.get("actions", {})
+    fn_labels = display.get("functions", {})
+    ot_map = dict(spec.object_types)
+
+    object_types: list[ObjectTypeBlueprint] = []
+    for ot_name in sorted(ot_map):
+        cls = ot_map[ot_name]
+        pk_name = cls.primary_key_name()
+        owned_defaults = cls.owned_field_defaults()
+        fully_owned = cls.is_fully_owned()
+        non_neg = set(getattr(cls, "__non_negative_fields__", ()) or ())
+        prop_map = getattr(cls, "__object_properties__", None) or {}
+        raw_trans = getattr(cls, "__transitions__", None) or {}
+
+        fields: list[FieldSpec] = []
+        relations: list[RelationSpec] = []
+        for fname, info in cls.model_fields.items():
+            meta = extract_object_property_meta(info)
+            is_owned = fully_owned or (fname in owned_defaults)
+            if meta is not None or fname in prop_map:
+                decl = prop_map.get(fname) or spec.object_properties.get(f"{ot_name}.{fname}")
+                target = decl.range if decl is not None else meta[0]  # type: ignore[index]
+                card = decl.cardinality if decl is not None else ("many-to-many" if meta and meta[1] else "many-to-one")
+                relations.append(
+                    RelationSpec(
+                        field=fname,
+                        target_type=target,
+                        cardinality=card,
+                        min_cardinality=1 if info.is_required() else 0,
+                        max_cardinality=1 if card in ("one-to-one", "many-to-one") else None,
+                        inverse_name=getattr(decl, "inverse_name", None) if decl is not None else None,
+                        required=bool(info.is_required()),
+                        owned=bool(decl.owned) if decl is not None else is_owned,
+                        description=str((decl.description if decl is not None else None) or info.description or ""),
+                    )
+                )
+            fields.append(
+                FieldSpec(
+                    name=fname,
+                    field_type=_annotation_type_name(info.annotation),
+                    required=bool(info.is_required()),
+                    default=_json_safe_default(info.default),
+                    primary_key=(fname == pk_name),
+                    non_negative=(fname in non_neg),
+                    owned=is_owned,
+                    description=str(info.description or ""),
+                )
+            )
+
+        status_field = getattr(cls, "__status_field__", None)
+        if not raw_trans and status_field == "status" and "status" not in cls.model_fields:
+            status_field = None
+        doc_first = str(getattr(cls, "__doc__", "") or "").strip().splitlines()
+        object_types.append(
+            ObjectTypeBlueprint(
+                name=ot_name,
+                extends=_resolve_extends(ot_name, cls, ot_map),
+                primary_key=pk_name,
+                title_field=getattr(cls, "__title__", None),
+                aggregate_root=cls.is_aggregate_root(),
+                append_only=cls.is_append_only(),
+                read_only_source=cls.is_read_only_source(),
+                owned=fully_owned,
+                status_field=status_field,
+                initial_statuses=[str(s) for s in (getattr(cls, "__initial_statuses__", ()) or ())],
+                transitions={str(k): [str(d) for d in v] for k, v in raw_trans.items()},
+                fields=fields,
+                relations=relations,
+                description=doc_first[0].strip() if doc_first else "",
+                display_label=str(obj_labels.get(ot_name) or ot_name),
+            )
+        )
+
+    actions = [
+        ActionBlueprint(
+            name=act.name,
+            description=str(act.description or ""),
+            implementation_kind="edit_function",
+            edit_function=act.edit_function,
+            allowed_roles=list(act.allowed_roles),
+            revert_roles=list(act.revert_roles),
+            affects_source=bool(act.affects_source),
+            touched_object_types=list(act.touched_object_types),
+            params=_extract_model_params(act.params),
+            display_label=str(act_labels.get(act.name) or act.name),
+        )
+        for act in sorted(spec.actions.values(), key=lambda a: a.name)
+    ]
+
+    functions = [
+        FunctionBlueprint(
+            name=fn.name,
+            description=str(fn.description or ""),
+            read_only=bool(fn.read_only),
+            params=_extract_model_params(fn.params),
+            display_label=str(fn_labels.get(fn.name) or fn.name),
+        )
+        for fn in sorted(spec.functions.values(), key=lambda f: f.name)
+    ]
+
+    invariants = [
+        InvariantSummary(
+            name=inv.name,
+            code=str(inv.code or "INVARIANT_VIOLATION"),
+            kind="state",
+            description=str(inv.description or ""),
+        )
+        for inv in sorted(spec.invariants.values(), key=lambda i: i.name)
+    ] + [
+        InvariantSummary(
+            name=tinv.name,
+            code=str(tinv.code or "TRANSITION_INVARIANT_VIOLATION"),
+            kind="transition",
+            description=str(tinv.description or ""),
+        )
+        for tinv in sorted(spec.transition_invariants.values(), key=lambda i: i.name)
+    ]
+
+    disjoint = sorted(
+        (str(a), str(b)) if str(a) <= str(b) else (str(b), str(a))
+        for a, b in (getattr(spec, "__disjoint_types__", ()) or ())
+    )
+
+    return DeclarativeBlueprint(
+        model_id=str(model_id),
+        version=str(version),
+        description=str(description),
+        seed_ontology_id=seed_ontology_id,
+        imports=[str(x) for x in imports],
+        roles=sorted(spec.roles.keys()),
+        object_types=object_types,
+        disjoint_types=disjoint,
+        actions=actions,
+        functions=functions,
+        invariants=invariants,
+        display=display,
+    )
+
+
+def blueprint_fingerprint(bp: DeclarativeBlueprint) -> str:
+    """Deterministic SHA-256 fingerprint of a read-only blueprint snapshot."""
+    payload = bp.model_dump(mode="json")
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()

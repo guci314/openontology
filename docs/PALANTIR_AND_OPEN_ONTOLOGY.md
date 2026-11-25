@@ -92,7 +92,7 @@ OpenOntology 完整继承了 Palantir Foundry/AIP 的核心原理，并将其精
 | **多外设总线与写后失联保护** | Data Connection / External Writeback Recovery | `DeviceDriverRegistry`（`CROSS_DEVICE_WRITE_FORBIDDEN`）+ `SagaReconciler`（**Observe-Before-Retry** 先回读物理终态再提交/回滚） | [drivers.py](file:///Users/guci/work/open-ontology/open_ontology/drivers.py)、[reconciliation.py](file:///Users/guci/work/open-ontology/open_ontology/reconciliation.py) |
 | **写防线与因果账本** | No-CRUD Guardrail + Action Log | `ontology_write_gate` 触发器（SQLite / PG16 PL/pgSQL 同构 6 表）+ `ontology_action_runs` 追加式账本（仅 `COMMITTED / REVERTED / REJECTED`） | [schema.sql](file:///Users/guci/work/open-ontology/open_ontology/schema.sql)、[schema_pg.sql](file:///Users/guci/work/open-ontology/open_ontology/schema_pg.sql) |
 | **AI 工具、MCP 与渐进自治** | OSDK + AIP Agent + MCP + Autonomy Ramp + Evals | `export_llm_tools`、`AIPAgentExecutor`、`OntologyMCPServer`（stdio + Streamable HTTP `POST /mcp`）、`AutonomyRampController`（`SHADOW`/`COPILOT_ESCALATE`/`AUTO_UNDER_CEILING`）、`run_eval_suite` | [osdk.py](file:///Users/guci/work/open-ontology/open_ontology/osdk.py)、[mcp_server.py](file:///Users/guci/work/open-ontology/open_ontology/mcp_server.py)、[autonomy.py](file:///Users/guci/work/open-ontology/open_ontology/autonomy.py) |
-| **Design-Time 编译、单调覆层与外挂 MDM** | Schema Compiler / Entity Resolution | 零 `exec` 声明式投影（`export_spec_blueprint`）、单调 `apply_overlay_to_spec`（支持 `overlay.json + custom_edits.py`）、L0–L4 `CrosswalkTable` + `MDMSidecarPlugin`、`open_ontology.design check \| verify` | [dsl.py](file:///Users/guci/work/open-ontology/open_ontology/induction/dsl.py)、[design.py](file:///Users/guci/work/open-ontology/open_ontology/design.py)、[mdm_plugin.py](file:///Users/guci/work/open-ontology/open_ontology/mdm_plugin.py) |
+| **Code-First 单调覆层、只读蓝图与外挂 MDM** | Schema Compiler / Entity Resolution | 原生 Python 单调扩展（`OverlayBuilder`）、极薄只读蓝图投影（`export_spec_blueprint`）、L0–L4 `CrosswalkTable` + `MDMSidecarPlugin`、`open_ontology.design check \| verify` | [overlay.py](file:///Users/guci/work/open-ontology/open_ontology/overlay.py)、[blueprint.py](file:///Users/guci/work/open-ontology/open_ontology/blueprint.py)、[design.py](file:///Users/guci/work/open-ontology/open_ontology/design.py)、[mdm_plugin.py](file:///Users/guci/work/open-ontology/open_ontology/mdm_plugin.py) |
 | **动态世界模型推演（按需扩展）** | 多步 Scenario 推演 | `runtime.fork()` 纯内存反事实沙盘 + 显式扩展 `open_ontology.mcts`（`OntologyMCTSPlanner`）与 `open_ontology.mpc`（`ClosedLoopMPCController`） | [runtime.py](file:///Users/guci/work/open-ontology/open_ontology/runtime.py)、[mcts.py](file:///Users/guci/work/open-ontology/open_ontology/mcts.py)、[mpc.py](file:///Users/guci/work/open-ontology/open_ontology/mpc.py) |
 
 ---
@@ -123,7 +123,7 @@ OpenOntology 完整继承了 Palantir Foundry/AIP 的核心原理，并将其精
 * **确定性 AIP Eval**：[osdk.py](file:///Users/guci/work/open-ontology/open_ontology/osdk.py) 的 `run_eval_suite` 直接对比 Agent 产出的 `ObjectDiff` 与预期终局差集，无需引入不稳定的 “LLM-as-a-Judge”。
 
 ### 3.6 工程纪律固化为 8 道零例外自动化架构门禁（Gate 1 – Gate 8）
-* 仓库在 [test_architecture_boundaries.py](file:///Users/guci/work/open-ontology/tests/test_architecture_boundaries.py) 与 [test_docs_consistency.py](file:///Users/guci/work/open-ontology/tests/test_docs_consistency.py) 固化 **Gate 1 – Gate 8** 及文档防漂移门禁：Pure Runtime 严守 `10` 模块白名单与 `runtime.py <= 1,335` 行（现 `1,328` 行），对 Design-Time/生产壳/Workshop/`console_server`/MCTS/MPC 零耦合；M1/M2/厂商词双向零污染；SQLite 与 PG16 6 表纯同步无 M2 挂起态；**Gate 7** 锁死标准域模块仅依赖常识细腰、零横向互耦；**Gate 8** 永久锁定 `FunctionDef` / `EditFunctionDef` / `ActionDef` 动力学三分法正交隔离与声明式 DSL 反 xtUML 纯洁性。
+* 仓库在 [test_architecture_boundaries.py](file:///Users/guci/work/open-ontology/tests/test_architecture_boundaries.py) 与 [test_docs_consistency.py](file:///Users/guci/work/open-ontology/tests/test_docs_consistency.py) 固化 **Gate 1 – Gate 8** 及文档防漂移门禁：Pure Runtime 严守 `10` 模块白名单与 `runtime.py <= 1,335` 行（现 `1,328` 行），对 Design-Time/生产壳/Workshop/`console_server`/`overlay`/`blueprint`/MCTS/MPC 零耦合；M1/M2/厂商词双向零污染；SQLite 与 PG16 6 表纯同步无 M2 挂起态；**Gate 7** 锁死标准域模块仅依赖常识细腰、零横向互耦；**Gate 8** 永久锁定 Code-First 动力学三分法（原生 Python `EditFunctionDef` + `ActionDef`）、DOAL/Z3/M2.5 零回流，以及 `blueprint.py <= 550` 行只读投影与 `overlay.py <= 350` 行单调扩展边界。
 
 ---
 
@@ -148,12 +148,12 @@ OpenOntology 完整继承了 Palantir Foundry/AIP 的核心原理，并将其精
 * **不足**：当单个 `ObjectType` 实例规模达到数十万行时，缺乏 SQL 谓词下推（JSON 索引 / 生成列索引）、分页游标与多跳原生图查询优化，全量加载会成为读性能瓶颈。
 
 ### 4.5 单 Runtime 绑定单模型，历史实例数据在线 Schema 迁移工具链仍薄
-* **现状**：规范明确当前 `OntologyRuntime` 只绑定单个 `OntologySpec`；尽管设计期已具备声明式蓝图组合（`compose_blueprints`）、单调 `CustomerOverlay` 与快照字段重命名/默认值 `migrations`，线上大库存量实例的分布式零停机 Schema Backfill 编排器仍待加强。
+* **现状**：规范明确当前 `OntologyRuntime` 只绑定单个 `OntologySpec`；尽管设计期已具备原生 Python `OntologySpec(extends=...)` 组合、单调 `OverlayBuilder` 与快照字段重命名/默认值 `migrations`，线上大库存量实例的分布式零停机 Schema Backfill 编排器仍待加强。
 * **不足**：暂不支持单引擎内联邦挂载多个隔离 `OntologySpec`，复杂跨模型工作流仍需多 Runtime/工作空间或跨企常识信封协同。
 
-### 4.6 写门禁属于“同进程工程护栏”，复杂定制 Action 仍需 Python 宿主进程隔离
-* **现状**：`ontology_write_gate` 触发器防范的是同一连接内的误写（Accidental-CRUD Guardrail），而非隔离同进程恶意特权代码的操作系统级沙箱；虽然单调 Overlay 与标准规则已采用零 `exec` 安全谓词 AST（`dsl.py`），但复杂图灵完备 `ActionDef` 处理器与 `AutomationDef.condition` 仍为 Python 函数。
-* **不足**：高安全多租户运行不可信第三方定制动作代码时，仍需配合容器或独立子进程级隔离（例如类似对 AI-FDE 选手采用的只读目录权限 + 外部裁判模式）。
+### 4.6 写门禁属于“同进程工程护栏”，Code-First Python 扩展走 Git PR + CI 治理
+* **现状**：`ontology_write_gate` 触发器防范的是同一连接内的误写（Accidental-CRUD Guardrail），而非隔离同进程恶意特权代码的操作系统级沙箱；OpenOntology 明确定位为 **Code-First 本体开发框架**，所有领域规则、`EditFunctionDef`、`OverlayBuilder` 扩展与 `AutomationDef.condition` 均以原生 Python 编写并经 Git PR + CI 静态体检（`OverlayBuilder` 单调门禁 + `DifferentialFalsifier` + `pytest`）发布。
+* **不足**：若高安全多租户场景需要运行不可信第三方代码，仍需配合容器或独立子进程级 OS 隔离。
 
 ### 4.7 大规模商业 SaaS / CDC 流式连接器开箱即用生态仍有限
 * **现状**：虽然现行架构已补齐通用多外设总线 `DeviceDriverRegistry`、`DeclarativeSQLiteDriverBridge`、`design.py` 自动化探库验证以及 AI-FDE 自主反编译 Odoo 19 / 华夏 ERP（`jshERP`）/ BottleCRM 外部系统的闭环，另有 `camel-sync/` 示范对接。

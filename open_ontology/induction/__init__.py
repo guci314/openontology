@@ -1,123 +1,21 @@
-"""L4.5 / M2 外围支撑子包：神经符号归纳（LLM 溯因提议 + 符号沙箱证伪结晶）。
+"""External system scouting, entity resolution, and Popperian differential falsification (Pure M2).
 
-子模块划分：
-* ``dsl.py``        —— L1 零 ``eval/exec`` 声明式蓝图/补丁模型、安全 AST 解释器与编译器
-* ``phenomenon.py`` —— 外部现象画像与拓扑排序声明式映射投影器
-* ``friction.py``   —— M0 生产摩擦只读采集器与防噪聚类门禁
-* ``crucible.py``   —— 非拟人化五关确定性符号证伪熔炉（含 overlay/links 校验与全局复杂度上限）
-* ``governance.py`` —— 元自举 6 表治理本体（RBAC、乐观锁、版本栈多步回滚、哈希绑定）
-* ``agents.py``     —— 拟人化 ``OntologyBuilderAgent`` / ``OntologyEvolverAgent`` 容错 CEGIS 编排器
-* ``seed.py``       —— 可插拔领域种子本体论原语（``SeedOntology`` / ``seed_from_spec``）
-* ``utility.py``    —— 面向 Agent 的客观实用性评测器（$C_{\\text{agent}}$、反偷渡门禁、T1~T4 评分与 L1/L2 分诊）
+Retained Code-First assets for read-only discovery, entity resolution, and falsification:
+* ``phenomenon.py`` —— Read-only external database scouting & zero-exec ``AdapterMappingSpec`` projection
+* ``resolution.py`` —— Multi-source entity disambiguation & canonical ``CrosswalkTable``
+* ``falsifier.py``  —— Coverage-guided & red-team Popperian ``DifferentialFalsifier`` (OntologySpec-native)
 """
 
-from .agents import (
-    BUILDER_SYSTEM_PROMPT,
-    EVOLVER_SYSTEM_PROMPT,
-    L2_ARCHITECT_SYSTEM_PROMPT,
-    InductionCycleResult,
-    InductionRoundTrace,
-    OntologyBuilderAgent,
-    OntologyEvolverAgent,
-    OntologyL2ArchitectAgent,
-    build_builder_system_prompt,
-    build_evolver_system_prompt,
-    build_l2_architect_system_prompt,
-)
-from .backends import (
-    AbductionBackend,
-    AntigravityCLIAbductionBackend,
-    CallableAbductionBackend,
-    GeminiAbductionBackend,
-    OpenAICompatibleAbductionBackend,
-    OpenRouterAbductionBackend,
-)
-from .crucible import (
-    CrucibleContext,
-    CrucibleReport,
-    GateResult,
-    IncidentCounterexample,
-    ReplayEvent,
-    SymbolicCrucible,
-)
-from .decompiler import (
-    DecompilationCycleResult,
-    DriverDecompilerAgent,
-    build_decompiler_system_prompt,
-)
+from __future__ import annotations
+
 from .falsifier import (
     AdversarialProbe,
-    DecompileAndFalsifyResult,
     DifferentialFalsificationReport,
     DifferentialFalsifier,
     ExternalSandboxAdapter,
     FalsificationCase,
     FalsificationCounterexample,
     VerdictKind,
-    decompile_and_falsify_driver,
-)
-from .disambiguation import (
-    DisambiguationChoice,
-    DisambiguationOption,
-    GrayZoneAmbiguity,
-    StewardDisambiguationDecision,
-    compile_disambiguation_to_evolution_patch,
-    crystallize_disambiguated_patch,
-    default_disambiguation_options,
-)
-from .dsl import (
-    ALLOWED_EXPR_OPS,
-    ActionBlueprint,
-    ActionMutationSpec,
-    CustomerOverlaySpec,
-    DeclarativeBlueprint,
-    EvalActorSpec,
-    EvalExpectationSpec,
-    EvalSetupObjectSpec,
-    EvolutionPatch,
-    FieldMigrationSpec,
-    FieldSpec,
-    InvariantRuleSpec,
-    ObjectTypeBlueprint,
-    ProposedEvalCase,
-    RelationSpec,
-    ScopedViewBlueprint,
-    apply_adapter_mapping_patch,
-    apply_evolution_patch,
-    apply_overlay,
-    apply_overlay_to_spec,
-    blueprint_fingerprint,
-    compile_blueprint,
-    compose_blueprints,
-    count_ast_nodes,
-    dsl_schema_prompt_guide,
-    enforce_edit_function_contracts,
-    eval_predicate,
-    export_spec_blueprint,
-    expr_depth,
-    migrate_m0_snapshot,
-    register_rule_action,
-    register_rule_actions,
-    validate_predicate_ast,
-)
-from .friction import (
-    FrictionClusterSummary,
-    FrictionCollector,
-    FrictionEvidence,
-)
-from .governance import (
-    BUILDER_ACTOR,
-    CRUCIBLE_ACTOR,
-    EVOLVER_ACTOR,
-    STEWARD_ACTOR,
-    ActiveModelHead,
-    CrystallizedModelVersion,
-    FalsificationReport,
-    FrictionCluster,
-    GoldenEvalCase,
-    InductionGovernanceService,
-    ModelProposal,
-    build_induction_governance_spec,
 )
 from .phenomenon import (
     ActionExecutionBinding,
@@ -127,10 +25,9 @@ from .phenomenon import (
     ExternalFieldProfile,
     ExternalPhenomenonProfile,
     FieldTransformSpec,
-    RowFilterSpec,
+    merge_projected_phenomena,
     project_external_phenomenon,
     project_single_record,
-    merge_projected_phenomena,
     toposort_entity_mappings,
 )
 from .resolution import (
@@ -148,87 +45,21 @@ from .resolution import (
     inject_crosswalk_into_mapping,
     resolve_entities,
 )
-from .seed import (
-    SeedArchetypeHint,
-    SeedOntology,
-    seed_from_spec,
-)
-from .utility import (
-    AgentComplexityMetrics,
-    AntiSmugglingCheckResult,
-    AntiSmugglingProbeSpec,
-    AntiSmugglingViolation,
-    EvolutionRoutingPlan,
-    L1RepairCandidate,
-    L2EvolutionTicket,
-    RegimeComparisonSummary,
-    UtilityConstraints,
-    UtilityProbeOutcome,
-    UtilityScorecard,
-    UtilityWeights,
-    compare_scorecards,
-    evaluate_utility_scorecard,
-    is_strict_utility_improvement,
-    measure_agent_complexity,
-    measure_raw_external_complexity,
-    triage_utility_failures,
-    verify_anti_smuggling_parity,
-)
 
 __all__ = [
-    # Actors & RBAC roles
-    "BUILDER_ACTOR",
-    "EVOLVER_ACTOR",
-    "CRUCIBLE_ACTOR",
-    "STEWARD_ACTOR",
-    # L1 zero-exec declarative DSL
-    "ALLOWED_EXPR_OPS",
-    "FieldSpec",
-    "RelationSpec",
-    "ObjectTypeBlueprint",
-    "FieldMigrationSpec",
-    "InvariantRuleSpec",
-    "ActionMutationSpec",
-    "ActionBlueprint",
-    "ScopedViewBlueprint",
-    "DeclarativeBlueprint",
-    "EvalActorSpec",
-    "EvalExpectationSpec",
-    "EvalSetupObjectSpec",
-    "ProposedEvalCase",
-    "EvolutionPatch",
-    "CustomerOverlaySpec",
-    "blueprint_fingerprint",
-    "count_ast_nodes",
-    "expr_depth",
-    "validate_predicate_ast",
-    "eval_predicate",
-    "compose_blueprints",
-    "apply_overlay",
-    "apply_overlay_to_spec",
-    "apply_evolution_patch",
-    "apply_adapter_mapping_patch",
-    "migrate_m0_snapshot",
-    "compile_blueprint",
-    "export_spec_blueprint",
-    "enforce_edit_function_contracts",
-    "register_rule_action",
-    "register_rule_actions",
-    "dsl_schema_prompt_guide",
-    # External phenomenon & adapter mapping
+    # phenomenon
     "ExternalFieldProfile",
     "ExternalEntityProfile",
     "ExternalPhenomenonProfile",
-    "RowFilterSpec",
     "FieldTransformSpec",
     "EntityMappingSpec",
     "ActionExecutionBinding",
     "AdapterMappingSpec",
     "toposort_entity_mappings",
-    "project_external_phenomenon",
     "project_single_record",
+    "project_external_phenomenon",
     "merge_projected_phenomena",
-    # M2 4-tier entity resolution & crosswalk
+    # resolution
     "EntityResolutionSpec",
     "SourceRef",
     "SourceEntityBatch",
@@ -242,88 +73,12 @@ __all__ = [
     "apply_resolution_decisions",
     "build_resolution_task_intent",
     "inject_crosswalk_into_mapping",
-    # M0 friction collection
-    "FrictionEvidence",
-    "FrictionClusterSummary",
-    "FrictionCollector",
-    # Deterministic 5-gate crucible
-    "ReplayEvent",
-    "IncidentCounterexample",
-    "CrucibleContext",
-    "GateResult",
-    "CrucibleReport",
-    "SymbolicCrucible",
-    # M2 gray-zone human-in-the-loop disambiguation
-    "DisambiguationChoice",
-    "DisambiguationOption",
-    "GrayZoneAmbiguity",
-    "StewardDisambiguationDecision",
-    "default_disambiguation_options",
-    "compile_disambiguation_to_evolution_patch",
-    "crystallize_disambiguated_patch",
-    # Meta-bootstrapped governance ontology
-    "ActiveModelHead",
-    "FrictionCluster",
-    "ModelProposal",
-    "FalsificationReport",
-    "GoldenEvalCase",
-    "CrystallizedModelVersion",
-    "build_induction_governance_spec",
-    "InductionGovernanceService",
-    # Anthropomorphized Builder / Evolver agents
-    "BUILDER_SYSTEM_PROMPT",
-    "EVOLVER_SYSTEM_PROMPT",
-    "L2_ARCHITECT_SYSTEM_PROMPT",
-    "build_builder_system_prompt",
-    "build_evolver_system_prompt",
-    "build_l2_architect_system_prompt",
-    "AbductionBackend",
-    "AntigravityCLIAbductionBackend",
-    "CallableAbductionBackend",
-    "GeminiAbductionBackend",
-    "OpenAICompatibleAbductionBackend",
-    "OpenRouterAbductionBackend",
-    "InductionRoundTrace",
-    "InductionCycleResult",
-    "OntologyBuilderAgent",
-    "OntologyEvolverAgent",
-    "OntologyL2ArchitectAgent",
-    # Driver decompiler (fixed target ABI)
-    "DecompilationCycleResult",
-    "build_decompiler_system_prompt",
-    "DriverDecompilerAgent",
-    # Coverage-guided Popperian differential falsifier
+    # falsifier
     "VerdictKind",
     "ExternalSandboxAdapter",
     "AdversarialProbe",
     "FalsificationCase",
     "FalsificationCounterexample",
     "DifferentialFalsificationReport",
-    "DecompileAndFalsifyResult",
     "DifferentialFalsifier",
-    "decompile_and_falsify_driver",
-    # Pluggable domain seed ontology (inductive bias backbone)
-    "SeedArchetypeHint",
-    "SeedOntology",
-    "seed_from_spec",
-    # Agent-oriented objective utility evaluator & dual-loop failure router
-    "AgentComplexityMetrics",
-    "AntiSmugglingProbeSpec",
-    "AntiSmugglingViolation",
-    "AntiSmugglingCheckResult",
-    "UtilityProbeOutcome",
-    "UtilityWeights",
-    "UtilityConstraints",
-    "UtilityScorecard",
-    "L1RepairCandidate",
-    "L2EvolutionTicket",
-    "EvolutionRoutingPlan",
-    "RegimeComparisonSummary",
-    "measure_agent_complexity",
-    "measure_raw_external_complexity",
-    "verify_anti_smuggling_parity",
-    "evaluate_utility_scorecard",
-    "triage_utility_failures",
-    "compare_scorecards",
-    "is_strict_utility_improvement",
 ]

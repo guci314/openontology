@@ -22,22 +22,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from open_ontology import Actor, InvariantError, OntologyRuntime, OntologySpec
-from open_ontology.induction import (
-    CustomerOverlaySpec,
-    DeclarativeBlueprint,
-    FieldSpec,
-    apply_overlay,
-    apply_overlay_to_spec,
-    compile_blueprint,
-    compose_blueprints,
-    enforce_edit_function_contracts,
-)
+from open_ontology.blueprint import DeclarativeBlueprint, export_spec_blueprint
+from open_ontology.overlay import OverlayBuilder
 from open_ontology.spec import (
     EditFunctionDef,
     FunctionDef,
@@ -60,7 +52,6 @@ from open_ontology.org_authority import (
 )
 
 try:
-    from .business_ontology import BUSINESS_SEED_ONTOLOGY
     from .std_core_ontology import STD_ROLES, build_std_core_blueprint, spec as std_core_spec
     from .std_crm_ontology import build_std_crm_blueprint, spec as std_crm_spec
     from .std_h2r_ontology import build_std_h2r_blueprint, spec as std_h2r_spec
@@ -69,7 +60,6 @@ try:
     from .std_p2p_ontology import build_std_p2p_blueprint, spec as std_p2p_spec
     from .std_r2r_ontology import build_std_r2r_blueprint, spec as std_r2r_spec
 except ImportError:  # pragma: no cover - script execution fallback
-    from examples.business_ontology import BUSINESS_SEED_ONTOLOGY
     from examples.std_core_ontology import STD_ROLES, build_std_core_blueprint, spec as std_core_spec
     from examples.std_crm_ontology import build_std_crm_blueprint, spec as std_crm_spec
     from examples.std_h2r_ontology import build_std_h2r_blueprint, spec as std_h2r_spec
@@ -192,32 +182,21 @@ def normalize_org_scope_tag(raw_tag: str) -> str:
 def build_enterprise_standard_blueprint(
     *,
     domains: Sequence[str] | None = None,
-    overlays: Sequence[CustomerOverlaySpec | Mapping[str, Any]] = (),
+    overlays: Sequence[Callable[[OntologySpec], OntologySpec]] = (),
     model_id: str = "std_enterprise_world_model",
     version: str = "1.0.0",
 ) -> DeclarativeBlueprint:
-    """幂等菱形合并标准核心底座与选定领域蓝图，并按序只增不破叠加 ``CustomerOverlay``。"""
-    keys = normalize_domain_keys(domains)
-    sources: list[DeclarativeBlueprint] = [build_std_core_blueprint()]
-    for key in keys:
-        sources.append(_DOMAIN_BP_BUILDERS[key]())
-
-    composed = compose_blueprints(
-        sources,
+    """将标准核心底座与选定领域总装为只读声明式蓝图，并按序叠加原生 Python Overlay。"""
+    spec = build_enterprise_standard_spec(domains=domains)
+    for ov_fn in overlays:
+        spec = ov_fn(spec)
+    return export_spec_blueprint(
+        spec,
         model_id=model_id,
         version=version,
         seed_ontology_id="business_ontology",
         description="企业标准世界模型统一总装蓝图（常识细腰核心 + 选定企业闭环领域）。",
     )
-    effective = composed
-    for ov in overlays:
-        ov_spec = (
-            ov
-            if isinstance(ov, CustomerOverlaySpec)
-            else CustomerOverlaySpec.model_validate(dict(ov))
-        )
-        effective = apply_overlay(effective, ov_spec)
-    return effective
 
 
 def build_enterprise_standard_spec(
@@ -240,14 +219,13 @@ def build_enterprise_standard_spec(
             }
         }
     )
-    enforce_edit_function_contracts(unified)
     return unified
 
 
 def build_org_rls_enterprise_spec(
     *,
     domains: Sequence[str] | None = None,
-    overlays: Sequence[CustomerOverlaySpec | Mapping[str, Any]] = (),
+    overlays: Sequence[Callable[[OntologySpec], OntologySpec]] = (),
     rls_object_types: Sequence[str] = ("P2pPurchaseOrder", "WorkOrder", "O2cOrder"),
     model_id: str = "std_enterprise_org_rls_world",
     custom_edit_functions: Sequence[EditFunctionDef] | Mapping[str, EditFunctionDef] = (),
@@ -268,46 +246,47 @@ def build_org_rls_enterprise_spec(
         }
     )
 
-    normalized_overlays = [
-        ov if isinstance(ov, CustomerOverlaySpec) else CustomerOverlaySpec.model_validate(dict(ov))
-        for ov in overlays
-    ]
-    if normalized_overlays:
-        for idx, ov_spec in enumerate(normalized_overlays):
-            spec = apply_overlay_to_spec(
-                spec,
-                ov_spec,
-                seed_ontology=BUSINESS_SEED_ONTOLOGY,
-                custom_edit_functions=custom_edit_functions if idx == 0 else (),
-                custom_functions=custom_functions if idx == 0 else (),
-                custom_invariants=custom_invariants if idx == 0 else (),
-            )
-    elif custom_edit_functions or custom_functions or custom_invariants:
-        spec = apply_overlay_to_spec(
-            spec,
-            CustomerOverlaySpec(
-                overlay_id=f"{model_id}_custom_plugin_overlay",
-                base_model_id=model_id,
-            ),
-            seed_ontology=BUSINESS_SEED_ONTOLOGY,
-            custom_edit_functions=custom_edit_functions,
-            custom_functions=custom_functions,
-            custom_invariants=custom_invariants,
-        )
+    for ov_fn in overlays:
+        spec = ov_fn(spec)
+
+    if custom_edit_functions or custom_functions or custom_invariants:
+        ov_custom = OverlayBuilder(spec, overlay_id=f"{model_id}_custom_plugin", require_x_prefix=False)
+        ef_iter = custom_edit_functions.values() if isinstance(custom_edit_functions, Mapping) else custom_edit_functions
+        for ef in ef_iter:
+            ov_custom.add_edit_function(
+                ef.name,
+                params=ef.params,
+                description=ef.description,
+                touched_object_types=ef.touched_object_types,
+            )(ef.handler)
+        fn_iter = custom_functions.values() if isinstance(custom_functions, Mapping) else custom_functions
+        for fn in fn_iter:
+            ov_custom.add_function(fn.name, params=fn.params, description=fn.description)(fn.handler)
+        inv_iter = custom_invariants.values() if isinstance(custom_invariants, Mapping) else custom_invariants
+        for inv in inv_iter:
+            if isinstance(inv, TransitionInvariantDef):
+                ov_custom.transition_invariant(inv.name, code=inv.code or "TRANSITION_INVARIANT_VIOLATION", description=inv.description)(inv.handler)
+            else:
+                ov_custom.invariant(inv.name, code=inv.code or "INVARIANT_VIOLATION", description=inv.description)(inv.handler)
+        spec = ov_custom.build()
 
     eff_rls = [ot_name for ot_name in rls_object_types if ot_name in spec.object_types]
     if eff_rls:
-        spec = apply_overlay_to_spec(
-            spec,
-            CustomerOverlaySpec(
-                overlay_id=f"{model_id}_org_rls_overlay",
-                base_model_id=model_id,
-            ),
-            seed_ontology=BUSINESS_SEED_ONTOLOGY,
-            rls_object_types=eff_rls,
-            security_tag_field="org",
-        )
-    enforce_edit_function_contracts(spec)
+        ov_rls = OverlayBuilder(spec, overlay_id=f"{model_id}_org_rls_overlay", require_x_prefix=False)
+        for ot_name in eff_rls:
+            cur = ov_rls.get_object_type(ot_name)
+            if "org" not in cur.model_fields:
+                ov_rls.extend_object(
+                    ot_name,
+                    fields={"org": (str, "")},
+                    owned_fields=("org",),
+                    security_tag_fields=("org",),
+                    require_x_prefix=False,
+                )
+            else:
+                ov_rls.extend_object(ot_name, security_tag_fields=("org",), require_x_prefix=False)
+        spec = ov_rls.build()
+
     return spec
 
 

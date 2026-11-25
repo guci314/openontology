@@ -30,7 +30,7 @@ from open_ontology.console_server import (
     DemoActorProfile,
     WorkQueueBinding,
 )
-from open_ontology.induction import DeclarativeBlueprint, export_spec_blueprint
+from open_ontology.blueprint import DeclarativeBlueprint, export_spec_blueprint
 from open_ontology.overlay import OverlayBuilder
 from open_ontology.spec import EditFunctionDef, ObjectProperty
 
@@ -972,7 +972,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         handler=_apply_export_tax_rebate_claim,
         description="基于清关后出口报关单的离岸货值 × 退税率 × 汇率执行非线性浮点精度出口退税核定。",
         touched_object_types=("CustomsDeclaration", "ExportSalesOrder"),
-        modifies=("CustomsDeclaration.rebate_amount_cents", "CustomsDeclaration.rebate_claimed"),
     ),
     EditFunctionDef(
         name="batch_recall_defective_lot",
@@ -980,8 +979,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         handler=_batch_recall_defective_lot,
         description="按缺陷批次号跨生产工单、返工工单与发货单原子锁定隔离，并批量开立车间追踪协同工单。",
         touched_object_types=("WorkOrder", "ReworkWorkOrder", "O2cDelivery", "WorkCard"),
-        modifies=("WorkOrder.x_quarantined", "O2cDelivery.x_quarantined"),
-        creates=("WorkCard",),
     ),
     EditFunctionDef(
         name="explode_multilevel_substitute_bom",
@@ -989,7 +986,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         handler=_explode_multilevel_substitute_bom,
         description="多级 BOM 递归展算与主料短缺自动切换替代料配方（BFS 扣减可用库存并原子创建多级子工单）。",
         touched_object_types=("WorkOrder", "BomSpec", "TradeResource"),
-        creates=("WorkOrder",),
     ),
     EditFunctionDef(
         name="settle_annual_tiered_dealer_rebate",
@@ -1003,8 +999,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
             "ExportSalesOrder",
             "O2cInvoice",
         ),
-        modifies=("O2cInvoice.amount_residual", "O2cInvoice.payment_state"),
-        creates=("DealerRebateSettlement",),
     ),
     EditFunctionDef(
         name="allocate_container_shipping_cost",
@@ -1012,7 +1006,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         handler=_allocate_container_shipping_cost,
         description="按集装箱毛重比例跨多张拼箱出口订单精确分摊海运运费（尾差归口，分厘守恒）。",
         touched_object_types=("ExportSalesOrder",),
-        modifies=("ExportSalesOrder.x_allocated_freight_cents",),
     ),
 )
 

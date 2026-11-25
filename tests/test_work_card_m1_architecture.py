@@ -1,15 +1,12 @@
-"""Phase 1 Acceptance Tests: Unified M1 WorkCard Architecture & Pure Sync Governance.
+"""Phase 1 Acceptance Tests: Unified M1 WorkCard Architecture & Pure Sync Settlement.
 
-Covers all 4 Phase 1 verification groups:
+Covers:
 1. Phantom-read defense red test (live t1 re-computation catches newly inserted SupportCase
    even when target order & customer versions did not change; WorkCard stays non-COMPLETED);
-2. Segregation of Duties (SoD) red test (both Python M1 and compiled L1 declarative blueprints
-   forbid self-approval/self-rejection by the requester);
+2. Segregation of Duties (SoD) red test (forbids self-approval/self-rejection by the requester);
 3. Human & Department generalized Tool async lifecycle (OPEN -> IN_PROGRESS / SLA_BREACHED ->
    COMPLETED, duplicate active card prevention, cross-object WorkCard blocking cancel_order);
-4. Pure synchronous InductionGovernanceService verification (zero post_approval / approval_rule /
-   PENDING_APPROVAL in governance.py source or ontology_action_runs, full SoD + reject +
-   concurrent STALE_BASE_VERSION + rollback).
+4. Privilege escalation guard on complete_work_card / settle_work_card.
 """
 
 from __future__ import annotations
@@ -21,14 +18,9 @@ import pytest
 from pydantic import BaseModel
 
 from examples.business_ontology import (
-    BUSINESS_SEED_ONTOLOGY,
     MasterEntity,
     ProcessDocument,
     WorkCard,
-    build_no_active_work_card_precondition,
-    build_work_card_action_blueprints,
-    build_work_card_invariant_blueprints,
-    build_work_card_object_blueprint,
     register_work_card_primitives,
     settle_work_card,
     spec as business_spec,
@@ -43,17 +35,6 @@ from open_ontology import (
     PermissionDeniedError,
     SourceBridge,
 )
-from open_ontology.induction import (
-    BUILDER_ACTOR,
-    CRUCIBLE_ACTOR,
-    DeclarativeBlueprint,
-    EVOLVER_ACTOR,
-    InductionGovernanceService,
-    STEWARD_ACTOR,
-    blueprint_fingerprint,
-    compile_blueprint,
-)
-from open_ontology.induction.dsl import ActionBlueprint, FieldSpec, InvariantRuleSpec, ObjectTypeBlueprint
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -487,109 +468,6 @@ def test_sod_blocks_self_approval_and_declarative_blueprint_parity() -> None:
     finally:
         rt.close()
 
-    # Parity check: Declarative blueprint helpers compiled via SeedOntology enforce same SoD, dedup & blocking
-    dec_bp = DeclarativeBlueprint(
-        model_id="declarative_work_card_parity",
-        version="1.0.0",
-        seed_ontology_id="business_ontology",
-        object_types=[
-            ObjectTypeBlueprint(
-                name="Ticket",
-                archetype="ProcessDocument",
-                primary_key="ticket_id",
-                owned=True,
-                status_field="status",
-                initial_statuses=["open"],
-                transitions={"open": ["cancelled"], "cancelled": []},
-                fields=[
-                    FieldSpec(name="ticket_id", field_type="str", primary_key=True, required=True),
-                    FieldSpec(name="status", field_type="str", default="open"),
-                ],
-            ),
-            ObjectTypeBlueprint.model_validate(build_work_card_object_blueprint()),
-        ],
-        invariants=[InvariantRuleSpec.model_validate(x) for x in build_work_card_invariant_blueprints()],
-        actions=[
-            ActionBlueprint(
-                name="cancel_ticket",
-                allowed_roles=["ai_agent", "steward"],
-                affects_source=False,
-                params=[FieldSpec(name="ticket_id", field_type="str", required=True)],
-                preconditions=[
-                    InvariantRuleSpec.model_validate(
-                        build_no_active_work_card_precondition(target_object_type="Ticket", id_param="ticket_id")
-                    )
-                ],
-                mutations=[
-                    {
-                        "op": "modify",
-                        "object_type": "Ticket",
-                        "id_param": "ticket_id",
-                        "set_fields": {"status": {"lit": "cancelled"}},
-                    }
-                ],
-            ),
-            *[ActionBlueprint.model_validate(a) for a in build_work_card_action_blueprints()],
-        ],
-    )
-    dec_spec = compile_blueprint(dec_bp, seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    dec_rt = OntologyRuntime(dec_spec, db_path=":memory:")
-    try:
-        TicketCls = dec_spec.get_object_type("Ticket")
-        WcCls = dec_spec.get_object_type("WorkCard")
-        dec_rt.put_object(TicketCls(ticket_id="TK-1", status="open"))
-        dec_rt.submit_action(
-            "DEC-OPEN-1",
-            "open_work_card",
-            {
-                "card_id": "WC-DEC-1",
-                "card_kind": "HUMAN_TASK",
-                "target_object_type": "Ticket",
-                "target_object_id": "TK-1",
-                "requested_action": "verify_docs",
-                "assignee_role": "steward",
-            },
-            STEWARD_1,
-        )
-        # Duplicate active declarative WorkCard rejected
-        with pytest.raises(InvariantError) as dec_dup:
-            dec_rt.submit_action(
-                "DEC-OPEN-DUP",
-                "open_work_card",
-                {
-                    "card_id": "WC-DEC-2",
-                    "card_kind": "HUMAN_TASK",
-                    "target_object_type": "Ticket",
-                    "target_object_id": "TK-1",
-                    "requested_action": "verify_docs",
-                    "assignee_role": "steward",
-                },
-                AI_OPS,
-            )
-        assert dec_dup.value.code == "DUPLICATE_ACTIVE_WORK_CARD"
-
-        # Active WorkCard blocks cancel_ticket via build_no_active_work_card_precondition
-        with pytest.raises(InvariantError) as dec_blk:
-            dec_rt.submit_action("DEC-CANCEL-BLK", "cancel_ticket", {"ticket_id": "TK-1"}, AI_OPS)
-        assert dec_blk.value.code == "ACTIVE_WORK_CARD_BLOCKS_ACTION"
-
-        # Self-approval blocked in declarative blueprint
-        with pytest.raises(InvariantError) as dec_sod:
-            dec_rt.submit_action("DEC-SELF", "complete_work_card", {"card_id": "WC-DEC-1"}, STEWARD_1)
-        assert dec_sod.value.code == "SOD_SELF_APPROVAL_FORBIDDEN"
-
-        dec_rt.submit_action(
-            "DEC-OK",
-            "complete_work_card",
-            {"card_id": "WC-DEC-1", "resolution_note": "verified"},
-            STEWARD_2,
-        )
-        assert dec_rt.get_object(WcCls, "WC-DEC-1", STEWARD_2).status == "COMPLETED"
-        dec_rt.submit_action("DEC-CANCEL-OK", "cancel_ticket", {"ticket_id": "TK-1"}, AI_OPS)
-        assert dec_rt.get_object(TicketCls, "TK-1", AI_OPS).status == "cancelled"
-    finally:
-        dec_rt.close()
-
 
 # ---------------------------------------------------------------------------
 # 3. Human + Dept Generalized Tool Lifecycle & Cross-Object Invariants
@@ -719,145 +597,6 @@ def test_human_and_dept_work_card_lifecycle_and_cross_object_invariants() -> Non
         assert rt.get_object(WorkCard, "WC-DEPT-2", AI_OPS).status == "CANCELLED"
     finally:
         rt.close()
-
-
-# ---------------------------------------------------------------------------
-# 4. Meta-Governance Pure Synchronous Verification
-# ---------------------------------------------------------------------------
-def test_governance_pure_sync_zero_pending_approval_and_source_clean() -> None:
-    """governance.py must have zero post_approval/PENDING_APPROVAL/approval_rule and zero pending runs."""
-    gov_src = (REPO_ROOT / "open_ontology" / "induction" / "governance.py").read_text(encoding="utf-8")
-    assert "post_approval" not in gov_src
-    assert "PENDING_APPROVAL" not in gov_src
-    assert "approval_rule" not in gov_src
-
-    bp_v1 = DeclarativeBlueprint(
-        model_id="sync_gov_test",
-        version="1.0.0",
-        object_types=[
-            ObjectTypeBlueprint(
-                name="Item",
-                primary_key="item_id",
-                fields=[FieldSpec(name="item_id", field_type="str", primary_key=True, required=True)],
-            )
-        ],
-    )
-    bp_v11_a = bp_v1.model_copy(update={"version": "1.1.0"})
-    bp_v11_b = bp_v1.model_copy(update={"version": "1.1.1"})
-
-    with InductionGovernanceService(db_path=":memory:") as gov:
-        # 1) Propose + Verify Genesis v1.0.0
-        gov.runtime.submit_action(
-            "PROP-G",
-            "propose_genesis_model",
-            {
-                "proposal_id": "PG-1",
-                "model_id": "sync_gov_test",
-                "target_version": "1.0.0",
-                "blueprint_json": bp_v1.model_dump_json(),
-            },
-            BUILDER_ACTOR,
-        )
-        gov.runtime.submit_action(
-            "RPT-G",
-            "record_falsification_report",
-            {
-                "report_id": "RG-1",
-                "proposal_id": "PG-1",
-                "passed": True,
-                "blueprint_hash": blueprint_fingerprint(bp_v1),
-                "report_json": '{"passed": true}',
-            },
-            CRUCIBLE_ACTOR,
-        )
-        gov.request_crystallization("PG-1", BUILDER_ACTOR, run_id="REQ-PG-1")
-        assert [p.proposal_id for p in gov.list_pending_crystallizations("sync_gov_test")] == ["PG-1"]
-
-        with pytest.raises(PermissionDeniedError):
-            gov.approve_crystallization("PG-1", BUILDER_ACTOR)
-        with pytest.raises(PermissionDeniedError):
-            gov.reject_crystallization("PG-1", EVOLVER_ACTOR)
-
-        app = gov.approve_crystallization("PG-1", STEWARD_ACTOR)
-        assert app["status"] == "COMMITTED"
-        assert gov.get_active_blueprint("sync_gov_test").version == "1.0.0"
-
-        # 2) SoD on governance + reject path
-        gov.runtime.submit_action(
-            "PROP-E-REJ",
-            "propose_evolution_patch",
-            {
-                "proposal_id": "PE-REJ",
-                "model_id": "sync_gov_test",
-                "base_version": "1.0.0",
-                "target_version": "1.0.9",
-                "blueprint_json": bp_v1.model_copy(update={"version": "1.0.9"}).model_dump_json(),
-                "patch_json": "{}",
-            },
-            EVOLVER_ACTOR,
-        )
-        gov.runtime.submit_action(
-            "RPT-E-REJ",
-            "record_falsification_report",
-            {
-                "report_id": "RE-REJ",
-                "proposal_id": "PE-REJ",
-                "passed": True,
-                "report_json": '{"passed": true}',
-            },
-            CRUCIBLE_ACTOR,
-        )
-        gov.request_crystallization("PE-REJ", STEWARD_2)
-        with pytest.raises(InvariantError) as exc_gov_sod:
-            gov.approve_crystallization("PE-REJ", STEWARD_2)
-        assert exc_gov_sod.value.code == "SOD_SELF_APPROVAL_FORBIDDEN"
-
-        rej = gov.reject_crystallization("PE-REJ", STEWARD_ACTOR, reason="policy hold")
-        assert rej["status"] == "COMMITTED"
-        pe_rej_obj = next(p for p in gov.list_proposals("sync_gov_test") if p.proposal_id == "PE-REJ")
-        assert pe_rej_obj.status == "REJECTED"
-        assert pe_rej_obj.rejection_reason == "policy hold"
-
-        # 3) Concurrent evolution proposals -> approve first -> second blocked at t1 by STALE_BASE_VERSION -> rollback
-        for pid, bp in (("PE-A", bp_v11_a), ("PE-B", bp_v11_b)):
-            gov.runtime.submit_action(
-                f"P-{pid}",
-                "propose_evolution_patch",
-                {
-                    "proposal_id": pid,
-                    "model_id": "sync_gov_test",
-                    "base_version": "1.0.0",
-                    "target_version": bp.version,
-                    "blueprint_json": bp.model_dump_json(),
-                    "patch_json": "{}",
-                },
-                EVOLVER_ACTOR,
-            )
-            gov.runtime.submit_action(
-                f"R-{pid}",
-                "record_falsification_report",
-                {
-                    "report_id": f"RPT-{pid}",
-                    "proposal_id": pid,
-                    "passed": True,
-                    "blueprint_hash": blueprint_fingerprint(bp),
-                    "report_json": '{"passed": true}',
-                },
-                CRUCIBLE_ACTOR,
-            )
-            gov.request_crystallization(pid, EVOLVER_ACTOR)
-
-        gov.approve_crystallization("PE-A", STEWARD_ACTOR)
-        assert gov.get_active_blueprint("sync_gov_test").version == "1.1.0"
-
-        with pytest.raises(InvariantError) as exc_stale:
-            gov.approve_crystallization("PE-B", STEWARD_ACTOR)
-        assert exc_stale.value.code == "STALE_BASE_VERSION"
-
-        gov.rollback_crystallization("PE-A", steward=STEWARD_ACTOR)
-        assert gov.get_active_blueprint("sync_gov_test").version == "1.0.0"
-
-        assert all(r["status"] in {"COMMITTED", "REJECTED", "REVERTED"} for r in gov.runtime.list_action_runs())
 
 
 def test_complete_work_card_blocks_privilege_escalation_on_target_action() -> None:

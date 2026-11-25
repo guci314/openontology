@@ -7,7 +7,7 @@ import re
 import urllib.request
 from typing import Any, Mapping
 
-from open_ontology.induction.dsl import AdapterMappingSpec
+from open_ontology.induction.phenomenon import AdapterMappingSpec
 from open_ontology.settlement import SourceBridge
 
 _QC_TAG_RE = re.compile(r"O2O_QC:([A-Za-z0-9+/=]+)")

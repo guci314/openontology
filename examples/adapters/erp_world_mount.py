@@ -23,13 +23,10 @@ from pydantic import create_model
 from examples.std_enterprise_world_model import (
     build_enterprise_standard_spec,
 )
+from open_ontology.blueprint import DeclarativeBlueprint, export_spec_blueprint
 from open_ontology.design import _load_thin_driver_factory
 from open_ontology.drivers import DeviceDriverRegistry, MountedDevice
-from open_ontology.induction import (
-    AdapterMappingSpec,
-    DeclarativeBlueprint,
-    export_spec_blueprint,
-)
+from open_ontology.induction.phenomenon import AdapterMappingSpec
 from open_ontology.runtime import OntologyRuntime
 from open_ontology.settlement import SourceBridge, call_observe
 from open_ontology.spec import Actor, OntologySpec

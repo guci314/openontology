@@ -4,7 +4,18 @@
 
 ---
 
-## 最新执行检查点（2026-11-23 · 里程碑 WO-26 ~ WO-28 动力学三分法、单一源码与可选 Z3 形式化核验器）
+## 最新执行检查点（2026-11-25 · 全面转向 Code-First 本体开发框架 · DOAL / Z3 / M2.5 退役 PR 1–4 收官）
+
+* **产品定位与历史锚点**：产品定型为 **「代码优先（Code-First）的本体开发框架」**（原生 Python 建模与扩展 + Git PR/CI 治理，退役 Web 端零 `exec` JSON 规则热执行与自造形式化元语言）；完整退役前历史锚点已打本地标签 `archive/pre-doal-retirement`（指向 `f5806d0`），全程仅做干净正向提交与 `git revert`。
+* **四步正向提交核心交付（PR 1 → PR 4）**：
+  1. **PR 1（`cab85b0`）**：正向回退 `WO-38` (`f5806d0`) 与 `WO-37` (`5b7bff1`)，移除 `contract_gate.py` 与 M2.5 `plan_*` 拆壳，堵死 Class A 财务/审批绕过漏洞，恢复干净 `@spec.edit_function`。
+  2. **PR 2（`84f6548`）**：彻底删除 `prover.py`（5,369 行）与 `z3-solver` 依赖，归档 `docs/DOAL_SPEC.md` → `docs/plans/archive/DOAL_SPEC_RETIRED.md`；控制台 `/api/blueprint/prove` 切换为轻量确定性 `/api/blueprint/static-check` + `StaticHealthPanel.tsx` 与只读 Code-First M1 副驾。
+  3. **PR 3（`9215c06`）**：新增 `open_ontology/overlay.py`（`OverlayBuilder`，338 行 `<= 350` 预算，冻结基座、`x_` 客户字段前缀防升级撞名、LSP/基数/FSM 收窄与 BFS 活性校验、只追加不变量与前置守卫）；迁移 `examples/medauto_export_extension.py` 与双 ERP 适配扩展（`examples/adapters/{odoo19,jsherp}/overlay.py`）至原生 Python；新增 `tests/test_python_monotonic_overlay.py`。
+  4. **PR 4**：抽出极薄只读 `open_ontology/blueprint.py`（346 行 `<= 550` 预算，零表达式求值、零执行编译）；解耦 `open_ontology/induction/falsifier.py` 直连 `OntologySpec`（统一走 `:memory:` 4 步黑盒 BFS）；删除 `open_ontology/induction/dsl.py` 及旧 JSON 自动演化壳/基准；更新 **Gate 1–8** 锁定动力学三分法、`z3`/`prover`/`contract_gate`/`dsl` 零残留及 `blueprint.py`/`overlay.py`/`runtime.py` 体积上限（`open_ontology/runtime.py` 保持 **1,328 行** `<= 1,335` 预算）。
+
+---
+
+## 历史执行检查点（2026-11-23 · 里程碑 WO-26 ~ WO-28 归档）
 
 * **演进脉络**：在 `ec29958` 之上完成 `WO-26`（`console_server.py` + `web/` 现代四视角指挥台）、`WO-27A`（`4709857`：动力学三分法 `FunctionDef` / `EditFunctionDef` / `ActionDef`、彻底退役旧动作装饰器、`apply_overlay_to_spec` 与 **Gate 8**）、`WO-27B`（`184ee3b`：单一源码标准领域蓝图投影 `export_spec_blueprint`、定制插件与零补丁世界模型），以及 **`WO-28`**（可选 `z3-solver` SMT 形式化核验器 `open_ontology/induction/prover.py` + `python -m open_ontology.design prove` + 多部门规则冲突量化基准 [wo28_enterprise_rule_prover_benchmark.py](file:///Users/guci/work/open-ontology/examples/wo28_enterprise_rule_prover_benchmark.py)）。
 * **WO-27A / WO-27B / WO-28 核心交付**：
@@ -119,9 +130,11 @@
   * **`open_ontology/reconciliation.py`（339 行）**：`SagaReconciler` 写后超时失联 Observe-Before-Retry 幂等对账。
   * **`open_ontology/postgres_backend.py`（608 行） + `open_ontology/schema_pg.sql`（155 行）**：PostgreSQL 16 跨 schema 同构 6 表持久底座，PL/pgSQL 物理写门禁 + 追加防删触发器 + 跨进程并发 OCC（容器 `docker/postgres/`）。
   * **`open_ontology/mdm_plugin.py`（353 行）**：`MDMSidecarPlugin` 零内核污染跨系统增量 L0–L4 主数据协调插件。
-* **Design-Time 编译与波普尔证伪工具链（对 Runtime 零例外物理不可见）**：
+* **Code-First 单调扩展、只读蓝图与 Design-Time 证伪工具链（对 Runtime 零例外物理不可见）**：
+  * **`open_ontology/overlay.py`（338 行 `<= 350`）**：`OverlayBuilder` 原生 Python 单调扩展构建器（冻结基座、`x_` 字段前缀防升级撞名、LSP/基数/FSM 收窄、只追加不变量与前置守卫）；
+  * **`open_ontology/blueprint.py`（346 行 `<= 550`）**：纯只读 JSON 蓝图投影 `export_spec_blueprint` / `blueprint_fingerprint`（零表达式求值、零执行编译）；
   * **`open_ontology/design.py`**：`python -m open_ontology.design check | verify` 确定性命令行裁判，含只读 `?mode=ro` SQLite 画像探测、`DeclarativeSQLiteDriverBridge` 及隔离沙箱复验；
-  * **`open_ontology/induction/`**（`dsl.py`、`resolution.py`、`phenomenon.py`、`crucible.py`、`falsifier.py`、`decompiler.py` 等）：单一源码投影 `export_spec_blueprint`、直接面向 `OntologySpec` 的只增不破叠加 `apply_overlay_to_spec`（支持 `overlay.json + custom_edits.py` 客户 `EditFunctionDef` / `FunctionDef` / `InvariantDef` 插件）、`L0–L4 CrosswalkTable`、五关 `SymbolicCrucible`、覆盖率驱动 `DifferentialFalsifier`；
+  * **`open_ontology/induction/`**（`phenomenon.py`、`resolution.py`、`falsifier.py`）：外部探库、`L0–L4 CrosswalkTable` 实体对齐、直连 `OntologySpec` 的覆盖率驱动 `DifferentialFalsifier`；
   * **`skills/openontology-fde/SKILL.md`**：隔离只读工作区 AI-FDE（`agy` / `opencode` CLI）反编译工程规程。
 * **显式按需导入扩展模块**：
   * **`open_ontology/console_server.py`（`WO-26`）**：现代四视角指挥台 API/交互壳层，服务化驱动 `web/`（Model / Runtime / World / Device、沙盘预演冲正与 H2R/RLS 隔离演示）；
@@ -166,7 +179,7 @@
 
 ## 3. 架构与工程纪律红线（不可违背）
 
-1. **Pure Runtime 与 M2 纯洁性铁笼（Gate 1–8）**：`open_ontology/runtime.py <= 1,335` 行（现 `1,328` 行），`import open_ontology` 严格收口至 10 模块白名单，零 `__getattr__` 后门；Gate 6 禁止加载任何设计期/生产壳/`psycopg`/UI/`console_server`/规划扩展；Gate 7 禁止 `examples/std_*_ontology.py` 横向交叉导入；Gate 8 锁死动力学三分法（`FunctionDef` / `EditFunctionDef` / `ActionDef`）正交隔离与声明式 DSL 反 xtUML 纯洁性；`ui_display.json`、`workshop.py`/`workshop_ui.py` 严禁业务词汇或私有字段泄漏。
+1. **Pure Runtime 与 M2 纯洁性铁笼（Gate 1–8）**：`open_ontology/runtime.py <= 1,335` 行（现 `1,328` 行），`import open_ontology` 严格收口至 10 模块白名单，零 `__getattr__` 后门；Gate 6 禁止加载任何设计期/`overlay`/`blueprint`/生产壳/`psycopg`/UI/`console_server`/规划扩展；Gate 7 禁止 `examples/std_*_ontology.py` 横向交叉导入；Gate 8 锁死 Code-First 动力学三分法（`FunctionDef` / `EditFunctionDef` / `ActionDef`）、DOAL/Z3/M2.5 零残留与 `blueprint.py <= 550` / `overlay.py <= 350` 行预算；`ui_display.json`、`workshop.py`/`workshop_ui.py` 严禁业务词汇或私有字段泄漏。
 2. **Design-Time 选手/裁判物理隔离**：外部 AI-FDE（`agy` CLI）严禁修改只读输入、样本源文件（如 `vendor_crm/bottlecrm.sqlite3`）或裁判脚本，产物一律经过 `open_ontology.design check | verify` 证伪并满足覆盖率阈值后方可签发。
 3. **双模型协同与证据原则**：主控架构师只做顶层建模、计划设计与独立审计；执行侧遵循实证输出，文档与 `_state.md` 严禁遗留已退役架构符号与过期基线数字。
 

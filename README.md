@@ -13,10 +13,10 @@
 
 > 交互式架构图（浏览器可交互查看视图、图例与源码行号定位）：[docs/assets/openontology-architecture.html](docs/assets/openontology-architecture.html) ｜ 源 JSON：[docs/assets/openontology-architecture.json](docs/assets/openontology-architecture.json)
 
-> **实施状态（`WO-01 ~ WO-27B` 持续演进）**：系统已定型为 **“10 模块 Java 式 Pure Runtime 微内核 + 零耦合适配/安全/持久化/指挥台生产运行壳 + `javac` 式 Design-Time CLI + 外部 CLI AI-FDE”**，并已完成双异构开源 ERP 与国产模型全栈联调实证：
-> * **Pure Runtime 10 模块 JVM 核**：`import open_ontology` 严格仅加载 **10 个纯运行时模块**；`open_ontology/runtime.py` **1,328 行**（硬预算 `<= 1,335`）；`open_ontology/__init__.py` 零 `__getattr__` 后门；`tests/test_architecture_boundaries.py` **Gate 1–8** 铁笼锁死（其中 **Gate 5** 双守卫 `schema.sql` + `schema_pg.sql` 6 表纯同步无 M2 挂起态，**Gate 6** 禁加载 `design/induction/workshop/console_server/mcts/mpc` 及外围扩展壳/`psycopg`，**Gate 7** 锁死 `std_*` 标准域常识细腰零横向交叉导入，**Gate 8** 永久锁定 `FunctionDef` / `EditFunctionDef` / `ActionDef` 动力学三分法正交隔离与声明式 DSL 反 xtUML 纯洁性）。
-> * **现代四视角交互指挥台（`open_ontology/console_server.py` · `WO-26`）**：服务化驱动 `web/` 提供 Model / Runtime / World / Device 四视角、沙盘预演与冲正、WorkCard 工单流转及 H2R/RLS 隔离演示。
-> * **单一源码标准本体与单调定制插件（`WO-27A` / `WO-27B`）**：7 大 `examples/std_*_ontology.py`（核心/CRM/O2C/P2P/P2M/R2R/H2R）以 Python `OntologySpec`（`@spec.edit_function` + `spec.declare_action`）为唯一源码，经 `export_spec_blueprint` 单向投影 JSON 蓝图，并经 `apply_overlay_to_spec` 无损叠加 `overlay.json + custom_edits.py` 客户定制 `EditFunctionDef` / `FunctionDef` / `InvariantDef` 插件。
+> **实施状态（Code-First 本体开发框架 · DOAL/Z3/M2.5 退役收官）**：系统已收敛为 **“10 模块 Java 式 Pure Runtime 微内核 + 原生 Python 单调扩展 `OverlayBuilder` + 极薄只读 `blueprint.py` + 零耦合适配/安全/持久化/指挥台生产运行壳 + `javac` 式 Design-Time CLI”**（代码优先建模，走 Git PR + CI 测试治理，不维护自造 JSON 规则编程语言）：
+> * **Pure Runtime 10 模块 JVM 核**：`import open_ontology` 严格仅加载 **10 个纯运行时模块**；`open_ontology/runtime.py` **1,328 行**（硬预算 `<= 1,335`）；`open_ontology/__init__.py` 零 `__getattr__` 后门；`tests/test_architecture_boundaries.py` **Gate 1–8** 铁笼锁死（其中 **Gate 5** 双守卫 `schema.sql` + `schema_pg.sql` 6 表纯同步无 M2 挂起态，**Gate 6** 禁加载 `design/induction/overlay/blueprint/workshop/console_server/mcts/mpc` 及外围扩展壳/`psycopg`，**Gate 7** 锁死 `std_*` 标准域常识细腰零横向交叉导入，**Gate 8** 永久锁定 `FunctionDef` / `EditFunctionDef` / `ActionDef` 动力学三分法、禁止旧动作装饰器及已退役 DOAL/Z3/M2.5 模块回流，以及 `blueprint.py <= 550` 行纯只读投影与 `overlay.py <= 350` 行单调扩展上限）。
+> * **现代 Pure L1 交互指挥台（`open_ontology/console_server.py` + `web/`）**：提供只读 M1 蓝图浏览与确定性静态健康体检（`/api/blueprint/static-check`）、M0/M1 双路由沙盘预演与冲正、`WorkCard` 工单流转、H2R/RLS 隔离演示及 Code-First AI 编程副驾。
+> * **Code-First 标准本体与单调 Python 扩展（`open_ontology/overlay.py` + `open_ontology/blueprint.py`）**：7 大 `examples/std_*_ontology.py`（核心/CRM/O2C/P2P/P2M/R2R/H2R）、`examples/medauto_export_extension.py` 与双 ERP 适配扩展（`examples/adapters/{odoo19,jsherp}/overlay.py`）全部以原生 Python `OntologySpec`（`@spec.edit_function` + `spec.declare_action`）与 `OverlayBuilder`（冻结基座、`x_` 客户字段前缀、LSP/基数/FSM 收紧、只追加不变量与前置守卫）编写，经 `export_spec_blueprint` 投影只读 JSON 蓝图。
 > * **标准 MCP Server 生产运行壳（`open_ontology/mcp_server.py`）**：纯 Python stdlib 实现 JSON-RPC 2.0，同时支持 **stdio** 与 **Streamable HTTP (`POST /mcp`)**，服务端钉死 `Actor` 与 `ScopedView` 身份权限契约，安全接入 Hermes / 各类 MCP 客户端。
 > * **生产安全双壳（`autonomy.py` & `reconciliation.py`）**：`AutonomyRampController` 提供 **`SHADOW` / `COPILOT_ESCALATE` / `AUTO_UNDER_CEILING`** 三级自治度影子爬坡与追加式账本；`SagaReconciler` 落地网络写后超时失联 **Observe-Before-Retry**（先只读回读物理终态再裁决提交/回滚/人工兜底），彻底杜绝盲重试重复下账。
 > * **真实 PostgreSQL 16 生产底座（`open_ontology/postgres_backend.py` + `open_ontology/schema_pg.sql` + `docker/postgres/`）**：PL/pgSQL 跨 schema 物理写门禁触发器、追加式审计防删、跨连接/跨进程并发 OCC，且保留 `fork()` 零锁纯 `:memory:` 反事实推演沙盘。
@@ -88,8 +88,9 @@ Python Ontology HTTP Server  +  Java quarkus-run.jar  +  erp_north / erp_south
 | 生产壳：自治爬坡与 Saga 对账 | `open_ontology/autonomy.py`、`reconciliation.py` | `AutonomyRampController`（`SHADOW` / `COPILOT_ESCALATE` / `AUTO_UNDER_CEILING`）+ `SagaReconciler` 写后失联先回读恢复 |
 | 生产壳：PostgreSQL 16 底座 | `open_ontology/postgres_backend.py`、`schema_pg.sql` | 跨 schema 同构 6 表、PL/pgSQL 物理写门禁触发器与跨进程 OCC（`open_postgres_runtime`），容器配置见 `docker/postgres/` |
 | 生产壳：外挂 MDM Sidecar | `open_ontology/mdm_plugin.py` | `MDMSidecarPlugin`：零内核污染 L0–L4 `CrosswalkTable` 增量对账、热刷新与幂等 `WorkCard` 分派 |
-| Design-Time 裁判 CLI | `open_ontology/design.py` | `python -m open_ontology.design check \| verify`：`javac` 式静态编译对齐 + 只读 `?mode=ro` 探测 + `JUnit` 沙箱证伪 |
-| Design-Time 归纳与解析 | `open_ontology/induction/` | `export_spec_blueprint` 单向投影、`apply_overlay_to_spec`（支持 `overlay.json + custom_edits.py`）、L0–L4 `CrosswalkTable`、`SymbolicCrucible`、`DifferentialFalsifier` |
+| Design-Time 裁判 CLI | `open_ontology/design.py` | `python -m open_ontology.design check \| verify`：`javac` 式静态编译对齐 + 只读 `?mode=ro` SQLite 探测 + 沙箱差分证伪 |
+| Code-First 单调扩展与只读蓝图 | `open_ontology/overlay.py`、`blueprint.py` | `OverlayBuilder`（<= 350 行原生 Python 单调覆层）+ `export_spec_blueprint`（<= 550 行纯只读 JSON 蓝图投影） |
+| Design-Time 探库、对齐与证伪 | `open_ontology/induction/` | `phenomenon.py`（外部探库）、`resolution.py`（L0–L4 `CrosswalkTable`）、`falsifier.py`（直连 `OntologySpec` + `:memory:` 4 步黑盒 BFS 波普尔差分证伪） |
 | 显式扩展：规划器 | `open_ontology/mcts.py`、`mpc.py` | 按需导入 `OntologyMCTSPlanner`（纯内存 `fork()` 树搜索）与无状态 `ClosedLoopMPCController` |
 | 显式扩展：目录与视图 | `open_ontology/workspaces.py`、`model_views.py` | `WorkspaceDescriptor` + `workspaces.json` 清单、`takeover_workspace`、`describe_behavior` / `describe_openapi` |
 | 显式扩展：指挥台与传输 | `open_ontology/console_server.py`、`workshop.py`、`workshop_ui.py`、`http_server.py` | 现代四视角指挥台服务壳（`web/`）、实时投影 `DeviceDriverRegistry` 状态、拓扑大图与 HTTP 传输边界 |
@@ -134,7 +135,7 @@ Python Ontology HTTP Server  +  Java quarkus-run.jar  +  erp_north / erp_south
 14. **ObjectSet 集合代数**：`search_set` / `union` / `intersect` / `subtract` / `pivot`（正向或反向群跳转，两端 RLS 过滤）/ `aggregate`（分组计数与求和）/ `filter_aggregation`。
 15. **OSDK / AIP**：`export_llm_tools` 导出 OpenAI Tool JSON Schema；`AIPAgentExecutor` 统一分派 `query_objects / call_function / simulate_action / submit_action / pivot / aggregate`（需要规划工具时显式注入 `planner_factory=OntologyMCTSPlanner`）；`run_eval_suite` 对模型决策产生的 `ObjectDiff` 做确定性评分。
 16. **纯内存反事实分叉、多外设驱动总线与闭环滚动时域**：`runtime.fork()` 强制返回 `world_mode="counterfactual"`、`source_bridge=None` 的纯 `:memory:` 沙盘；主 `OntologyRuntime` 在 `world_mode="coupled"` 下通过 `DeviceDriverRegistry` + `SourceBridge` + `HomomorphicSettlementAspect` 走三阶段无锁同态回读核销，且受**单动作单写设备红线（`CROSS_DEVICE_WRITE_FORBIDDEN`）**保护；无状态 `ClosedLoopMPCController`（`open_ontology.mpc`）与 `OntologyMCTSPlanner`（`open_ontology.mcts`）作为显式扩展按需协同。
-17. **标准薄本体 + 单调 Overlay + 四级实体解析 Crosswalk + `agy` CLI AI-FDE**：`std_core` / `std_crm` / `std_o2c` 提供行业共享骨架与闭集角色，只增不破 `CustomerOverlay` 拦截任何弱化标准契约或角色拼写错误（`UNKNOWN_ROLE` / `OVERLAY_BREAKS_STANDARD_CONTRACT`）；`resolution.py` 以 L0–L4 四级漏斗生成 `CrosswalkTable`（硬键精确合并、`CONFLICTING_HARD_KEY` 刚性阻断、L4 灰区交由 Steward `WorkCard` 拍板）；外部 `agy` CLI 在只读隔离工作区结合 `python -m open_ontology.design check | verify` 自主探库并经五关 Crucible + 覆盖率差分 `DifferentialFalsifier` 证伪签发。
+17. **标准薄本体 + Code-First `OverlayBuilder` + 四级实体解析 Crosswalk + `design check | verify`**：`std_core` / `std_crm` / `std_o2c` / `std_p2p` / `std_p2m` / `std_r2r` / `std_h2r` 提供行业共享骨架与闭集角色，原生 Python `OverlayBuilder` 拦截任何弱化标准契约、字段撞名或角色拼写错误（`UNKNOWN_ROLE` / `OVERLAY_FIELD_COLLISION` / `OVERLAY_FSM_WIDENING`）；`resolution.py` 以 L0–L4 四级漏斗生成 `CrosswalkTable`（硬键精确合并、`CONFLICTING_HARD_KEY` 刚性阻断、L4 灰区交由 Steward `WorkCard` 拍板）；`python -m open_ontology.design check | verify` 在临时沙箱副本上以覆盖率驱动 `DifferentialFalsifier`（直连 `OntologySpec`）完成波普尔差分证伪签发。
 
 ## 任务看板本体
 
@@ -250,8 +251,8 @@ GET /camel/stats      -> ingest_count / north_writebacks / south_writebacks
 
 下列分项为核心与特色回归套件说明；当前 `WO-27B` 工作区离线全量回归实测 **`697 passed, 6 skipped, 81 deselected`**（`/Users/guci/miniforge3/bin/python3 -m pytest --ignore=tests/test_agent_value_mcts.py -k "not odoo and not camel and not jsherp and not video_artifact_quality and not test_group_" -q`），详见 `_state.md`：
 
-- `tests/test_architecture_boundaries.py`：**Gate 1 – Gate 8** 零例外架构门禁（M1 AST 白名单、M2 零反向引用、动态词表/供应商词封杀、虚构 `Starship` 领域盲测、SQLite & PG16 纯同步 6 表无退役符号门禁、Runtime 严格收口 10 模块白名单且不加载任何外围扩展/生产壳及 `psycopg`、`std_*` 标准域常识细腰零交叉导入门禁 **Gate 7**，以及动力学三分法正交隔离与声明式 DSL 纯洁门禁 **Gate 8**）。
-- `tests/test_kinetic_split_and_overlay_on_spec.py`：`FunctionDef` / `EditFunctionDef` / `ActionDef` 动力学三分法、`export_spec_blueprint` 单一源码投影及 `apply_overlay_to_spec` 客户自定义插件（`custom_edit_functions` / `custom_functions` / `custom_invariants`）单调验证。
+- `tests/test_architecture_boundaries.py`：**Gate 1 – Gate 8** 零例外架构门禁（M1 AST 白名单、M2 零反向引用、动态词表/供应商词封杀、虚构 `Starship` 领域盲测、SQLite & PG16 纯同步 6 表无退役符号门禁、Runtime 严格收口 10 模块白名单且不加载任何外围扩展/生产壳及 `psycopg`、`std_*` 标准域常识细腰零交叉导入门禁 **Gate 7**，以及 Code-First 动力学三分法、体积红线与已退役 DOAL/Z3/M2.5 零回流门禁 **Gate 8**）。
+- `tests/test_python_monotonic_overlay.py`：原生 Python `OverlayBuilder` 单调不变量门禁（冻结基座、`x_` 客户字段前缀、LSP/基数/FSM 收窄、`std_v1 -> std_v2` 零冲突回归）。
 - `tests/test_postgres_backend.py`：PostgreSQL 16 跨 schema 同构 6 表、PL/pgSQL `BEFORE` 物理写门禁触发器、追加式防删审计、双连接并发 OCC 与 `fork()` 沙盘孤立测试。
 - `tests/test_autonomy_and_reconciliation.py`：`AutonomyRampController` 三级自治度爬坡（`SHADOW` / `COPILOT_ESCALATE` / `AUTO_UNDER_CEILING`）与 `SagaReconciler` 写后失联三分支注入实测。
 - `tests/test_commonsense_interop_and_mcp.py`：`OntologyMCPServer` stdio / Streamable HTTP 协议、身份防覆盖安全、5 原语 REA 常识信封跨企白名单防泄漏及钢铁贸易争议三幕回归。

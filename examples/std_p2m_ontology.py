@@ -17,16 +17,8 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel
 
-from open_ontology.induction.dsl import (
-    ActionBlueprint,
-    ActionMutationSpec,
-    DeclarativeBlueprint,
-    InvariantRuleSpec,
-    enforce_edit_function_contracts,
-    export_spec_blueprint,
-    register_rule_action,
-)
-from open_ontology.spec import InvariantError, ObjectProperty, OntologySpec
+from open_ontology.blueprint import DeclarativeBlueprint, export_spec_blueprint
+from open_ontology.spec import InvariantError, ObjectNotFoundError, ObjectProperty, OntologySpec
 
 try:
     from .business_ontology import MasterEntity, ProcessDocument
@@ -272,91 +264,40 @@ def _has_completed_scrap_work_card(ctx: Any, output_id: str) -> bool:
     return False
 
 
-register_rule_action(
-    spec,
-    ActionBlueprint(
-        name="release_work_order",
-        description="校验 BOM 有效与正计划量后将草稿生产工单下达至车间（draft -> released）。",
-        allowed_roles=[
-            "production_planner",
-            "plant_manager",
-            "ops",
-            "steward",
-            "ai_agent",
-            "admin",
-        ],
-        preconditions=[
-            InvariantRuleSpec(
-                name="p2m_wo_must_be_draft",
-                code="WORK_ORDER_NOT_DRAFT",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                must_hold={
-                    "op": "eq",
-                    "left": {"ref": "obj.status"},
-                    "right": {"lit": "draft"},
-                },
-                description="仅草稿状态（draft）生产工单可执行下达。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_wo_bom_active",
-                code="BOM_NOT_ACTIVE",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                must_hold={
-                    "op": "eq",
-                    "left": {"ref": "obj.bom.status"},
-                    "right": {"lit": "active"},
-                },
-                description="关联物料清单 BomSpec 必须处于 active 状态。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_wo_bom_positive_ratio",
-                code="INVALID_BOM_RATIO",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                must_hold={
-                    "op": "gt",
-                    "left": {"ref": "obj.bom.input_per_unit"},
-                    "right": {"lit": 0.0},
-                },
-                description="BomSpec 单耗比例 input_per_unit 必须严格大于 0。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_wo_bom_output_match",
-                code="WORK_ORDER_OUTPUT_MISMATCH",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                must_hold={
-                    "op": "eq",
-                    "left": {"ref": "obj.bom.output_resource"},
-                    "right": {"ref": "obj.output_resource"},
-                },
-                description="工单产出品必须与 BomSpec.output_resource 一致。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_wo_positive_planned_qty",
-                code="NON_POSITIVE_PLANNED_QTY",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                must_hold={
-                    "op": "gt",
-                    "left": {"ref": "obj.planned_qty"},
-                    "right": {"lit": 0.0},
-                },
-                description="生产工单计划产量 planned_qty 必须严格大于 0。",
-            ),
-        ],
-        mutations=[
-            ActionMutationSpec(
-                op="modify",
-                object_type="WorkOrder",
-                id_param="work_order_id",
-                set_fields={"status": {"lit": "released"}},
-            ),
-        ],
-    ),
-    params_cls=ReleaseWorkOrderParams,
+def _require_work_order(ctx: Any, work_order_id: str) -> Any:
+    for sub_cls in ctx.spec.subtypes_of("WorkOrder"):
+        found = ctx.get(sub_cls, work_order_id)
+        if found is not None:
+            return found
+    raise ObjectNotFoundError(f"WorkOrder:{work_order_id} not found")
+
+
+@spec.edit_function(
+    "release_work_order",
+    ReleaseWorkOrderParams,
+    description="校验 BOM 有效与正计划量后将草稿生产工单下达至车间（draft -> released）。",
+    touched_object_types=("WorkOrder",),
+)
+def _release_work_order(ctx: Any, params: ReleaseWorkOrderParams) -> None:
+    wo = _require_work_order(ctx, params.work_order_id)
+    if wo.status != "draft":
+        raise InvariantError(f"WorkOrder:{wo.work_order_id} status={wo.status!r} must be draft", code="WORK_ORDER_NOT_DRAFT")
+    bom = ctx.require(BomSpec, wo.bom)
+    if bom.status != "active":
+        raise InvariantError(f"BomSpec:{bom.bom_id} must be active", code="BOM_NOT_ACTIVE")
+    if float(bom.input_per_unit) <= 0.0:
+        raise InvariantError(f"BomSpec:{bom.bom_id} input_per_unit must be > 0", code="INVALID_BOM_RATIO")
+    if bom.output_resource != wo.output_resource:
+        raise InvariantError(f"WorkOrder:{wo.work_order_id} output mismatch", code="WORK_ORDER_OUTPUT_MISMATCH")
+    if float(wo.planned_qty) <= 0.0:
+        raise InvariantError(f"WorkOrder:{wo.work_order_id} planned_qty must be > 0", code="NON_POSITIVE_PLANNED_QTY")
+    ctx.modify(wo, status="released")
+
+
+spec.declare_action(
+    "release_work_order",
+    edit_function="release_work_order",
+    allowed_roles=("production_planner", "plant_manager", "ops", "steward", "ai_agent", "admin"),
 )
 
 
@@ -365,53 +306,6 @@ register_rule_action(
     IssueMaterialToWorkOrderParams,
     description="向已下达或生产中工单领料投料，自动推进至 in_progress 并累加投入成本。",
     touched_object_types=("WorkOrder", "MaterialConsumption"),
-    modifies=("WorkOrder.issued_qty", "WorkOrder.issued_cost_cents", "WorkOrder.status"),
-    creates=("MaterialConsumption",),
-    ensures=(
-        {
-            "name": "issue_material_wo_post",
-            "code": "CONTRACT_ENSURES_VIOLATION",
-            "target_type": "WorkOrder",
-            "id_param": "work_order_id",
-            "must_hold": {
-                "op": "and",
-                "args": [
-                    {
-                        "op": "in",
-                        "left": {"ref": "before.status"},
-                        "right": {"lit": ["released", "in_progress"]},
-                    },
-                    {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "in_progress"}},
-                    {
-                        "op": "ge",
-                        "left": {"ref": "after.issued_qty"},
-                        "right": {"ref": "before.issued_qty"},
-                    },
-                    {
-                        "op": "ge",
-                        "left": {"ref": "after.issued_cost_cents"},
-                        "right": {"ref": "before.issued_cost_cents"},
-                    },
-                ],
-            },
-            "description": "领料投料须由 released/in_progress 推进为 in_progress 且已领料数量与成本单调非减。",
-        },
-        {
-            "name": "issue_material_voucher_post",
-            "code": "CONTRACT_ENSURES_VIOLATION",
-            "target_type": "MaterialConsumption",
-            "must_hold": {
-                "op": "and",
-                "args": [
-                    {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "recorded"}},
-                    {"op": "gt", "left": {"ref": "after.qty"}, "right": {"lit": 0.0}},
-                    {"op": "ge", "left": {"ref": "after.unit_cost_cents"}, "right": {"lit": 0}},
-                    {"op": "ge", "left": {"ref": "after.total_cost_cents"}, "right": {"lit": 0}},
-                ],
-            },
-            "description": "新建 MaterialConsumption 凭证须为 recorded 且数量正、单价与总成本非负。",
-        },
-    ),
 )
 def issue_material_to_work_order(ctx: Any, params: IssueMaterialToWorkOrderParams) -> None:
     wo = ctx.require(WorkOrder, params.work_order_id)
@@ -481,48 +375,6 @@ spec.declare_action(
     RecordProductionOutputParams,
     description="登记工单完工与报废产出；强守未投料禁报工、吸收成本守恒及超损耗率 WorkCard 审批门禁。",
     touched_object_types=("WorkOrder", "ProductionOutput"),
-    modifies=("WorkOrder.completed_good_qty", "WorkOrder.completed_scrap_qty"),
-    creates=("ProductionOutput",),
-    ensures=(
-        {
-            "name": "record_output_wo_post",
-            "code": "CONTRACT_ENSURES_VIOLATION",
-            "target_type": "WorkOrder",
-            "id_param": "work_order_id",
-            "must_hold": {
-                "op": "and",
-                "args": [
-                    {"op": "eq", "left": {"ref": "before.status"}, "right": {"lit": "in_progress"}},
-                    {
-                        "op": "ge",
-                        "left": {"ref": "after.completed_good_qty"},
-                        "right": {"ref": "before.completed_good_qty"},
-                    },
-                    {
-                        "op": "ge",
-                        "left": {"ref": "after.completed_scrap_qty"},
-                        "right": {"ref": "before.completed_scrap_qty"},
-                    },
-                ],
-            },
-            "description": "报工产出仅在 in_progress 工单上发生且良品/报废累计单调非减。",
-        },
-        {
-            "name": "record_output_voucher_post",
-            "code": "CONTRACT_ENSURES_VIOLATION",
-            "target_type": "ProductionOutput",
-            "must_hold": {
-                "op": "and",
-                "args": [
-                    {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "recorded"}},
-                    {"op": "ge", "left": {"ref": "after.good_qty"}, "right": {"lit": 0.0}},
-                    {"op": "ge", "left": {"ref": "after.scrap_qty"}, "right": {"lit": 0.0}},
-                    {"op": "ge", "left": {"ref": "after.absorbed_cost_cents"}, "right": {"lit": 0}},
-                ],
-            },
-            "description": "新建 ProductionOutput 凭证须为 recorded 且良品/报废/吸收成本均非负。",
-        },
-    ),
 )
 def record_production_output(ctx: Any, params: RecordProductionOutputParams) -> None:
     wo = ctx.require(WorkOrder, params.work_order_id)
@@ -606,169 +458,53 @@ spec.declare_action(
 )
 
 
-register_rule_action(
-    spec,
-    ActionBlueprint(
-        name="close_work_order",
-        description="完工关闭工单（须已领料且有良品产出）或取消未领料工单（已领料工单禁直接取消）。",
-        allowed_roles=[
-            "production_planner",
-            "plant_manager",
-            "shopfloor",
-            "ops",
-            "steward",
-            "ai_agent",
-            "admin",
-        ],
-        preconditions=[
-            InvariantRuleSpec(
-                name="p2m_close_valid_target",
-                code="INVALID_WORK_ORDER_CLOSE_TARGET",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                must_hold={
-                    "op": "in",
-                    "left": {"ref": "param.target_status"},
-                    "right": {"lit": ["completed", "cancelled"]},
-                },
-                description="工单关闭目标状态仅限 completed 或 cancelled。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_cancel_no_issued_material",
+@spec.edit_function(
+    "close_work_order",
+    CloseWorkOrderParams,
+    description="完工关闭工单（须已领料且有良品产出）或取消未领料工单（已领料工单禁直接取消）。",
+    touched_object_types=("WorkOrder",),
+)
+def _close_work_order(ctx: Any, params: CloseWorkOrderParams) -> None:
+    wo = _require_work_order(ctx, params.work_order_id)
+    if params.target_status not in ("completed", "cancelled"):
+        raise InvariantError(
+            f"invalid target_status {params.target_status!r}",
+            code="INVALID_WORK_ORDER_CLOSE_TARGET",
+        )
+    if params.target_status == "cancelled":
+        if float(wo.issued_qty) > 0.0 or wo.status == "in_progress":
+            raise InvariantError(
+                f"WorkOrder:{wo.work_order_id} has issued materials or is in_progress",
                 code="CANNOT_CANCEL_ISSUED_WORK_ORDER",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                when={
-                    "op": "eq",
-                    "left": {"ref": "param.target_status"},
-                    "right": {"lit": "cancelled"},
-                },
-                must_hold={
-                    "op": "and",
-                    "args": [
-                        {
-                            "op": "le",
-                            "left": {"ref": "obj.issued_qty"},
-                            "right": {"lit": 0.0},
-                        },
-                        {
-                            "op": "ne",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": "in_progress"},
-                        },
-                    ],
-                },
-                description="已领料或已进入生产中（in_progress）工单严禁直接取消。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_cancel_allowed_status",
+            )
+        if wo.status not in ("draft", "released"):
+            raise InvariantError(
+                f"WorkOrder:{wo.work_order_id} status={wo.status!r} cannot cancel",
                 code="WORK_ORDER_NOT_CANCELLABLE",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                when={
-                    "op": "and",
-                    "args": [
-                        {
-                            "op": "eq",
-                            "left": {"ref": "param.target_status"},
-                            "right": {"lit": "cancelled"},
-                        },
-                        {
-                            "op": "ne",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": "in_progress"},
-                        },
-                    ],
-                },
-                must_hold={
-                    "op": "in",
-                    "left": {"ref": "obj.status"},
-                    "right": {"lit": ["draft", "released"]},
-                },
-                description="仅 draft 或 released 状态且未领料工单允许取消。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_complete_not_terminal",
+            )
+    else:
+        if wo.status in ("completed", "cancelled"):
+            raise InvariantError(
+                f"WorkOrder:{wo.work_order_id} already {wo.status!r}",
                 code="WORK_ORDER_NOT_IN_PROGRESS",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                when={
-                    "op": "eq",
-                    "left": {"ref": "param.target_status"},
-                    "right": {"lit": "completed"},
-                },
-                must_hold={
-                    "op": "not_in",
-                    "left": {"ref": "obj.status"},
-                    "right": {"lit": ["completed", "cancelled"]},
-                },
-                description="终态工单（completed/cancelled）不可重复完工关闭。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_complete_has_material_issue",
+            )
+        if wo.status != "in_progress" or float(wo.issued_qty) <= 0.0:
+            raise InvariantError(
+                f"WorkOrder:{wo.work_order_id} cannot complete without material issue",
                 code="CANNOT_COMPLETE_WITHOUT_MATERIAL_ISSUE",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                when={
-                    "op": "and",
-                    "args": [
-                        {
-                            "op": "eq",
-                            "left": {"ref": "param.target_status"},
-                            "right": {"lit": "completed"},
-                        },
-                        {
-                            "op": "not_in",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": ["completed", "cancelled"]},
-                        },
-                    ],
-                },
-                must_hold={
-                    "op": "and",
-                    "args": [
-                        {
-                            "op": "eq",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": "in_progress"},
-                        },
-                        {
-                            "op": "gt",
-                            "left": {"ref": "obj.issued_qty"},
-                            "right": {"lit": 0.0},
-                        },
-                    ],
-                },
-                description="未领料投料工单严禁直接完工关闭。",
-            ),
-            InvariantRuleSpec(
-                name="p2m_complete_has_good_output",
+            )
+        if float(wo.completed_good_qty) <= 0.0:
+            raise InvariantError(
+                f"WorkOrder:{wo.work_order_id} has zero completed good output",
                 code="WORK_ORDER_NO_GOOD_OUTPUT",
-                target_type="WorkOrder",
-                id_param="work_order_id",
-                when={
-                    "op": "eq",
-                    "left": {"ref": "param.target_status"},
-                    "right": {"lit": "completed"},
-                },
-                must_hold={
-                    "op": "gt",
-                    "left": {"ref": "obj.completed_good_qty"},
-                    "right": {"lit": 0.0},
-                },
-                description="完工关闭工单前须至少存在正的合格品累计产出。",
-            ),
-        ],
-        mutations=[
-            ActionMutationSpec(
-                op="modify",
-                object_type="WorkOrder",
-                id_param="work_order_id",
-                set_fields={"status": {"ref": "param.target_status"}},
-            ),
-        ],
-    ),
-    params_cls=CloseWorkOrderParams,
+            )
+    ctx.modify(wo, status=params.target_status)
+
+
+spec.declare_action(
+    "close_work_order",
+    edit_function="close_work_order",
+    allowed_roles=("production_planner", "plant_manager", "shopfloor", "ops", "steward", "ai_agent", "admin"),
 )
 
 
@@ -888,5 +624,3 @@ def build_std_p2m_blueprint() -> DeclarativeBlueprint:
         description="标准 P2M 领域本体蓝图：在核心底座上组合 BOM 规格、生产工单、领料耗用与报工产出。",
     )
 
-
-enforce_edit_function_contracts(spec)

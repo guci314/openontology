@@ -22,12 +22,6 @@ from typing import Any, ClassVar, Literal, Sequence
 
 from pydantic import BaseModel
 
-from open_ontology.induction.dsl import (
-    ActionBlueprint,
-    ActionMutationSpec,
-    InvariantRuleSpec,
-    register_rule_action,
-)
 from open_ontology.spec import (
     AutoID,
     InvariantError,
@@ -48,12 +42,6 @@ __all__ = [
     "register_work_card_primitives",
     "settle_work_card",
     "submit_or_open_work_card",
-    "build_work_card_object_blueprint",
-    "build_work_card_invariant_blueprints",
-    "build_work_card_action_blueprints",
-    "build_no_active_work_card_precondition",
-    "build_business_seed_ontology",
-    "BUSINESS_SEED_ONTOLOGY",
 ]
 
 spec = OntologySpec()
@@ -492,8 +480,6 @@ def register_work_card_primitives(
     if "WorkCard" not in target_spec.object_types:
         target_spec.object_type(WorkCard)
 
-    wc_inv_rules = list(build_work_card_invariant_blueprints())
-
     if "work_card_unique_active_intent" not in target_spec.invariants:
 
         @target_spec.invariant(
@@ -521,8 +507,6 @@ def register_work_card_primitives(
                 seen[sig] = card.card_id
             return True
 
-        target_spec.invariants["work_card_unique_active_intent"].handler.__declarative_rule__ = wc_inv_rules[0]  # type: ignore[attr-defined]
-
     if "work_card_segregation_of_duties" not in target_spec.invariants:
 
         @target_spec.invariant(
@@ -544,102 +528,99 @@ def register_work_card_primitives(
                     )
             return True
 
-        target_spec.invariants["work_card_segregation_of_duties"].handler.__declarative_rule__ = wc_inv_rules[1]  # type: ignore[attr-defined]
-
-    open_work_card_ensures: tuple[dict[str, Any], ...] = (
-        {
-            "name": "open_work_card_ensures_initial",
-            "code": "CONTRACT_ENSURES_VIOLATION",
-            "target_type": "WorkCard",
-            "must_hold": {
-                "op": "and",
-                "args": [
-                    {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "OPEN"}},
-                    {"op": "eq", "left": {"ref": "after.resolved_by_actor_id"}, "right": {"lit": ""}},
-                    {"op": "eq", "left": {"ref": "after.requester_actor_id"}, "right": {"ref": "actor.actor_id"}},
-                ],
-            },
-            "description": "新开立的 WorkCard 初态必须为 OPEN，requester 为当前操作者且未批结。",
-        },
-        {
-            "name": "open_work_card_ensures_unique_active",
-            "code": "DUPLICATE_ACTIVE_WORK_CARD",
-            "target_type": "WorkCard",
-            "must_hold": {
-                "op": "not_exists",
-                "object_type": "WorkCard",
-                "where": {
-                    "op": "and",
-                    "args": [
-                        {"op": "ne", "left": {"ref": "target.card_id"}, "right": {"ref": "after.card_id"}},
-                        {"op": "eq", "left": {"ref": "target.card_kind"}, "right": {"ref": "after.card_kind"}},
-                        {
-                            "op": "eq",
-                            "left": {"ref": "target.target_object_type"},
-                            "right": {"ref": "after.target_object_type"},
-                        },
-                        {
-                            "op": "eq",
-                            "left": {"ref": "target.target_object_id"},
-                            "right": {"ref": "after.target_object_id"},
-                        },
-                        {
-                            "op": "eq",
-                            "left": {"ref": "target.requested_action"},
-                            "right": {"ref": "after.requested_action"},
-                        },
-                        {
-                            "op": "in",
-                            "left": {"ref": "target.status"},
-                            "right": {"lit": ["OPEN", "IN_PROGRESS"]},
-                        },
-                    ],
-                },
-            },
-            "description": "新开立 WorkCard 不得与既有在途 OPEN/IN_PROGRESS 工单构成重复意图。",
-        },
-    )
-    complete_work_card_ensures: tuple[dict[str, Any], ...] = (
-        {
-            "name": "complete_work_card_ensures_completed_and_sod",
-            "code": "SOD_SELF_APPROVAL_FORBIDDEN",
-            "target_type": "WorkCard",
-            "id_param": "card_id",
-            "must_hold": {
-                "op": "and",
-                "args": [
-                    {
-                        "op": "in",
-                        "left": {"ref": "before.status"},
-                        "right": {"lit": ["OPEN", "IN_PROGRESS", "SLA_BREACHED"]},
-                    },
-                    {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "COMPLETED"}},
-                    {"op": "eq", "left": {"ref": "after.resolved_by_actor_id"}, "right": {"ref": "actor.actor_id"}},
-                    {
-                        "op": "ne",
-                        "left": {"ref": "after.resolved_by_actor_id"},
-                        "right": {"ref": "before.requester_actor_id"},
-                    },
-                ],
-            },
-            "description": "批结 WorkCard 必须由非申请人完成合法状态跃迁至 COMPLETED 并写入 resolved_by_actor_id。",
-        },
-    )
-
     all_card_roles = tuple(dict.fromkeys([*eff_openers, *eff_resolvers]))
-    edit_fn_work_card_specs: tuple[
-        tuple[
-            str,
-            type[BaseModel],
-            Any,
-            tuple[str, ...],
-            tuple[str, ...],
-            str,
-            tuple[str, ...],
-            tuple[str, ...],
-            tuple[dict[str, Any], ...],
-        ],
-        ...,
+    priv_admin_roles = tuple(r for r in ("admin",) if not declared_roles or r in declared_roles)
+    priv_cancel_roles = tuple(r for r in ("steward", "admin") if not declared_roles or r in declared_roles)
+
+    def _check_assignee(ctx: Any, card: Any) -> None:
+        if card.assignee_role and ctx.actor.role != card.assignee_role and ctx.actor.role not in priv_admin_roles:
+            raise InvariantError(
+                f"actor role {ctx.actor.role!r} does not match WorkCard:{card.card_id} assignee_role={card.assignee_role!r}",
+                code="WORK_CARD_ASSIGNEE_MISMATCH",
+            )
+
+    def _claim_work_card(ctx: Any, params: ClaimWorkCardParams) -> None:
+        card = ctx.require(WorkCard, params.card_id)
+        _check_assignee(ctx, card)
+        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
+            raise InvariantError(
+                f"WorkCard:{card.card_id} status={card.status!r} cannot be claimed",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        if card.status == "SLA_BREACHED":
+            for other in ctx.query(WorkCard):
+                if (
+                    other.card_id != card.card_id
+                    and other.card_kind == card.card_kind
+                    and other.target_object_type == card.target_object_type
+                    and other.target_object_id == card.target_object_id
+                    and other.requested_action == card.requested_action
+                    and other.status in ("OPEN", "IN_PROGRESS")
+                ):
+                    raise InvariantError(
+                        f"reclaiming WorkCard:{card.card_id} conflicts with active WorkCard:{other.card_id}",
+                        code="DUPLICATE_ACTIVE_WORK_CARD",
+                    )
+        ctx.modify(
+            card,
+            status="IN_PROGRESS",
+            claimed_by_actor_id=ctx.actor.actor_id,
+            external_ref=params.external_ref if params.external_ref != "" else card.external_ref,
+        )
+
+    def _reject_work_card(ctx: Any, params: RejectWorkCardParams) -> None:
+        card = ctx.require(WorkCard, params.card_id)
+        if ctx.actor.actor_id == card.requester_actor_id:
+            raise InvariantError(
+                f"SoD: requester {ctx.actor.actor_id!r} cannot reject own WorkCard:{card.card_id}",
+                code="SOD_SELF_APPROVAL_FORBIDDEN",
+            )
+        _check_assignee(ctx, card)
+        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
+            raise InvariantError(
+                f"WorkCard:{card.card_id} status={card.status!r} cannot be rejected",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        ctx.modify(
+            card,
+            status="REJECTED",
+            resolved_by_actor_id=ctx.actor.actor_id,
+            resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
+        )
+
+    def _mark_work_card_sla_breached(ctx: Any, params: MarkWorkCardSlaBreachedParams) -> None:
+        card = ctx.require(WorkCard, params.card_id)
+        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
+            raise InvariantError(
+                f"WorkCard:{card.card_id} status={card.status!r} cannot be marked SLA_BREACHED",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        ctx.modify(
+            card,
+            status="SLA_BREACHED",
+            resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
+        )
+
+    def _cancel_work_card(ctx: Any, params: CancelWorkCardParams) -> None:
+        card = ctx.require(WorkCard, params.card_id)
+        if ctx.actor.actor_id != card.requester_actor_id and ctx.actor.role not in priv_cancel_roles:
+            raise InvariantError(
+                f"actor {ctx.actor.actor_id!r} ({ctx.actor.role!r}) cannot cancel WorkCard:{card.card_id}",
+                code="WORK_CARD_CANCEL_FORBIDDEN",
+            )
+        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED", "CANCELLED"):
+            raise InvariantError(
+                f"WorkCard:{card.card_id} status={card.status!r} cannot be cancelled",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        ctx.modify(
+            card,
+            status="CANCELLED",
+            resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
+        )
+
+    work_card_actions: tuple[
+        tuple[str, type[BaseModel], Any, tuple[str, ...], tuple[str, ...], str], ...
     ] = (
         (
             "open_work_card",
@@ -648,9 +629,6 @@ def register_work_card_primitives(
             eff_openers,
             (),
             "开立 M1 WorkCard（只记录原始意图与参数，绝不缓存 object_diff_json）。",
-            (),
-            ("WorkCard",),
-            open_work_card_ensures,
         ),
         (
             "complete_work_card",
@@ -659,32 +637,48 @@ def register_work_card_primitives(
             eff_resolvers,
             eff_resolvers,
             "批结 WorkCard；若为 APPROVAL 卡且目标动作纯自有则在 t1 当场重算执行，源系统写动作须经 settle_work_card 提供 settled_run_id。",
-            ("WorkCard.status", "WorkCard.resolved_by_actor_id", "WorkCard.resolution_note", "WorkCard.external_ref"),
+        ),
+        (
+            "claim_work_card",
+            ClaimWorkCardParams,
+            _claim_work_card,
+            eff_resolvers,
             (),
-            complete_work_card_ensures,
+            "认领推进 WorkCard（OPEN/SLA_BREACHED -> IN_PROGRESS）并记录外部回执号。",
+        ),
+        (
+            "reject_work_card",
+            RejectWorkCardParams,
+            _reject_work_card,
+            eff_resolvers,
+            (),
+            "驳回 WorkCard（校验 SoD 后跃迁为 REJECTED）。",
+        ),
+        (
+            "mark_work_card_sla_breached",
+            MarkWorkCardSlaBreachedParams,
+            _mark_work_card_sla_breached,
+            all_card_roles,
+            (),
+            "标记超时未处理 WorkCard 为 SLA_BREACHED。",
+        ),
+        (
+            "cancel_work_card",
+            CancelWorkCardParams,
+            _cancel_work_card,
+            all_card_roles,
+            (),
+            "撤销不再需要的 WorkCard（仅原申请人或 steward/admin 可撤销）。",
         ),
     )
 
-    for (
-        act_name,
-        params_cls,
-        ef_handler,
-        act_allowed,
-        act_revert,
-        desc,
-        c_modifies,
-        c_creates,
-        c_ensures,
-    ) in edit_fn_work_card_specs:
+    for act_name, params_cls, ef_handler, act_allowed, act_revert, desc in work_card_actions:
         if act_name not in target_spec.edit_functions:
             target_spec.edit_function(
                 act_name,
                 params_cls,
                 description=desc,
                 touched_object_types=("WorkCard",),
-                modifies=c_modifies,
-                creates=c_creates,
-                ensures=c_ensures,
             )(ef_handler)
         if act_name not in target_spec.actions:
             target_spec.declare_action(
@@ -695,287 +689,6 @@ def register_work_card_primitives(
                 affects_source=False,
                 description=desc,
             )
-
-    priv_admin_roles = [r for r in ("admin",) if not declared_roles or r in declared_roles]
-    priv_cancel_roles = [r for r in ("steward", "admin") if not declared_roles or r in declared_roles]
-    assignee_must_hold: dict[str, Any] = (
-        {"op": "eq", "left": {"ref": "actor.role"}, "right": {"ref": "obj.assignee_role"}}
-        if not priv_admin_roles
-        else {
-            "op": "or",
-            "args": [
-                {"op": "eq", "left": {"ref": "actor.role"}, "right": {"ref": "obj.assignee_role"}},
-                {"op": "in", "left": {"ref": "actor.role"}, "right": {"lit": priv_admin_roles}},
-            ],
-        }
-    )
-    cancel_must_hold: dict[str, Any] = (
-        {"op": "eq", "left": {"ref": "actor.actor_id"}, "right": {"ref": "obj.requester_actor_id"}}
-        if not priv_cancel_roles
-        else {
-            "op": "or",
-            "args": [
-                {
-                    "op": "eq",
-                    "left": {"ref": "actor.actor_id"},
-                    "right": {"ref": "obj.requester_actor_id"},
-                },
-                {"op": "in", "left": {"ref": "actor.role"}, "right": {"lit": priv_cancel_roles}},
-            ],
-        }
-    )
-    sod_pre = InvariantRuleSpec(
-        name="sod_no_self_resolution",
-        code="SOD_SELF_APPROVAL_FORBIDDEN",
-        target_type="WorkCard",
-        id_param="card_id",
-        must_hold={
-            "op": "ne",
-            "left": {"ref": "actor.actor_id"},
-            "right": {"ref": "obj.requester_actor_id"},
-        },
-        description="SoD: resolver actor_id must differ from WorkCard.requester_actor_id.",
-    )
-    assignee_pre = InvariantRuleSpec(
-        name="assignee_role_match",
-        code="WORK_CARD_ASSIGNEE_MISMATCH",
-        target_type="WorkCard",
-        id_param="card_id",
-        when={"op": "ne", "left": {"ref": "obj.assignee_role"}, "right": {"lit": ""}},
-        must_hold=assignee_must_hold,
-        description="Actor role must match WorkCard.assignee_role (or admin).",
-    )
-
-    rule_work_card_specs: tuple[tuple[ActionBlueprint, type[BaseModel]], ...] = (
-        (
-            ActionBlueprint(
-                name="claim_work_card",
-                description="认领推进 WorkCard（OPEN/SLA_BREACHED -> IN_PROGRESS）并记录外部回执号。",
-                allowed_roles=list(eff_resolvers),
-                affects_source=False,
-                preconditions=[
-                    assignee_pre,
-                    InvariantRuleSpec(
-                        name="work_card_claimable_status",
-                        code="ILLEGAL_DOCUMENT_TRANSITION",
-                        target_type="WorkCard",
-                        id_param="card_id",
-                        must_hold={
-                            "op": "in",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": ["OPEN", "IN_PROGRESS", "SLA_BREACHED"]},
-                        },
-                        description="仅 OPEN/IN_PROGRESS/SLA_BREACHED 状态工单卡可认领推进。",
-                    ),
-                    InvariantRuleSpec(
-                        name="work_card_reclaim_no_active_duplicate",
-                        code="DUPLICATE_ACTIVE_WORK_CARD",
-                        target_type="WorkCard",
-                        id_param="card_id",
-                        when={"op": "eq", "left": {"ref": "obj.status"}, "right": {"lit": "SLA_BREACHED"}},
-                        must_hold={
-                            "op": "not_exists",
-                            "object_type": "WorkCard",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {"op": "ne", "left": {"ref": "target.card_id"}, "right": {"ref": "obj.card_id"}},
-                                    {"op": "eq", "left": {"ref": "target.card_kind"}, "right": {"ref": "obj.card_kind"}},
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.target_object_type"},
-                                        "right": {"ref": "obj.target_object_type"},
-                                    },
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.target_object_id"},
-                                        "right": {"ref": "obj.target_object_id"},
-                                    },
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.requested_action"},
-                                        "right": {"ref": "obj.requested_action"},
-                                    },
-                                    {
-                                        "op": "in",
-                                        "left": {"ref": "target.status"},
-                                        "right": {"lit": ["OPEN", "IN_PROGRESS"]},
-                                    },
-                                ],
-                            },
-                        },
-                        description="超时重启认领不得与同目标同动作在途工单卡冲突。",
-                    ),
-                ],
-                mutations=[
-                    ActionMutationSpec(
-                        op="modify",
-                        object_type="WorkCard",
-                        id_param="card_id",
-                        set_fields={
-                            "status": {"lit": "IN_PROGRESS"},
-                            "claimed_by_actor_id": {"ref": "actor.actor_id"},
-                            "external_ref": {
-                                "op": "if_else",
-                                "cond": {
-                                    "op": "ne",
-                                    "left": {"ref": "param.external_ref"},
-                                    "right": {"lit": ""},
-                                },
-                                "then": {"ref": "param.external_ref"},
-                                "else": {"ref": "obj.external_ref"},
-                            },
-                        },
-                    ),
-                ],
-            ),
-            ClaimWorkCardParams,
-        ),
-        (
-            ActionBlueprint(
-                name="reject_work_card",
-                description="驳回 WorkCard（校验 SoD 后跃迁为 REJECTED）。",
-                allowed_roles=list(eff_resolvers),
-                affects_source=False,
-                preconditions=[
-                    sod_pre,
-                    assignee_pre,
-                    InvariantRuleSpec(
-                        name="work_card_rejectable_status",
-                        code="ILLEGAL_DOCUMENT_TRANSITION",
-                        target_type="WorkCard",
-                        id_param="card_id",
-                        must_hold={
-                            "op": "in",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": ["OPEN", "IN_PROGRESS", "SLA_BREACHED"]},
-                        },
-                        description="仅未终态 WorkCard 可驳回为 REJECTED。",
-                    ),
-                ],
-                mutations=[
-                    ActionMutationSpec(
-                        op="modify",
-                        object_type="WorkCard",
-                        id_param="card_id",
-                        set_fields={
-                            "status": {"lit": "REJECTED"},
-                            "resolved_by_actor_id": {"ref": "actor.actor_id"},
-                            "resolution_note": {
-                                "op": "if_else",
-                                "cond": {
-                                    "op": "ne",
-                                    "left": {"ref": "param.resolution_note"},
-                                    "right": {"lit": ""},
-                                },
-                                "then": {"ref": "param.resolution_note"},
-                                "else": {"ref": "obj.resolution_note"},
-                            },
-                        },
-                    ),
-                ],
-            ),
-            RejectWorkCardParams,
-        ),
-        (
-            ActionBlueprint(
-                name="mark_work_card_sla_breached",
-                description="标记超时未处理 WorkCard 为 SLA_BREACHED。",
-                allowed_roles=list(all_card_roles),
-                affects_source=False,
-                preconditions=[
-                    InvariantRuleSpec(
-                        name="work_card_sla_breachable_status",
-                        code="ILLEGAL_DOCUMENT_TRANSITION",
-                        target_type="WorkCard",
-                        id_param="card_id",
-                        must_hold={
-                            "op": "in",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": ["OPEN", "IN_PROGRESS", "SLA_BREACHED"]},
-                        },
-                        description="仅在途 WorkCard 可标记为 SLA_BREACHED。",
-                    ),
-                ],
-                mutations=[
-                    ActionMutationSpec(
-                        op="modify",
-                        object_type="WorkCard",
-                        id_param="card_id",
-                        set_fields={
-                            "status": {"lit": "SLA_BREACHED"},
-                            "resolution_note": {
-                                "op": "if_else",
-                                "cond": {
-                                    "op": "ne",
-                                    "left": {"ref": "param.resolution_note"},
-                                    "right": {"lit": ""},
-                                },
-                                "then": {"ref": "param.resolution_note"},
-                                "else": {"ref": "obj.resolution_note"},
-                            },
-                        },
-                    ),
-                ],
-            ),
-            MarkWorkCardSlaBreachedParams,
-        ),
-        (
-            ActionBlueprint(
-                name="cancel_work_card",
-                description="撤销不再需要的 WorkCard（仅原申请人或 steward/admin 可撤销）。",
-                allowed_roles=list(all_card_roles),
-                affects_source=False,
-                preconditions=[
-                    InvariantRuleSpec(
-                        name="cancel_work_card_authority",
-                        code="WORK_CARD_CANCEL_FORBIDDEN",
-                        target_type="WorkCard",
-                        id_param="card_id",
-                        must_hold=cancel_must_hold,
-                        description="仅原申请人或 steward/admin 可撤销 WorkCard。",
-                    ),
-                    InvariantRuleSpec(
-                        name="work_card_cancellable_status",
-                        code="ILLEGAL_DOCUMENT_TRANSITION",
-                        target_type="WorkCard",
-                        id_param="card_id",
-                        must_hold={
-                            "op": "in",
-                            "left": {"ref": "obj.status"},
-                            "right": {"lit": ["OPEN", "IN_PROGRESS", "SLA_BREACHED", "CANCELLED"]},
-                        },
-                        description="已批结或已驳回工单卡不可再撤销为 CANCELLED。",
-                    ),
-                ],
-                mutations=[
-                    ActionMutationSpec(
-                        op="modify",
-                        object_type="WorkCard",
-                        id_param="card_id",
-                        set_fields={
-                            "status": {"lit": "CANCELLED"},
-                            "resolution_note": {
-                                "op": "if_else",
-                                "cond": {
-                                    "op": "ne",
-                                    "left": {"ref": "param.resolution_note"},
-                                    "right": {"lit": ""},
-                                },
-                                "then": {"ref": "param.resolution_note"},
-                                "else": {"ref": "obj.resolution_note"},
-                            },
-                        },
-                    ),
-                ],
-            ),
-            CancelWorkCardParams,
-        ),
-    )
-
-    for act_bp, p_cls in rule_work_card_specs:
-        if act_bp.name not in target_spec.actions:
-            register_rule_action(target_spec, act_bp, params_cls=p_cls)
 
     target_spec.update_display(
         {
@@ -1016,10 +729,6 @@ def register_work_card_primitives(
             },
         }
     )
-
-    from open_ontology.induction.dsl import enforce_edit_function_contracts
-
-    enforce_edit_function_contracts(target_spec)
     return target_spec
 
 
@@ -1171,370 +880,3 @@ def submit_or_open_work_card(
         }
 
 
-def build_work_card_object_blueprint() -> dict[str, Any]:
-    """返回符合 L1 ``ObjectTypeBlueprint`` 结构的纯声明式 ``WorkCard`` 定义。"""
-    return {
-        "name": "WorkCard",
-        "archetype": "ProcessDocument",
-        "primary_key": "card_id",
-        "title_field": "requested_action",
-        "aggregate_root": True,
-        "owned": True,
-        "status_field": "status",
-        "initial_statuses": ["OPEN"],
-        "transitions": {k: list(v) for k, v in _WORK_CARD_TRANSITIONS.items()},
-        "fields": [
-            {"name": "card_id", "field_type": "str", "primary_key": True, "auto_id": True},
-            {"name": "card_kind", "field_type": "str", "default": "APPROVAL", "required": True},
-            {"name": "target_object_type", "field_type": "str", "required": True},
-            {"name": "target_object_id", "field_type": "str", "required": True},
-            {"name": "requested_action", "field_type": "str", "required": True},
-            {"name": "requested_params_json", "field_type": "str", "default": "{}"},
-            {"name": "requester_actor_id", "field_type": "str", "required": True},
-            {"name": "assignee_role", "field_type": "str", "default": "steward"},
-            {"name": "assignee_dept", "field_type": "str", "default": ""},
-            {"name": "status", "field_type": "str", "default": "OPEN"},
-            {"name": "sla_due_at", "field_type": "str", "default": ""},
-            {"name": "external_ref", "field_type": "str", "default": ""},
-            {"name": "resolution_note", "field_type": "str", "default": ""},
-            {"name": "claimed_by_actor_id", "field_type": "str", "default": ""},
-            {"name": "resolved_by_actor_id", "field_type": "str", "default": ""},
-        ],
-    }
-
-
-def build_work_card_invariant_blueprints() -> list[dict[str, Any]]:
-    """返回与 M1 ``WorkCard`` 原生规则等价的 L1 声明式 ``InvariantRuleSpec`` 列表。"""
-    return [
-        {
-            "name": "work_card_unique_active_intent",
-            "code": "DUPLICATE_ACTIVE_WORK_CARD",
-            "target_type": "WorkCard",
-            "when": {"op": "in", "left": {"ref": "obj.status"}, "right": {"lit": ["OPEN", "IN_PROGRESS"]}},
-            "must_hold": {
-                "op": "not_exists",
-                "object_type": "WorkCard",
-                "where": {
-                    "op": "and",
-                    "args": [
-                        {"op": "ne", "left": {"ref": "target.card_id"}, "right": {"ref": "obj.card_id"}},
-                        {"op": "eq", "left": {"ref": "target.card_kind"}, "right": {"ref": "obj.card_kind"}},
-                        {
-                            "op": "eq",
-                            "left": {"ref": "target.target_object_type"},
-                            "right": {"ref": "obj.target_object_type"},
-                        },
-                        {
-                            "op": "eq",
-                            "left": {"ref": "target.target_object_id"},
-                            "right": {"ref": "obj.target_object_id"},
-                        },
-                        {
-                            "op": "eq",
-                            "left": {"ref": "target.requested_action"},
-                            "right": {"ref": "obj.requested_action"},
-                        },
-                        {
-                            "op": "in",
-                            "left": {"ref": "target.status"},
-                            "right": {"lit": ["OPEN", "IN_PROGRESS"]},
-                        },
-                    ],
-                },
-            },
-            "description": "同一目标对象上的同类型同动作在途工单不得重复开卡。",
-        },
-        {
-            "name": "work_card_segregation_of_duties",
-            "code": "SOD_SELF_APPROVAL_FORBIDDEN",
-            "target_type": "WorkCard",
-            "when": {
-                "op": "and",
-                "args": [
-                    {"op": "in", "left": {"ref": "obj.status"}, "right": {"lit": ["COMPLETED", "REJECTED"]}},
-                    {"op": "ne", "left": {"ref": "obj.resolved_by_actor_id"}, "right": {"lit": ""}},
-                ],
-            },
-            "must_hold": {
-                "op": "ne",
-                "left": {"ref": "obj.resolved_by_actor_id"},
-                "right": {"ref": "obj.requester_actor_id"},
-            },
-            "description": "职责分离（SoD）：禁止 WorkCard 申请人自批自结。",
-        },
-    ]
-
-
-def build_work_card_action_blueprints(
-    *,
-    opener_roles: Sequence[str] = ("ai_agent", "steward", "admin"),
-    resolver_roles: Sequence[str] = ("steward", "admin"),
-) -> list[dict[str, Any]]:
-    """返回符合 L1 ``ActionBlueprint`` 结构的 ``WorkCard`` 全生命周期声明式动作族。"""
-    sod_pre = {
-        "name": "sod_no_self_resolution",
-        "code": "SOD_SELF_APPROVAL_FORBIDDEN",
-        "target_type": "WorkCard",
-        "id_param": "card_id",
-        "must_hold": {
-            "op": "ne",
-            "left": {"ref": "actor.actor_id"},
-            "right": {"ref": "obj.requester_actor_id"},
-        },
-        "description": "SoD: approver/resolver actor_id must differ from WorkCard.requester_actor_id.",
-    }
-    assignee_pre = {
-        "name": "assignee_role_match",
-        "code": "WORK_CARD_ASSIGNEE_MISMATCH",
-        "target_type": "WorkCard",
-        "id_param": "card_id",
-        "when": {"op": "ne", "left": {"ref": "obj.assignee_role"}, "right": {"lit": ""}},
-        "must_hold": {
-            "op": "or",
-            "args": [
-                {"op": "eq", "left": {"ref": "actor.role"}, "right": {"ref": "obj.assignee_role"}},
-                {"op": "eq", "left": {"ref": "actor.role"}, "right": {"lit": "admin"}},
-            ],
-        },
-        "description": "Actor role must match WorkCard.assignee_role or admin.",
-    }
-    all_roles = list(dict.fromkeys([*opener_roles, *resolver_roles]))
-    return [
-        {
-            "name": "open_work_card",
-            "allowed_roles": list(opener_roles),
-            "affects_source": False,
-            "params": [
-                {"name": "card_id", "field_type": "str", "required": True},
-                {"name": "card_kind", "field_type": "str", "default": "APPROVAL"},
-                {"name": "target_object_type", "field_type": "str", "required": True},
-                {"name": "target_object_id", "field_type": "str", "required": True},
-                {"name": "requested_action", "field_type": "str", "required": True},
-                {"name": "requested_params_json", "field_type": "str", "default": "{}"},
-                {"name": "assignee_role", "field_type": "str", "default": "steward"},
-                {"name": "assignee_dept", "field_type": "str", "default": ""},
-                {"name": "sla_due_at", "field_type": "str", "default": ""},
-                {"name": "external_ref", "field_type": "str", "default": ""},
-            ],
-            "mutations": [
-                {
-                    "op": "create",
-                    "object_type": "WorkCard",
-                    "id_param": "card_id",
-                    "set_fields": {
-                        "card_id": {"ref": "param.card_id"},
-                        "card_kind": {"ref": "param.card_kind"},
-                        "target_object_type": {"ref": "param.target_object_type"},
-                        "target_object_id": {"ref": "param.target_object_id"},
-                        "requested_action": {"ref": "param.requested_action"},
-                        "requested_params_json": {"ref": "param.requested_params_json"},
-                        "requester_actor_id": {"ref": "actor.actor_id"},
-                        "assignee_role": {"ref": "param.assignee_role"},
-                        "assignee_dept": {"ref": "param.assignee_dept"},
-                        "status": {"lit": "OPEN"},
-                        "sla_due_at": {"ref": "param.sla_due_at"},
-                        "external_ref": {"ref": "param.external_ref"},
-                    },
-                }
-            ],
-        },
-        {
-            "name": "claim_work_card",
-            "allowed_roles": list(resolver_roles),
-            "affects_source": False,
-            "params": [
-                {"name": "card_id", "field_type": "str", "required": True},
-                {"name": "external_ref", "field_type": "str", "default": ""},
-            ],
-            "preconditions": [assignee_pre],
-            "mutations": [
-                {
-                    "op": "modify",
-                    "object_type": "WorkCard",
-                    "id_param": "card_id",
-                    "set_fields": {
-                        "status": {"lit": "IN_PROGRESS"},
-                        "claimed_by_actor_id": {"ref": "actor.actor_id"},
-                        "external_ref": {"ref": "param.external_ref"},
-                    },
-                }
-            ],
-        },
-        {
-            "name": "complete_work_card",
-            "allowed_roles": list(resolver_roles),
-            "affects_source": False,
-            "params": [
-                {"name": "card_id", "field_type": "str", "required": True},
-                {"name": "resolution_note", "field_type": "str", "default": ""},
-                {"name": "external_ref", "field_type": "str", "default": ""},
-                {"name": "settled_run_id", "field_type": "str", "default": ""},
-            ],
-            "preconditions": [sod_pre, assignee_pre],
-            "mutations": [
-                {
-                    "op": "modify",
-                    "object_type": "WorkCard",
-                    "id_param": "card_id",
-                    "set_fields": {
-                        "status": {"lit": "COMPLETED"},
-                        "resolved_by_actor_id": {"ref": "actor.actor_id"},
-                        "resolution_note": {"ref": "param.resolution_note"},
-                        "external_ref": {
-                            "op": "if_else",
-                            "cond": {"op": "ne", "left": {"ref": "param.external_ref"}, "right": {"lit": ""}},
-                            "then": {"ref": "param.external_ref"},
-                            "else": {"ref": "obj.external_ref"},
-                        },
-                    },
-                }
-            ],
-        },
-        {
-            "name": "reject_work_card",
-            "allowed_roles": list(resolver_roles),
-            "affects_source": False,
-            "params": [
-                {"name": "card_id", "field_type": "str", "required": True},
-                {"name": "resolution_note", "field_type": "str", "default": ""},
-            ],
-            "preconditions": [sod_pre, assignee_pre],
-            "mutations": [
-                {
-                    "op": "modify",
-                    "object_type": "WorkCard",
-                    "id_param": "card_id",
-                    "set_fields": {
-                        "status": {"lit": "REJECTED"},
-                        "resolved_by_actor_id": {"ref": "actor.actor_id"},
-                        "resolution_note": {"ref": "param.resolution_note"},
-                    },
-                }
-            ],
-        },
-        {
-            "name": "mark_work_card_sla_breached",
-            "allowed_roles": all_roles,
-            "affects_source": False,
-            "params": [
-                {"name": "card_id", "field_type": "str", "required": True},
-                {"name": "resolution_note", "field_type": "str", "default": ""},
-            ],
-            "mutations": [
-                {
-                    "op": "modify",
-                    "object_type": "WorkCard",
-                    "id_param": "card_id",
-                    "set_fields": {
-                        "status": {"lit": "SLA_BREACHED"},
-                        "resolution_note": {"ref": "param.resolution_note"},
-                    },
-                }
-            ],
-        },
-        {
-            "name": "cancel_work_card",
-            "allowed_roles": all_roles,
-            "affects_source": False,
-            "params": [
-                {"name": "card_id", "field_type": "str", "required": True},
-                {"name": "resolution_note", "field_type": "str", "default": ""},
-            ],
-            "preconditions": [
-                {
-                    "name": "cancel_work_card_authority",
-                    "code": "WORK_CARD_CANCEL_FORBIDDEN",
-                    "target_type": "WorkCard",
-                    "id_param": "card_id",
-                    "must_hold": {
-                        "op": "or",
-                        "args": [
-                            {"op": "eq", "left": {"ref": "actor.actor_id"}, "right": {"ref": "obj.requester_actor_id"}},
-                            {"op": "in", "left": {"ref": "actor.role"}, "right": {"lit": ["steward", "admin"]}},
-                        ],
-                    },
-                }
-            ],
-            "mutations": [
-                {
-                    "op": "modify",
-                    "object_type": "WorkCard",
-                    "id_param": "card_id",
-                    "set_fields": {
-                        "status": {"lit": "CANCELLED"},
-                        "resolution_note": {"ref": "param.resolution_note"},
-                    },
-                }
-            ],
-        },
-    ]
-
-
-def build_no_active_work_card_precondition(
-    *,
-    target_object_type: str,
-    id_param: str,
-    name: str = "no_active_work_card_on_target",
-    code: str = "ACTIVE_WORK_CARD_BLOCKS_ACTION",
-) -> dict[str, Any]:
-    """生成阻断带在途 ``WorkCard`` 单据被直接撤单/篡改的 L1 ``InvariantRuleSpec`` 字典。"""
-    return {
-        "name": name,
-        "code": code,
-        "target_type": target_object_type,
-        "id_param": id_param,
-        "must_hold": {
-            "op": "not_exists",
-            "object_type": "WorkCard",
-            "where": {
-                "op": "and",
-                "args": [
-                    {"op": "eq", "left": {"ref": "target.target_object_type"}, "right": {"lit": target_object_type}},
-                    {"op": "eq", "left": {"ref": "target.target_object_id"}, "right": {"ref": f"param.{id_param}"}},
-                    {"op": "in", "left": {"ref": "target.status"}, "right": {"lit": ["OPEN", "IN_PROGRESS"]}},
-                ],
-            },
-        },
-        "description": f"Cannot execute while active OPEN/IN_PROGRESS WorkCard exists for {target_object_type}.",
-    }
-
-
-def build_business_seed_ontology() -> Any:
-    """将 ``business_ontology`` 封装为可供符号训练器插拔的企业领域种子本体论底座。"""
-    from open_ontology.induction.seed import seed_from_spec
-
-    return seed_from_spec(
-        seed_id="business_ontology",
-        domain_name="Enterprise Business & ERP",
-        base_spec=spec,
-        description=(
-            "企业商业领域通用种子本体：提供 MasterEntity（主数据）、ProcessDocument（状态机单据）、"
-            "BalanceLedger（非负+账证守恒台账）、EventVoucher（只追加不可变凭证）四大原型，"
-            "以及统一协作工单 WorkCard（Approval / Human Task / Dept Work）及其 t1 现场重算执行范式。"
-        ),
-        archetype_role_hints={
-            "MasterEntity": ("master_data", "low_frequency_reference", "aggregate_root"),
-            "ProcessDocument": ("lifecycle_state_machine", "workflow_document", "approval_subject"),
-            "BalanceLedger": ("stock_or_balance_accumulator", "voucher_conserved", "non_negative"),
-            "EventVoucher": ("append_only_fact", "ledger_delta_entry", "audit_voucher"),
-        },
-        default_archetype="ObjectType",
-        extra_prior_notes=(
-            "Cohesive Decision Domain Principle: one accounting entity / unified synchronous control loop maps to one unified OntologySpec, anchored by an explicit AccountingEntity dimension for balance conservation.",
-            "Multi-entity group coordination models AccountingEntity as a first-class ledger/scope dimension inside the unified ontology instead of splitting isolated specs.",
-            "Internal non-financial collaboration domains without shared pre-write guardrails belong in separate lightweight ontology specs.",
-            "Anti-God-Object discipline: anchor shared counterparties and materials in lean MasterEntity types (e.g., Party + CustomerRole/SupplierRole facets) rather than wide 100-column tables.",
-            "Expose role/context-filtered ScopedViewSpec projections to downstream agents to keep C_agent small without fracturing synchronous invariants.",
-            "Unified Collaboration WorkCard Principle: approvals, human tasks, and department work items use first-class M1 WorkCard(ProcessDocument) storing only raw intent (never cached object_diff_json), enforcing SoD (requester != resolver) and live t1 re-execution upon APPROVAL completion.",
-            "Every BalanceLedger numeric balance field mutated by an action MUST declare "
-            "voucher_delta_rules and emit matching EventVoucher delta records in the same transaction.",
-            "Every ProcessDocument status field MUST follow declared finite-state transitions.",
-            "Every EventVoucher record is append-only and immutable after creation.",
-        ),
-        provides_non_negative=True,
-        provides_fsm=True,
-        provides_balance_conservation=True,
-    )
-
-
-BUSINESS_SEED_ONTOLOGY = build_business_seed_ontology()

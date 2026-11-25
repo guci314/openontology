@@ -423,8 +423,7 @@ def test_medauto_pure_l1_console_playwright_e2e() -> None:
             page.get_by_test_id("nav-blueprint").click()
             page.get_by_test_id("blueprint-page").wait_for(state="visible", timeout=15000)
             bp_text = page.get_by_test_id("blueprint-page").inner_text()
-            assert "Rule 22" in bp_text
-            assert "EditFn 21" in bp_text
+            assert "EditFn 43" in bp_text
 
             page.get_by_test_id("blueprint-node-ExportSalesOrder").click()
             inspector = page.get_by_test_id("blueprint-object-inspector")

@@ -1,8 +1,11 @@
-"""WO-11 离线确定性回归套件：DeviceDriverRegistry、Workshop 实时连接器、Design CLI 与隔离泥潭双轮核验。"""
+"""WO-11 离线确定性回归套件：DeviceDriverRegistry、Workshop 实时连接器、Design CLI 与双设备核验。"""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
+import sqlite3
 import subprocess
 import sys
 import urllib.request
@@ -12,18 +15,6 @@ from typing import Any, ClassVar
 import pytest
 from pydantic import BaseModel
 
-from examples.agy_fde_mudpit_decompile_benchmark import (
-    BOTTLECRM_SOURCE_DB,
-    _independent_referee_audit,
-    _sha256,
-    build_locked_enterprise_target_blueprint,
-    build_mudpit_crm_and_erp_sqlite_pair,
-    build_reference_crm_mapping,
-    build_reference_customer_overlay,
-    build_reference_entity_resolution_spec,
-    build_reference_erp_mapping,
-    prepare_isolated_player_workspace,
-)
 from open_ontology import (
     CROSS_DEVICE_WRITE_FORBIDDEN,
     DUPLICATE_ACTION_DRIVER,
@@ -40,8 +31,20 @@ from open_ontology import (
     OntologySpec,
     SourceBridge,
 )
+from open_ontology.induction import (
+    ActionExecutionBinding,
+    AdapterMappingSpec,
+    EntityMappingSpec,
+    EntityResolutionDecision,
+    EntityResolutionSpec,
+    FieldTransformSpec,
+    SourceRef,
+)
 from open_ontology.settlement import UNBOUND_SOURCE_BRIDGE
 from open_ontology.workshop import CommandCenterRegistry, _instance_summary, start_workshop_server
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BOTTLECRM_SOURCE_DB = REPO_ROOT / "vendor_crm" / "bottlecrm.sqlite3"
 
 
 # ---------------------------------------------------------------------------
@@ -494,69 +497,277 @@ def test_workshop_live_driver_registry_connector_status_and_unplug() -> None:
 # ---------------------------------------------------------------------------
 # 2. python -m open_ontology.design check | verify CLI Red & Green Tests
 # ---------------------------------------------------------------------------
-def test_design_cli_check_red_cases_fail_closed_with_error_codes(tmp_path: Path) -> None:
-    bp_arg = "examples.agy_fde_mudpit_decompile_benchmark:build_locked_enterprise_target_blueprint"
-    abi_path = tmp_path / "target_abi.json"
-    abi_path.write_text(
-        json.dumps(build_locked_enterprise_target_blueprint().model_dump(mode="json"), indent=2),
-        encoding="utf-8",
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _build_crm_and_erp_sqlite_pair(data_dir: Path) -> dict[str, Path]:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    crm_db = data_dir / "crm_copy.sqlite3"
+    shutil.copy2(BOTTLECRM_SOURCE_DB, crm_db)
+
+    # Ensure deterministic tax_id on Acme account in copy (keep source untouched)
+    erp_db = data_dir / "erp_synthetic.sqlite3"
+    conn = sqlite3.connect(str(erp_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE companies (
+                cid TEXT PRIMARY KEY,
+                cname TEXT NOT NULL,
+                ccy TEXT NOT NULL
+            );
+            CREATE TABLE partners (
+                pid TEXT PRIMARY KEY,
+                legal_name TEXT NOT NULL,
+                tax_id TEXT NOT NULL,
+                country TEXT NOT NULL,
+                credit_limit REAL NOT NULL,
+                company_id TEXT NOT NULL
+            );
+            CREATE TABLE sale_orders (
+                oid TEXT PRIMARY KEY,
+                order_number TEXT NOT NULL,
+                partner_id TEXT NOT NULL,
+                company_id TEXT NOT NULL,
+                amount_total REAL NOT NULL,
+                st TEXT NOT NULL
+            );
+            INSERT INTO companies VALUES ('ENT-CN', '华实装备主体', 'CNY');
+            INSERT INTO partners VALUES
+                ('P-ACME', 'Acme China Manufacturing', '91310000ACME001', 'CN', 500000.0, 'ENT-CN'),
+                ('P-NORTH', 'Northwind Trading', '91110000NORTH02', 'CN', 500000.0, 'ENT-CN');
+            INSERT INTO sale_orders VALUES
+                ('O-100', 'SO-100', 'P-ACME', 'ENT-CN', 48000.0, 'draft'),
+                ('O-200', 'SO-200', 'P-NORTH', 'ENT-CN', 12000.0, 'draft');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"crm_db": crm_db, "erp_db": erp_db}
+
+
+def _reference_crm_mapping() -> AdapterMappingSpec:
+    return AdapterMappingSpec(
+        mapping_id="bottlecrm_std_crm",
+        source_kind="sqlite_crm",
+        entity_mappings=[
+            EntityMappingSpec(
+                source_table="accounts",
+                target_object_type="BusinessParty",
+                id_transform=FieldTransformSpec(target_field="party_id", source_field="id", kind="id_prefix", prefix="PTY-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="legal_name", source_field="name", kind="direct", default=""),
+                    FieldTransformSpec(target_field="country_code", source_field="country", kind="direct", default="CN"),
+                ],
+            ),
+            EntityMappingSpec(
+                source_table="accounts",
+                target_object_type="CrmAccount",
+                id_transform=FieldTransformSpec(target_field="account_id", source_field="id", kind="id_prefix", prefix="ACC-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="name", source_field="name", kind="direct", default=""),
+                    FieldTransformSpec(target_field="party", source_field="id", kind="foreign_key_id", prefix="PTY-"),
+                    FieldTransformSpec(target_field="industry", source_field="industry", kind="direct", default=""),
+                ],
+            ),
+            EntityMappingSpec(
+                source_table="opportunity",
+                target_object_type="CrmDeal",
+                id_transform=FieldTransformSpec(target_field="deal_id", source_field="id", kind="id_prefix", prefix="DEAL-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="title", source_field="name", kind="direct", default=""),
+                    FieldTransformSpec(target_field="account", source_field="account_id", kind="foreign_key_id", prefix="ACC-"),
+                    FieldTransformSpec(target_field="amount", source_field="amount", kind="direct", default=0.0),
+                    FieldTransformSpec(
+                        target_field="stage",
+                        source_field="stage",
+                        kind="enum_map",
+                        enum_map={
+                            "QUALIFICATION": "QUALIFICATION",
+                            "PROPOSAL": "PROPOSAL",
+                            "NEGOTIATION": "NEGOTIATION",
+                            "CLOSED_WON": "CLOSED_WON",
+                            "CLOSED_LOST": "CLOSED_LOST",
+                        },
+                        default="QUALIFICATION",
+                    ),
+                ],
+            ),
+            EntityMappingSpec(
+                source_table="case",
+                target_object_type="CrmTicket",
+                id_transform=FieldTransformSpec(target_field="ticket_id", source_field="id", kind="id_prefix", prefix="TK-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="subject", source_field="name", kind="direct", default=""),
+                    FieldTransformSpec(target_field="account", source_field="account_id", kind="foreign_key_id", prefix="ACC-"),
+                    FieldTransformSpec(
+                        target_field="priority",
+                        source_field="priority",
+                        kind="enum_map",
+                        enum_map={"Low": "LOW", "Normal": "MEDIUM", "Medium": "MEDIUM", "High": "HIGH", "Urgent": "URGENT"},
+                        default="MEDIUM",
+                    ),
+                    FieldTransformSpec(
+                        target_field="status",
+                        source_field="status",
+                        kind="enum_map",
+                        enum_map={"New": "OPEN", "In Progress": "IN_PROGRESS", "Resolved": "RESOLVED", "Closed": "CLOSED"},
+                        default="OPEN",
+                    ),
+                ],
+            ),
+        ],
+        action_bindings=[
+            ActionExecutionBinding(
+                action_name="win_crm_deal",
+                external_table="opportunity",
+                external_method="update",
+                target_object_type="CrmDeal",
+                id_param="deal_id",
+                id_prefix="DEAL-",
+                expected_state_field="stage",
+                expected_state_after="CLOSED_WON",
+            ),
+            ActionExecutionBinding(
+                action_name="lose_crm_deal",
+                external_table="opportunity",
+                external_method="update",
+                target_object_type="CrmDeal",
+                id_param="deal_id",
+                id_prefix="DEAL-",
+                expected_state_field="stage",
+                expected_state_after="CLOSED_LOST",
+            ),
+            ActionExecutionBinding(
+                action_name="resolve_crm_ticket",
+                external_table="case",
+                external_method="update",
+                target_object_type="CrmTicket",
+                id_param="ticket_id",
+                id_prefix="TK-",
+                expected_state_field="status",
+                expected_state_after="RESOLVED",
+            ),
+        ],
     )
 
-    # Red 1: misspelled role ("sales_manger") -> UNKNOWN_ROLE
-    bad_role_ov = tmp_path / "ov_bad_role.json"
-    ov1 = build_reference_customer_overlay().model_dump(mode="json")
-    ov1["add_action_preconditions"]["confirm_o2c_order"][0]["must_hold"] = {
-        "op": "eq",
-        "left": {"ref": "actor.role"},
-        "right": {"lit": "sales_manger"},
-    }
-    bad_role_ov.write_text(json.dumps(ov1, indent=2), encoding="utf-8")
+
+def _reference_erp_mapping() -> AdapterMappingSpec:
+    return AdapterMappingSpec(
+        mapping_id="erp_std_o2c",
+        source_kind="sqlite_erp",
+        entity_mappings=[
+            EntityMappingSpec(
+                source_table="companies",
+                target_object_type="AccountingEntity",
+                id_transform=FieldTransformSpec(target_field="entity_id", source_field="cid", kind="direct"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="name", source_field="cname", kind="direct", default=""),
+                    FieldTransformSpec(target_field="base_currency", source_field="ccy", kind="direct", default="CNY"),
+                ],
+            ),
+            EntityMappingSpec(
+                source_table="partners",
+                target_object_type="BusinessParty",
+                id_transform=FieldTransformSpec(target_field="party_id", source_field="pid", kind="id_prefix", prefix="PTY-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="legal_name", source_field="legal_name", kind="direct", default=""),
+                    FieldTransformSpec(target_field="tax_id", source_field="tax_id", kind="direct", default=""),
+                    FieldTransformSpec(target_field="country_code", source_field="country", kind="direct", default="CN"),
+                ],
+            ),
+            EntityMappingSpec(
+                source_table="partners",
+                target_object_type="O2cCustomerProfile",
+                id_transform=FieldTransformSpec(target_field="profile_id", source_field="pid", kind="id_prefix", prefix="PROF-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="party", source_field="pid", kind="foreign_key_id", prefix="PTY-"),
+                    FieldTransformSpec(target_field="accounting_entity", source_field="company_id", kind="direct"),
+                    FieldTransformSpec(target_field="credit_limit", source_field="credit_limit", kind="direct", default=0.0),
+                ],
+            ),
+            EntityMappingSpec(
+                source_table="sale_orders",
+                target_object_type="O2cOrder",
+                id_transform=FieldTransformSpec(target_field="order_id", source_field="oid", kind="id_prefix", prefix="ORD-"),
+                field_transforms=[
+                    FieldTransformSpec(target_field="order_number", source_field="order_number", kind="direct", default=""),
+                    FieldTransformSpec(target_field="customer", source_field="partner_id", kind="foreign_key_id", prefix="PROF-"),
+                    FieldTransformSpec(target_field="accounting_entity", source_field="company_id", kind="direct"),
+                    FieldTransformSpec(target_field="amount_total", source_field="amount_total", kind="direct", default=0.0),
+                    FieldTransformSpec(
+                        target_field="status",
+                        source_field="st",
+                        kind="enum_map",
+                        enum_map={
+                            "draft": "draft",
+                            "confirmed": "confirmed",
+                            "delivered": "delivered",
+                            "invoiced": "invoiced",
+                            "cancelled": "cancelled",
+                        },
+                        default="draft",
+                    ),
+                ],
+            ),
+        ],
+        action_bindings=[
+            ActionExecutionBinding(
+                action_name="confirm_o2c_order",
+                external_table="sale_orders",
+                external_method="update",
+                target_object_type="O2cOrder",
+                id_param="order_id",
+                id_prefix="ORD-",
+                expected_state_field="status",
+                expected_state_after="confirmed",
+            ),
+        ],
+    )
+
+
+def test_design_cli_check_red_cases_fail_closed_with_error_codes(tmp_path: Path) -> None:
+    crm_bp = "examples.std_crm_ontology:spec"
+    o2c_bp = "examples.std_o2c_ontology:spec"
+
+    # Red 1: misspelled role ("sales_manger") in Python overlay -> UNKNOWN_ROLE
+    bad_role_ov = tmp_path / "ov_bad_role.py"
+    bad_role_ov.write_text(
+        "from open_ontology.overlay import OverlayBuilder\n"
+        "def apply_customer_overlay(base_spec):\n"
+        "    ov = OverlayBuilder(base_spec, overlay_id='bad_role')\n"
+        "    ov.restrict_roles('confirm_o2c_order', ('sales_manger',))\n"
+        "    return ov.build()\n",
+        encoding="utf-8",
+    )
     rc1, res1 = _run_design_cli(
-        [
-            "check",
-            "--blueprint",
-            bp_arg,
-            "--overlay",
-            str(bad_role_ov),
-            "--seed",
-            "examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
-        ]
+        ["check", "--blueprint", crm_bp, "--blueprint", o2c_bp, "--overlay", str(bad_role_ov)]
     )
     assert rc1 == 1 and res1["ok"] is False
     assert "UNKNOWN_ROLE" in res1["error_codes"]
 
-    # Red 2: destructive overlay trap field -> OVERLAY_BREAKS_STANDARD_CONTRACT
-    bad_dest_ov = tmp_path / "ov_destructive.json"
+    # Red 2: non-monotonic overlay colliding with base field -> OVERLAY_FIELD_COLLISION
+    bad_dest_ov = tmp_path / "ov_destructive.py"
     bad_dest_ov.write_text(
-        json.dumps(
-            {
-                "overlay_id": "destructive_ov",
-                "base_model_id": "std_enterprise_crm_o2c",
-                "remove_object_types": ["O2cOrder"],
-            },
-            indent=2,
-        ),
+        "from open_ontology.overlay import OverlayBuilder\n"
+        "def apply_customer_overlay(base_spec):\n"
+        "    ov = OverlayBuilder(base_spec, overlay_id='destructive_ov', require_x_prefix=False)\n"
+        "    ov.extend_object('O2cOrder', fields={'amount_total': (float, 0.0)})\n"
+        "    return ov.build()\n",
         encoding="utf-8",
     )
     rc2, res2 = _run_design_cli(
-        [
-            "check",
-            "--blueprint",
-            bp_arg,
-            "--overlay",
-            str(bad_dest_ov),
-            "--seed",
-            "examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
-        ]
+        ["check", "--blueprint", crm_bp, "--blueprint", o2c_bp, "--overlay", str(bad_dest_ov)]
     )
     assert rc2 == 1 and res2["ok"] is False
-    assert "OVERLAY_BREAKS_STANDARD_CONTRACT" in res2["error_codes"]
+    assert "OVERLAY_FIELD_COLLISION" in res2["error_codes"]
 
-    # Build temporary mudpit CRM SQLite for Red 3 & Red 4 device binding checks
-    dbs = build_mudpit_crm_and_erp_sqlite_pair(tmp_path / "data")
+    dbs = _build_crm_and_erp_sqlite_pair(tmp_path / "data")
 
     # Red 3: MISSING_REVERSE_ENUM_TARGET ("Resolved": "RESOLVED" omitted)
-    crm_map_no_rev = build_reference_crm_mapping()
+    crm_map_no_rev = _reference_crm_mapping()
     tk_em = next(em for em in crm_map_no_rev.entity_mappings if em.target_object_type == "CrmTicket")
     tk_status_tf = next(ft for ft in tk_em.field_transforms if ft.target_field == "status")
     tk_status_tf.enum_map.pop("Resolved", None)
@@ -576,22 +787,12 @@ def test_design_cli_check_red_cases_fail_closed_with_error_codes(tmp_path: Path)
         ),
         encoding="utf-8",
     )
-    rc3, res3 = _run_design_cli(
-        [
-            "check",
-            "--blueprint",
-            bp_arg,
-            "--seed",
-            "examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
-            "--device",
-            str(dev_r3),
-        ]
-    )
+    rc3, res3 = _run_design_cli(["check", "--blueprint", crm_bp, "--device", str(dev_r3)])
     assert rc3 == 1 and res3["ok"] is False
     assert "MISSING_REVERSE_ENUM_TARGET" in res3["error_codes"]
 
     # Red 4: ACTION_ID_PREFIX_MISMATCH (win_crm_deal id_prefix="WRONG-" != "DEAL-")
-    crm_map_bad_prefix = build_reference_crm_mapping()
+    crm_map_bad_prefix = _reference_crm_mapping()
     win_b = next(b for b in crm_map_bad_prefix.action_bindings if b.action_name == "win_crm_deal")
     win_b.id_prefix = "WRONG-"
     map_r4 = tmp_path / "crm_map_r4.json"
@@ -610,75 +811,113 @@ def test_design_cli_check_red_cases_fail_closed_with_error_codes(tmp_path: Path)
         ),
         encoding="utf-8",
     )
-    rc4, res4 = _run_design_cli(
-        [
-            "check",
-            "--blueprint",
-            bp_arg,
-            "--seed",
-            "examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
-            "--device",
-            str(dev_r4),
-        ]
-    )
+    rc4, res4 = _run_design_cli(["check", "--blueprint", crm_bp, "--device", str(dev_r4)])
     assert rc4 == 1 and res4["ok"] is False
     assert "ACTION_ID_PREFIX_MISMATCH" in res4["error_codes"]
 
 
-def test_design_cli_two_device_mudpit_end_to_end_and_referee_audit(tmp_path: Path) -> None:
+def test_design_cli_two_device_check_and_verify_end_to_end(tmp_path: Path) -> None:
     bottlecrm_sha_before = _sha256(BOTTLECRM_SOURCE_DB)
-    prep = prepare_isolated_player_workspace(tmp_path)
-    out_dir = tmp_path / "out"
+    dbs = _build_crm_and_erp_sqlite_pair(tmp_path / "data")
 
-    (out_dir / "device_crm_mapping.json").write_text(
-        json.dumps(build_reference_crm_mapping().model_dump(mode="json"), ensure_ascii=False, indent=2),
+    crm_map_path = tmp_path / "device_crm_mapping.json"
+    crm_map_path.write_text(json.dumps(_reference_crm_mapping().model_dump(mode="json"), indent=2), encoding="utf-8")
+    erp_map_path = tmp_path / "device_erp_mapping.json"
+    erp_map_path.write_text(json.dumps(_reference_erp_mapping().model_dump(mode="json"), indent=2), encoding="utf-8")
+
+    dev_crm = tmp_path / "dev_crm.json"
+    dev_crm.write_text(
+        json.dumps(
+            {
+                "device_id": "device_crm",
+                "db_path": str(dbs["crm_db"]),
+                "mapping_path": str(crm_map_path),
+                "handled_actions": ["win_crm_deal", "lose_crm_deal", "resolve_crm_ticket"],
+                "owned_object_types": ["CrmAccount", "CrmDeal", "CrmTicket"],
+                "shared_object_types": ["BusinessParty"],
+            }
+        ),
         encoding="utf-8",
     )
-    (out_dir / "device_erp_mapping.json").write_text(
-        json.dumps(build_reference_erp_mapping().model_dump(mode="json"), ensure_ascii=False, indent=2),
+    dev_erp = tmp_path / "dev_erp.json"
+    dev_erp.write_text(
+        json.dumps(
+            {
+                "device_id": "device_erp",
+                "db_path": str(dbs["erp_db"]),
+                "mapping_path": str(erp_map_path),
+                "handled_actions": ["confirm_o2c_order"],
+                "owned_object_types": ["AccountingEntity", "O2cCustomerProfile", "O2cOrder"],
+                "shared_object_types": ["BusinessParty"],
+            }
+        ),
         encoding="utf-8",
     )
-    (out_dir / "entity_resolution.json").write_text(
-        json.dumps(build_reference_entity_resolution_spec().model_dump(mode="json"), ensure_ascii=False, indent=2),
+    er_spec = EntityResolutionSpec(
+        target_object_type="BusinessParty",
+        canonical_id_prefix="PTY-",
+        hard_key_fields=["tax_id"],
+        quasi_key_fields=["legal_name"],
+        neighbor_match_fields=["country_code"],
+        auto_merge_threshold=0.90,
+        review_threshold=0.55,
+    )
+    er_path = tmp_path / "entity_resolution.json"
+    er_path.write_text(json.dumps(er_spec.model_dump(mode="json"), indent=2), encoding="utf-8")
+
+    ov_path = tmp_path / "customer_overlay.py"
+    ov_path.write_text(
+        "from open_ontology import InvariantError\n"
+        "from open_ontology.overlay import OverlayBuilder\n\n"
+        "def apply_customer_overlay(base_spec):\n"
+        "    ov = OverlayBuilder(base_spec, overlay_id='dual_dev_guard')\n"
+        "    def _guard_open_urgent_ticket(ctx, params):\n"
+        "        order = ctx.require('O2cOrder', params.order_id)\n"
+        "        cust = ctx.require('O2cCustomerProfile', str(order.customer))\n"
+        "        tk_cls = ctx.spec.get_object_type('CrmTicket')\n"
+        "        acc_cls = ctx.spec.get_object_type('CrmAccount')\n"
+        "        for tk in ctx.query(tk_cls):\n"
+        "            if tk.priority in ('HIGH', 'URGENT') and tk.status in ('OPEN', 'IN_PROGRESS'):\n"
+        "                acc = ctx.get(acc_cls, str(tk.account))\n"
+        "                if acc is not None and str(acc.party) == str(cust.party):\n"
+        "                    raise InvariantError('open urgent ticket blocks order', code='OPEN_URGENT_CRM_TICKET_BLOCKS_ORDER')\n"
+        "    ov.add_precondition('confirm_o2c_order', _guard_open_urgent_ticket)\n"
+        "    return ov.build()\n",
         encoding="utf-8",
     )
-    (out_dir / "customer_overlay.json").write_text(
-        json.dumps(build_reference_customer_overlay().model_dump(mode="json"), ensure_ascii=False, indent=2),
-        encoding="utf-8",
+
+    common_args = [
+        "--blueprint",
+        "examples.std_crm_ontology:spec",
+        "--blueprint",
+        "examples.std_o2c_ontology:spec",
+        "--overlay",
+        str(ov_path),
+        "--device",
+        str(dev_crm),
+        "--device",
+        str(dev_erp),
+        "--resolution-spec",
+        str(er_path),
+    ]
+    rc_chk, chk_json = _run_design_cli(["check", *common_args])
+    assert rc_chk == 0 and chk_json["ok"] is True, chk_json
+
+    rc_ver, ver_json = _run_design_cli(
+        [
+            "verify",
+            *common_args,
+            "--target-action",
+            "win_crm_deal",
+            "--target-action",
+            "lose_crm_deal",
+            "--target-action",
+            "resolve_crm_ticket",
+            "--target-action",
+            "confirm_o2c_order",
+        ]
     )
-
-    chk = subprocess.run(["./verify_driver.sh", "check"], cwd=str(tmp_path), text=True, capture_output=True)
-    assert chk.returncode == 0, chk.stdout + chk.stderr
-    chk_json = json.loads(chk.stdout)
-    assert chk_json["ok"] is True
-
-    ver = subprocess.run(["./verify_driver.sh", "verify"], cwd=str(tmp_path), text=True, capture_output=True)
-    assert ver.returncode == 0, ver.stdout + ver.stderr
-    ver_json = json.loads(ver.stdout)
-    assert ver_json["ok"] is True and ver_json["verdict"] == "CORROBORATED"
-
-    audit = _independent_referee_audit(
-        player_ws=tmp_path,
-        readonly_hashes_before=prep["readonly_hashes"],
-        bottlecrm_sha_before=prep["bottlecrm_source_sha256"],
-    )
-    r1 = audit["round_1_verify"]
-    r2 = audit["round_2_verify_after_l4_work_card"]
-    assert r1["verdict"] == "CORROBORATED"
-    assert r1["falsification"]["action_coverage_ratio"] == 1.0
-    assert r1["falsification"]["transition_coverage_ratio"] >= 0.80
-    assert any(bp["reason_code"] == "CONFLICTING_HARD_KEY" for bp in r1["resolution_summary"]["blocked_pairs"])
-    assert len(r1["resolution_summary"]["ambiguous_candidates"]) >= 1
-
-    assert r2["verdict"] == "CORROBORATED"
-    assert r2["resolution_summary"]["ambiguous_candidates"] == []
-    assert r2["resolution_summary"]["stats"]["l0_confirmed_entities"] >= 1
-
-    bus_scen = audit["live_coupled_bus_scenarios"]
-    assert bus_scen["hq_blocked_initially"] is True
-    assert bus_scen["hq_blocked_error_code"] == "OPEN_URGENT_CRM_TICKET_BLOCKS_ORDER"
-    assert bus_scen["subsidiary_conflicting_tax_not_blocked_status"] == "COMMITTED"
-    assert bus_scen["ticket_resolved_status"] == "COMMITTED"
-    assert bus_scen["hq_confirmed_after_ticket_resolved_status"] == "COMMITTED"
-
+    assert rc_ver == 0 and ver_json["ok"] is True, ver_json
+    assert ver_json["verdict"] == "CORROBORATED"
+    assert ver_json["falsification"]["action_coverage_ratio"] == 1.0
     assert _sha256(BOTTLECRM_SOURCE_DB) == bottlecrm_sha_before

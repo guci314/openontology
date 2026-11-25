@@ -10,15 +10,17 @@
    词边界正则反向扫描 ``open_ontology/**`` 代码、非 docstring 字符串与 ``ui_display.json``，并封杀
    任何供应商耦合标识；
 4. 门禁 4（M2 跨领域盲测）：使用完全虚构领域（``Starship / WarpCore / Sector``）
-   端到端跑通 ``OntologyRuntime`` / ``OntologyMCTSPlanner`` / ``describe_tbox`` / ``SymbolicCrucible``；
+   端到端跑通 ``OntologyRuntime`` / ``OntologyMCTSPlanner`` / ``describe_tbox`` / ``export_spec_blueprint`` / ``OverlayBuilder``；
 5. 门禁 5（纯同步无挂起 M2 铁笼）：校验 ``open_ontology/schema.sql`` 六表结构及动作账本状态约束仅允许
    ``('COMMITTED', 'REVERTED', 'REJECTED')``，并校验 ``open_ontology/**`` 对退役 M2 挂起/两相审批符号零命中；
 6. 门禁 6（Pure Runtime 零例外铁笼）：锁定 ``open_ontology`` 10 模块纯同步闭环，严禁延迟加载/引用 Design-Time、
-   Workshop、MCTS/MPC 或 ModelViews；
+   Workshop、MCTS/MPC、ModelViews、Overlay 或 Blueprint；
 7. 门禁 7（常识细腰零耦合域间隔离）：动态发现全部 ``examples/std_*_ontology.py``，强制非 ``std_core_ontology``
    标准域模块零同级交叉导入、声明式蓝图 ``imports`` 与 ``relations.target_type`` 严格收束于本域对象与常识细腰核心；
-8. 门禁 8（反 xtUML 与 ``@spec.action`` 退役铁笼）：确认 ``OntologySpec.action`` 彻底移除、全仓零 ``.action(`` AST 注册残留、
-   声明式 DSL 与动作突变原语严禁图灵完备循环、标准本体全部动作实现归属 ``rule | edit_function``。
+8. 门禁 8（Code-First 动力学三分法与 DOAL/Z3/M2.5 退役铁笼）：确认 ``OntologySpec.action`` 与 ``declare_rule_action``
+   彻底移除、全仓零 ``.action(`` AST 注册残留、零 ``z3``/``prover``/``contract_gate``/``dsl`` 残留、
+   ``blueprint.py <= 550`` 行纯只读投影、``overlay.py <= 350`` 行单调扩展、``runtime.py <= 1,335`` 行，
+   所有本体动作实现归属原生 Python ``edit_function``。
 """
 
 from __future__ import annotations
@@ -33,20 +35,11 @@ from pathlib import Path
 from pydantic import BaseModel
 
 import open_ontology
-from open_ontology import Actor, OntologyRuntime, OntologySpec
-from open_ontology.induction import (
-    ActionBlueprint,
-    ActionMutationSpec,
-    CrucibleContext,
-    DeclarativeBlueprint,
-    FieldSpec,
-    InvariantRuleSpec,
-    ObjectTypeBlueprint,
-    ReplayEvent,
-    SymbolicCrucible,
-)
+from open_ontology import Actor, InvariantError, OntologyRuntime, OntologySpec
+from open_ontology.blueprint import DeclarativeBlueprint, export_spec_blueprint
 from open_ontology.mcts import OntologyMCTSPlanner
 from open_ontology.model_views import describe_tbox
+from open_ontology.overlay import OverlayBuilder
 from open_ontology.spec import ObjectProperty, ObjectType
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -88,8 +81,8 @@ _ALLOWED_M1_STDLIB_AND_SDK = frozenset(
         "uuid",
         "pydantic",
         "open_ontology.spec",
-        "open_ontology.induction.seed",
-        "open_ontology.induction.dsl",
+        "open_ontology.blueprint",
+        "open_ontology.overlay",
         "examples.business_ontology",
         "examples.std_core_ontology",
     }
@@ -125,7 +118,6 @@ _TRANSPORT_EXEMPT_FILES = frozenset(
         PKG_ROOT / "workshop.py",
         PKG_ROOT / "meta_admin.py",
         PKG_ROOT / "webhooks.py",
-        PKG_ROOT / "induction" / "backends.py",
     }
 )
 
@@ -260,12 +252,10 @@ def test_gate1_m1_ontologies_strict_ast_import_whitelist() -> None:
 def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() -> None:
     """M2 内核递归门禁：禁 static/dynamic import examples，禁非法 IO，禁夹带业务 ObjectType。"""
     meta_ontology_paths = {
-        (PKG_ROOT / "induction" / "governance.py").resolve(),
         (PKG_ROOT / "meta_admin.py").resolve(),
     }
     meta_ontology_modules = frozenset(
         {
-            "open_ontology.induction.governance",
             "open_ontology.meta_admin",
         }
     )
@@ -545,102 +535,34 @@ def test_gate4_fictional_domain_blind_m2_contract() -> None:
         rt.submit_action("JUMP-1", "jump_sector", {"ship_id": "SS-01", "target_sector": "omega"}, nav)
         assert rt.get_object(Starship, "SS-01", nav).sector == "omega"
 
-        blind_bp = DeclarativeBlueprint(
-            model_id="starship_blind",
-            version="1.0.0",
-            object_types=[
-                ObjectTypeBlueprint(
-                    name="WarpCore",
-                    primary_key="core_id",
-                    title_field="label",
-                    fields=[
-                        FieldSpec(name="core_id", field_type="str", primary_key=True, required=True),
-                        FieldSpec(name="label", field_type="str", required=True),
-                        FieldSpec(name="output_gw", field_type="int", default=100, non_negative=True),
-                    ],
-                ),
-                ObjectTypeBlueprint(
-                    name="Starship",
-                    primary_key="ship_id",
-                    title_field="callsign",
-                    fields=[
-                        FieldSpec(name="ship_id", field_type="str", primary_key=True, required=True),
-                        FieldSpec(name="callsign", field_type="str", required=True),
-                        FieldSpec(name="sector", field_type="str", default="alpha"),
-                        FieldSpec(name="fuel_cells", field_type="int", default=5, non_negative=True),
-                    ],
-                ),
-            ],
-            actions=[
-                ActionBlueprint(
-                    name="jump_sector",
-                    allowed_roles=["navigator"],
-                    revert_roles=[],
-                    params=[
-                        FieldSpec(name="ship_id", field_type="str", required=True),
-                        FieldSpec(name="target_sector", field_type="str", required=True),
-                        FieldSpec(name="cost_cells", field_type="int", default=2),
-                    ],
-                    preconditions=[
-                        InvariantRuleSpec(
-                            name="enough_fuel",
-                            code="INSUFFICIENT_FUEL",
-                            target_type="Starship",
-                            id_param="ship_id",
-                            must_hold={
-                                "op": "ge",
-                                "left": {"ref": "obj.fuel_cells"},
-                                "right": {"ref": "param.cost_cells"},
-                            },
-                        )
-                    ],
-                    mutations=[
-                        ActionMutationSpec(
-                            op="modify",
-                            object_type="Starship",
-                            id_param="ship_id",
-                            set_fields={
-                                "sector": {"ref": "param.target_sector"},
-                                "fuel_cells": {
-                                    "op": "sub",
-                                    "left": {"ref": "obj.fuel_cells"},
-                                    "right": {"ref": "param.cost_cells"},
-                                },
-                            },
-                        )
-                    ],
-                )
-            ],
-        )
-        ctx = CrucibleContext(
-            mode="genesis",
-            m0_objects=[
-                {"object_type": "WarpCore", "object_id": "WC-1", "data": {"core_id": "WC-1", "label": "Mark-IV", "output_gw": 100}},
-                {"object_type": "Starship", "object_id": "SS-01", "data": {"ship_id": "SS-01", "callsign": "Enterprise", "sector": "alpha", "fuel_cells": 5}},
-            ],
-            positive_events=[
-                ReplayEvent(
-                    name="valid_jump",
-                    action="jump_sector",
-                    params={"ship_id": "SS-01", "target_sector": "omega", "cost_cells": 2},
-                    actor=nav,
-                    expected_valid=True,
-                )
-            ],
-            negative_events=[
-                ReplayEvent(
-                    name="empty_tank_jump",
-                    action="jump_sector",
-                    params={"ship_id": "SS-01", "target_sector": "omega", "cost_cells": 99},
-                    actor=nav,
-                    expected_valid=False,
-                    expected_error_code="INSUFFICIENT_FUEL",
-                )
-            ],
-            default_actor=nav,
-        )
-        crucible_report = SymbolicCrucible().evaluate(blind_bp, ctx)
-        assert crucible_report.passed is True, crucible_report.diagnostic_feedback()
+        # Read-only blueprint projection + monotonic Code-First OverlayBuilder on blind domain
+        blind_bp = export_spec_blueprint(blind_spec, model_id="starship_blind", version="1.0.0")
+        assert isinstance(blind_bp, DeclarativeBlueprint)
+        assert {ot.name for ot in blind_bp.object_types} == {"WarpCore", "Starship"}
+        assert {act.name for act in blind_bp.actions} == {"jump_sector"}
+
+        ov = OverlayBuilder(blind_spec, overlay_id="starship_safety_overlay")
+        ov.extend_object("Starship", fields={"x_shield_pct": (int, 100)}, owned_fields=("x_shield_pct",))
+
+        def _guard_max_jump_cost(ctx, params) -> None:
+            if int(params.cost_cells) > 50:
+                raise InvariantError("jump cost exceeds safety cap", code="INSUFFICIENT_FUEL")
+
+        ov.add_precondition("jump_sector", _guard_max_jump_cost)
+        extended_spec = ov.build()
+        ext_rt = OntologyRuntime(extended_spec)
+        try:
+            ExtWarp = extended_spec.get_object_type("WarpCore")
+            ExtShip = extended_spec.get_object_type("Starship")
+            ext_rt.put_object(ExtWarp(core_id="WC-1", label="Mark-IV"))
+            ext_rt.put_object(ExtShip(ship_id="SS-01", callsign="Enterprise", core="WC-1", fuel_cells=5))
+            sim_ok = ext_rt.simulate_action("jump_sector", {"ship_id": "SS-01", "target_sector": "omega", "cost_cells": 2}, nav)
+            assert sim_ok.valid is True
+            sim_bad = ext_rt.simulate_action("jump_sector", {"ship_id": "SS-01", "target_sector": "omega", "cost_cells": 99}, nav)
+            assert sim_bad.valid is False
+            assert sim_bad.error_code == "INSUFFICIENT_FUEL"
+        finally:
+            ext_rt.close()
     finally:
         rt.close()
 
@@ -769,6 +691,8 @@ _FORBIDDEN_IN_RUNTIME_MODULES: frozenset[str] = frozenset(
         "mdm_plugin",
         "org_authority",
         "postgres_backend",
+        "overlay",
+        "blueprint",
         "psycopg",
         "psycopg2",
     }
@@ -934,6 +858,8 @@ def test_gate6_runtime_oblivious_to_design_time() -> None:
             "mdm_plugin",
             "org_authority",
             "postgres_backend",
+            "overlay",
+            "blueprint",
         ]
     )
     probe_code = (
@@ -1216,17 +1142,19 @@ def _scan_source_for_action_calls(source: str, filename: str = "<memory>") -> li
 
 
 def test_gate8_anti_xtuml_and_spec_action_retired() -> None:
-    """Gate 8: 彻底退役 OntologySpec.action，锁定声明式 DSL 非图灵完备边界与三元实现一致性。"""
+    """Gate 8: 彻底退役 @spec.action / DOAL / Z3 / M2.5，锁定 Code-First 动力学三分法与内核瘦身边界。"""
     import subprocess
-    from typing import get_args as _get_args
-    from open_ontology.induction.dsl import ALLOWED_EXPR_OPS
-    from open_ontology.induction.governance import build_induction_governance_spec
+    from examples.medauto_export_extension import build_medauto_spec
+    from examples.std_enterprise_world_model import build_enterprise_standard_spec
+    from open_ontology.meta_admin import build_declarative_spec
 
-    # 8a. OntologySpec.action 彻底删除，不留向后兼容别名
+    # 8a. OntologySpec.action 与 declare_rule_action 彻底删除，不留向后兼容别名
     assert not hasattr(OntologySpec, "action")
     assert not hasattr(OntologySpec(), "action")
+    assert not hasattr(OntologySpec, "declare_rule_action")
+    assert not hasattr(OntologySpec(), "declare_rule_action")
 
-    # 8b. 全仓 git 纳管源码零 .action(...) AST 调用残留（同步覆盖新增 Gate8/WO-27A 测试）
+    # 8b. 全仓 git 纳管源码零 .action(...) AST 调用残留
     tracked_py = {
         (REPO_ROOT / rel).resolve()
         for rel in subprocess.check_output(
@@ -1237,9 +1165,6 @@ def test_gate8_anti_xtuml_and_spec_action_retired() -> None:
         if rel
     }
     tracked_py.update(p.resolve() for p in _iter_kernel_py_files())
-    new_suite = (REPO_ROOT / "tests" / "test_kinetic_split_and_overlay_on_spec.py").resolve()
-    if new_suite.is_file():
-        tracked_py.add(new_suite)
 
     ast_action_hits: list[tuple[str, int]] = []
     for py_path in sorted(tracked_py):
@@ -1256,48 +1181,118 @@ def test_gate8_anti_xtuml_and_spec_action_retired() -> None:
     )
     assert len(neg_hits) == 1
 
-    # 8c. 反 xtUML 原语冻结：禁止循环/批量修改原语混入声明式 DSL
-    forbidden_dsl_ops = frozenset(
-        {
-            "while",
-            "loop",
-            "for",
-            "for_each",
-            "foreach",
-            "modify_where",
-            "delete_where",
-            "recurse",
-            "exec",
-            "eval",
-            "call_python",
-            "lambda",
-        }
-    )
-    assert set(ALLOWED_EXPR_OPS).isdisjoint(forbidden_dsl_ops), (
-        f"ALLOWED_EXPR_OPS 泄漏反 xtUML 违禁原语: {sorted(set(ALLOWED_EXPR_OPS) & forbidden_dsl_ops)}"
-    )
-    mut_ops = set(_get_args(ActionMutationSpec.model_fields["op"].annotation))
-    assert mut_ops == {"create", "modify", "delete"}
-    assert mut_ops.isdisjoint(forbidden_dsl_ops)
+    # 8c. DOAL / Z3 / M2.5 彻底退役：禁止退役文件回流，禁止 open_ontology/ 残留引用，禁止任何源码导入退役模块
+    for retired_rel in (
+        "open_ontology/induction/dsl.py",
+        "open_ontology/induction/prover.py",
+        "open_ontology/contract_gate.py",
+    ):
+        assert not (REPO_ROOT / retired_rel).exists(), f"退役模块禁止存在: {retired_rel}"
 
-    # 8d. 所有标准/内置本体动作必须明确标定 implementation_kind ∈ {'rule', 'edit_function'} 且绑定一致
+    retired_tok_re = re.compile(r"(?<![A-Za-z0-9_])(z3|prover|contract_gate|dsl)(?![A-Za-z0-9_])", re.IGNORECASE)
+    kernel_retired_hits: list[tuple[str, list[str]]] = []
+    for path in _iter_kernel_py_files():
+        text = path.read_text(encoding="utf-8")
+        found = sorted({m.group(1).lower() for m in retired_tok_re.finditer(text)})
+        if found:
+            kernel_retired_hits.append((str(path.relative_to(REPO_ROOT)), found))
+    assert kernel_retired_hits == [], f"open_ontology/ 残留已退役 DOAL/Z3/M2.5 引用: {kernel_retired_hits}"
+
+    retired_import_prefixes = (
+        "z3",
+        "open_ontology.contract_gate",
+        "open_ontology.induction.prover",
+        "open_ontology.induction.dsl",
+    )
+    bad_imports: list[tuple[str, str]] = []
+    for py_path in sorted(tracked_py):
+        if not py_path.is_file():
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        rel_str = str(py_path.relative_to(REPO_ROOT))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name == p or alias.name.startswith(p + ".") for p in retired_import_prefixes):
+                        bad_imports.append((rel_str, alias.name))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if any(mod == p or mod.startswith(p + ".") for p in retired_import_prefixes):
+                    bad_imports.append((rel_str, mod))
+    assert bad_imports == [], f"仓库仍存在对已退役模块的导入: {bad_imports}"
+
+    # 8d. 体积与纯只读/单调红线锁：blueprint.py <= 550 行只读、overlay.py <= 350 行、runtime.py <= 1,335 行
+    bp_path = PKG_ROOT / "blueprint.py"
+    ov_path = PKG_ROOT / "overlay.py"
+    rt_path = PKG_ROOT / "runtime.py"
+    assert bp_path.is_file(), "缺少只读蓝图投影模块 open_ontology/blueprint.py"
+    assert ov_path.is_file(), "缺少单调扩展模块 open_ontology/overlay.py"
+    bp_src = bp_path.read_text(encoding="utf-8")
+    ov_src = ov_path.read_text(encoding="utf-8")
+    rt_src = rt_path.read_text(encoding="utf-8")
+    bp_lines = len(bp_src.splitlines())
+    ov_lines = len(ov_src.splitlines())
+    rt_lines = len(rt_src.splitlines())
+    assert bp_lines <= 550, f"open_ontology/blueprint.py 超过 550 行上限: {bp_lines}"
+    assert ov_lines <= 350, f"open_ontology/overlay.py 超过 350 行上限: {ov_lines}"
+    assert rt_lines <= 1335, f"open_ontology/runtime.py 超过 1,335 行上限: {rt_lines}"
+
+    bp_tree = ast.parse(bp_src, filename=str(bp_path))
+    bp_defs = {
+        node.name
+        for node in ast.walk(bp_tree)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    forbidden_bp_symbols = {"compile_blueprint", "ActionMutationSpec", "InvariantRuleSpec", "eval_expr"}
+    assert bp_defs.isdisjoint(forbidden_bp_symbols), (
+        f"blueprint.py 必须保持纯只读投影，禁止重新引入执行/规则编译符号: {sorted(bp_defs & forbidden_bp_symbols)}"
+    )
+    for node in ast.walk(bp_tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+            raise AssertionError(f"blueprint.py 禁止调用 {node.func.id}()")
+    assert hasattr(importlib.import_module("open_ontology.overlay"), "OverlayBuilder")
+
+    # 8e. 所有标准/内置本体动作必须明确标定 implementation_kind == 'edit_function' 且绑定一致
     specs_to_check: list[tuple[str, OntologySpec]] = []
     for mod_name, attr in M1_ONTOLOGY_MODULES:
         mod = importlib.import_module(mod_name)
         target = getattr(mod, attr)
         specs_to_check.append((mod_name, target() if callable(target) else target))
-    specs_to_check.append(("open_ontology.induction.governance", build_induction_governance_spec()))
+    specs_to_check.append(("examples.std_enterprise_world_model", build_enterprise_standard_spec()))
+    specs_to_check.append(("examples.medauto_export_extension", build_medauto_spec()))
+    specs_to_check.append(
+        (
+            "open_ontology.meta_admin",
+            build_declarative_spec(
+                object_types_json=json.dumps(
+                    [
+                        {
+                            "name": "ProbeItem",
+                            "fields": {
+                                "id": "str",
+                                "status": "str",
+                            },
+                        }
+                    ]
+                ),
+                actions_json=json.dumps(
+                    [
+                        {
+                            "name": "close_item",
+                            "object_type": "ProbeItem",
+                            "set_fields": {"status": "closed"},
+                        }
+                    ]
+                ),
+            ),
+        )
+    )
 
     for origin_name, loaded_spec in specs_to_check:
         for act_name, act_def in loaded_spec.actions.items():
-            assert act_def.implementation_kind in ("rule", "edit_function"), (
+            assert act_def.implementation_kind == "edit_function", (
                 f"{origin_name}.{act_name} has invalid implementation_kind={act_def.implementation_kind!r}"
             )
-            if act_def.implementation_kind == "edit_function":
-                assert act_def.edit_function in loaded_spec.edit_functions, (
-                    f"{origin_name}.{act_name} references unregistered edit_function={act_def.edit_function!r}"
-                )
-            else:
-                assert act_def.edit_function is None, (
-                    f"{origin_name}.{act_name} rule action must have edit_function=None"
-                )
+            assert act_def.edit_function in loaded_spec.edit_functions, (
+                f"{origin_name}.{act_name} references unregistered edit_function={act_def.edit_function!r}"
+            )

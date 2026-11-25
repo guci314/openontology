@@ -45,14 +45,7 @@ from open_ontology.console_server import (
     create_console_app,
     start_console_server,
 )
-from open_ontology.induction import (
-    ActionBlueprint,
-    ActionMutationSpec,
-    CustomerOverlaySpec,
-    FieldSpec,
-    InvariantRuleSpec,
-    register_rule_actions,
-)
+from open_ontology.overlay import OverlayBuilder
 from open_ontology.org_authority import OrgDirectory, hash_auth_token
 
 from examples.adapters.erp_world_mount import (
@@ -84,173 +77,93 @@ __all__ = [
     "main",
 ]
 
-HUASHI_MFG_OVERLAY = CustomerOverlaySpec(
-    overlay_id="huashi_mfg_enterprise_overlay",
-    base_model_id="std_enterprise_world_model",
-    target_version="1.0.0",
-    description="华实智能装备制造企业只增不破扩展：新增自有字段及客诉阻断赢单/发货先决发票红线。",
-    add_fields={
-        "CrmAccount": [
-            FieldSpec(
-                name="vip_tier",
-                field_type="str",
-                default="STANDARD",
-                owned=True,
-                description="客户战略等级（自有主数据扩展）",
-            ),
-        ],
-        "O2cOrder": [
-            FieldSpec(
-                name="sales_channel",
-                field_type="str",
-                default="direct",
-                owned=True,
-                description="销售签约渠道（自有扩展）",
-            ),
-            FieldSpec(
-                name="risk_note",
-                field_type="str",
-                default="",
-                owned=True,
-                description="风控授信备注（自有扩展）",
-            ),
-        ],
-        "P2pPurchaseOrder": [
-            FieldSpec(
-                name="plant_cost_center",
-                field_type="str",
-                default="CC-HQ",
-                owned=True,
-                description="所属厂区成本中心（自有扩展）",
-            ),
-            FieldSpec(
-                name="buyer_note",
-                field_type="str",
-                default="",
-                owned=True,
-                description="采购议价备注（自有扩展）",
-            ),
-        ],
-        "WorkOrder": [
-            FieldSpec(
-                name="production_line",
-                field_type="str",
-                default="LINE-A1",
-                owned=True,
-                description="车间产线编号（自有扩展）",
-            ),
-        ],
-    },
-    add_action_preconditions={
-        "win_crm_deal": [
-            InvariantRuleSpec(
-                name="overlay_no_open_high_ticket_win",
-                code="OPEN_HIGH_PRIORITY_TICKET_BLOCKS_WIN",
-                target_type="CrmDeal",
-                id_param="deal_id",
-                must_hold={
-                    "op": "not_exists",
-                    "object_type": "CrmTicket",
-                    "where": {
-                        "op": "and",
-                        "args": [
-                            {"op": "eq", "left": {"ref": "target.account"}, "right": {"ref": "obj.account"}},
-                            {"op": "eq", "left": {"ref": "target.priority"}, "right": {"lit": "HIGH"}},
-                            {
-                                "op": "in",
-                                "left": {"ref": "target.status"},
-                                "right": {"lit": ["OPEN", "IN_PROGRESS"]},
-                            },
-                        ],
-                    },
-                },
-                description="客户存在未闭环高优客诉时禁止直接推进商机赢单。",
-            ),
-        ],
-        "post_o2c_invoice": [
-            InvariantRuleSpec(
-                name="overlay_require_delivery_before_invoice",
+class _AnnotateOrderRiskNoteParams(BaseModel):
+    order_id: str
+    risk_note: str
+
+
+class _UpgradeAccountVipTierParams(BaseModel):
+    account_id: str
+    vip_tier: Literal["STANDARD", "VIP_KEY", "STRATEGIC"]
+
+
+def apply_huashi_mfg_overlay(base_spec: OntologySpec) -> OntologySpec:
+    """华实智能装备制造企业只增不破原生 Python 扩展：新增自有字段及客诉阻断赢单/发货先决发票红线。"""
+    ov = OverlayBuilder(base_spec, overlay_id="huashi_mfg_enterprise_overlay", require_x_prefix=False)
+    ov.extend_object("CrmAccount", fields={"vip_tier": (str, "STANDARD")}, owned_fields=("vip_tier",))
+    ov.extend_object(
+        "O2cOrder",
+        fields={"sales_channel": (str, "direct"), "risk_note": (str, "")},
+        owned_fields=("sales_channel", "risk_note"),
+    )
+    ov.extend_object(
+        "P2pPurchaseOrder",
+        fields={"plant_cost_center": (str, "CC-HQ"), "buyer_note": (str, "")},
+        owned_fields=("plant_cost_center", "buyer_note"),
+    )
+    ov.extend_object("WorkOrder", fields={"production_line": (str, "LINE-A1")}, owned_fields=("production_line",))
+
+    def _guard_no_open_high_ticket_win(ctx: Any, params: Any) -> None:
+        deal = ctx.require(ctx.spec.get_object_type("CrmDeal"), params.deal_id)
+        for ticket in ctx.query(ctx.spec.get_object_type("CrmTicket")):
+            if ticket.account == deal.account and ticket.priority == "HIGH" and ticket.status in ("OPEN", "IN_PROGRESS"):
+                raise InvariantError(
+                    f"CrmTicket:{ticket.ticket_id} (HIGH/{ticket.status}) blocks winning CrmDeal:{deal.deal_id}",
+                    code="OPEN_HIGH_PRIORITY_TICKET_BLOCKS_WIN",
+                )
+
+    def _guard_delivery_before_invoice(ctx: Any, params: Any) -> None:
+        inv = ctx.require(ctx.spec.get_object_type("O2cInvoice"), params.invoice_id)
+        order = ctx.require(ctx.spec.get_object_type("O2cOrder"), inv.order)
+        if order.status not in ("delivered", "invoiced"):
+            raise InvariantError(
+                f"O2cOrder:{order.order_id} status={order.status!r} must be delivered before invoicing",
                 code="DELIVERY_REQUIRED_BEFORE_INVOICE",
-                target_type="O2cInvoice",
-                id_param="invoice_id",
-                must_hold={
-                    "op": "in",
-                    "left": {"ref": "obj.order.status"},
-                    "right": {"lit": ["delivered", "invoiced"]},
-                },
-                description="销售订单必须完成物流发货后方可正式开具应收发票。",
-            ),
-        ],
-    },
-    add_actions=[
-        ActionBlueprint(
-            name="annotate_order_risk_note",
-            display_label="标注销售订单风控备注",
-            description="声明式规则动作：仅更新企业自有扩展风控备注，不写回外部主业务系统。",
-            allowed_roles=["sales_rep", "sales_manager", "finance_director", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="order_id", field_type="str", required=True),
-                FieldSpec(name="risk_note", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="order_not_cancelled_for_risk_note",
-                    code="ORDER_CANCELLED_NO_RISK_NOTE",
-                    target_type="O2cOrder",
-                    id_param="order_id",
-                    must_hold={
-                        "op": "ne",
-                        "left": {"ref": "obj.status"},
-                        "right": {"lit": "cancelled"},
-                    },
-                    description="已取消订单不再追加风控备注。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="O2cOrder",
-                    id_param="order_id",
-                    set_fields={"risk_note": {"ref": "param.risk_note"}},
-                ),
-            ],
-        ),
-        ActionBlueprint(
-            name="upgrade_account_vip_tier",
-            display_label="调级客户战略等级",
-            description="声明式规则动作：在合规等级枚举内调整客户战略分级。",
-            allowed_roles=["sales_manager", "finance_director", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="account_id", field_type="str", required=True),
-                FieldSpec(name="vip_tier", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="valid_vip_tier_enum",
-                    code="INVALID_VIP_TIER",
-                    target_type="CrmAccount",
-                    id_param="account_id",
-                    must_hold={
-                        "op": "in",
-                        "left": {"ref": "param.vip_tier"},
-                        "right": {"lit": ["STANDARD", "VIP_KEY", "STRATEGIC"]},
-                    },
-                    description="客户战略等级必须为 STANDARD / VIP_KEY / STRATEGIC。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="CrmAccount",
-                    id_param="account_id",
-                    set_fields={"vip_tier": {"ref": "param.vip_tier"}},
-                ),
-            ],
-        ),
-    ],
-)
+            )
+
+    ov.add_precondition("win_crm_deal", _guard_no_open_high_ticket_win)
+    ov.add_precondition("post_o2c_invoice", _guard_delivery_before_invoice)
+
+    @ov.add_edit_function(
+        "annotate_order_risk_note",
+        params=_AnnotateOrderRiskNoteParams,
+        description="仅更新企业自有扩展风控备注，不写回外部主业务系统。",
+        touched_object_types=("O2cOrder",),
+    )
+    def _annotate_risk(ctx: Any, params: _AnnotateOrderRiskNoteParams) -> None:
+        order = ctx.require(ctx.spec.get_object_type("O2cOrder"), params.order_id)
+        if order.status == "cancelled":
+            raise InvariantError(f"O2cOrder:{order.order_id} is cancelled", code="ORDER_CANCELLED_NO_RISK_NOTE")
+        ctx.modify(order, risk_note=params.risk_note)
+
+    @ov.add_edit_function(
+        "upgrade_account_vip_tier",
+        params=_UpgradeAccountVipTierParams,
+        description="在合规等级枚举内调整客户战略分级。",
+        touched_object_types=("CrmAccount",),
+    )
+    def _upgrade_vip(ctx: Any, params: _UpgradeAccountVipTierParams) -> None:
+        acc = ctx.require(ctx.spec.get_object_type("CrmAccount"), params.account_id)
+        if params.vip_tier not in ("STANDARD", "VIP_KEY", "STRATEGIC"):
+            raise InvariantError(f"invalid vip_tier {params.vip_tier!r}", code="INVALID_VIP_TIER")
+        ctx.modify(acc, vip_tier=params.vip_tier)
+
+    ov.add_action(
+        "annotate_order_risk_note",
+        edit_function="annotate_order_risk_note",
+        allowed_roles=("sales_rep", "sales_manager", "finance_director", "admin"),
+        affects_source=False,
+    )
+    ov.add_action(
+        "upgrade_account_vip_tier",
+        edit_function="upgrade_account_vip_tier",
+        allowed_roles=("sales_manager", "finance_director", "admin"),
+        affects_source=False,
+    )
+    return ov.build()
+
+
+HUASHI_MFG_OVERLAY = apply_huashi_mfg_overlay
 
 ENTERPRISE_WORK_QUEUE = WorkQueueBinding(
     object_type="WorkCard",
@@ -1909,81 +1822,40 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
     blind_spec.object_type(WarpCore)
     blind_spec.object_type(Starship)
 
-    register_rule_actions(
-        blind_spec,
-        [
-            (
-                ActionBlueprint(
-                    name="jump_sector",
-                    allowed_roles=["navigator", "commander", "admin"],
-                    preconditions=[
-                        InvariantRuleSpec(
-                            name="ship_has_sufficient_fuel",
-                            code="INSUFFICIENT_FUEL",
-                            target_type="Starship",
-                            id_param="ship_id",
-                            must_hold={
-                                "op": "ge",
-                                "left": {"ref": "obj.fuel_cells"},
-                                "right": {"ref": "param.cost_cells"},
-                            },
-                            description="Starship fuel_cells must cover jump cost_cells.",
-                        ),
-                    ],
-                    mutations=[
-                        ActionMutationSpec(
-                            op="modify",
-                            object_type="Starship",
-                            id_param="ship_id",
-                            set_fields={
-                                "sector": {"ref": "param.target_sector"},
-                                "fuel_cells": {
-                                    "op": "sub",
-                                    "left": {"ref": "obj.fuel_cells"},
-                                    "right": {"ref": "param.cost_cells"},
-                                },
-                            },
-                        ),
-                    ],
-                ),
-                JumpSectorParams,
-            ),
-            (
-                ActionBlueprint(
-                    name="refuel_ship",
-                    allowed_roles=["commander", "admin"],
-                    preconditions=[
-                        InvariantRuleSpec(
-                            name="positive_added_cells",
-                            code="INVALID_FUEL_AMOUNT",
-                            target_type="Starship",
-                            id_param="ship_id",
-                            must_hold={
-                                "op": "gt",
-                                "left": {"ref": "param.added_cells"},
-                                "right": {"lit": 0},
-                            },
-                            description="added_cells must be positive.",
-                        ),
-                    ],
-                    mutations=[
-                        ActionMutationSpec(
-                            op="modify",
-                            object_type="Starship",
-                            id_param="ship_id",
-                            set_fields={
-                                "fuel_cells": {
-                                    "op": "add",
-                                    "left": {"ref": "obj.fuel_cells"},
-                                    "right": {"ref": "param.added_cells"},
-                                },
-                            },
-                        ),
-                    ],
-                ),
-                RefuelCoreParams,
-            ),
-        ],
+    @blind_spec.edit_function(
+        "jump_sector",
+        JumpSectorParams,
+        description="跃迁至目标星域并消耗燃料电池。",
+        touched_object_types=("Starship",),
+    )
+    def _jump_sector(ctx: Any, params: JumpSectorParams) -> None:
+        ship = ctx.require(Starship, params.ship_id)
+        if int(ship.fuel_cells) < int(params.cost_cells):
+            raise InvariantError("Starship fuel_cells must cover jump cost_cells", code="INSUFFICIENT_FUEL")
+        ctx.modify(ship, sector=params.target_sector, fuel_cells=int(ship.fuel_cells) - int(params.cost_cells))
+
+    blind_spec.declare_action(
+        "jump_sector",
+        edit_function="jump_sector",
+        allowed_roles=("navigator", "commander", "admin"),
+    )
+
+    @blind_spec.edit_function(
+        "refuel_ship",
+        RefuelCoreParams,
+        description="为星际战舰燃料舱补充燃料电池。",
+        touched_object_types=("Starship",),
+    )
+    def _refuel_ship(ctx: Any, params: RefuelCoreParams) -> None:
+        ship = ctx.require(Starship, params.ship_id)
+        if int(params.added_cells) <= 0:
+            raise InvariantError("added_cells must be positive", code="INVALID_FUEL_AMOUNT")
+        ctx.modify(ship, fuel_cells=int(ship.fuel_cells) + int(params.added_cells))
+
+    blind_spec.declare_action(
+        "refuel_ship",
+        edit_function="refuel_ship",
+        allowed_roles=("commander", "admin"),
     )
 
     @blind_spec.function("fleet_fuel_total", FleetFuelParams, description="计算当前可见舰队燃料总量与跃迁能量值")
@@ -2014,16 +1886,6 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
                     code="NEGATIVE_FUEL",
                 )
         return True
-
-    blind_spec.invariants["starship_non_negative_fuel"].handler.__declarative_rule__ = (  # type: ignore[attr-defined]
-        InvariantRuleSpec(
-            name="starship_non_negative_fuel",
-            code="NEGATIVE_FUEL",
-            target_type="Starship",
-            must_hold={"op": "ge", "left": {"ref": "obj.fuel_cells"}, "right": {"lit": 0}},
-            description="星际战舰燃料电池储备与曲速核心功率严禁为负。",
-        ).model_dump(mode="json")
-    )
 
     blind_spec.update_display(
         {

@@ -21,13 +21,7 @@ from typing import Any, Mapping, Sequence
 import uuid
 
 from open_ontology import Actor, InvariantError, OntologyRuntime, OntologySpec, PermissionDeniedError
-from open_ontology.induction import (
-    CustomerOverlaySpec,
-    FieldSpec,
-    apply_overlay,
-    compile_blueprint,
-    compose_blueprints,
-)
+from open_ontology.overlay import OverlayBuilder
 from open_ontology.org_authority import (
     AuthorityEvaluation,
     OrgDirectory,
@@ -38,9 +32,8 @@ from open_ontology.org_authority import (
     verify_approver_authority,
 )
 
-from examples.business_ontology import BUSINESS_SEED_ONTOLOGY
-from examples.std_core_ontology import build_std_core_blueprint
-from examples.std_p2p_ontology import build_std_p2p_blueprint
+from examples.std_core_ontology import spec as std_core_spec
+from examples.std_p2p_ontology import spec as std_p2p_spec
 
 __all__ = [
     "CALLBACK_SIGNATURE_INVALID",
@@ -79,31 +72,20 @@ def scope_value_from_tag(scope_tag: str) -> str:
 
 
 def build_org_scoped_p2p_spec(*, model_id: str = "cn_org_scoped_p2p") -> OntologySpec:
-    """Compile ``std_core + std_p2p`` with ``P2pPurchaseOrder.__security_tag_fields__ = ('org',)``."""
-    base = compose_blueprints(
-        [build_std_core_blueprint(), build_std_p2p_blueprint()],
-        model_id=model_id,
-        version="1.0.0",
-    )
-    overlay = CustomerOverlaySpec(
+    """Build ``std_core + std_p2p`` with ``P2pPurchaseOrder.__security_tag_fields__ = ('org',)``."""
+    base = OntologySpec(extends=(std_core_spec, std_p2p_spec))
+    ov = OverlayBuilder(
+        base,
         overlay_id=f"{model_id}_org_rls_overlay",
-        base_model_id=base.model_id,
-        target_version="1.1.0",
-        add_fields={
-            "P2pPurchaseOrder": [
-                FieldSpec(
-                    name="org",
-                    field_type="str",
-                    default="",
-                    description="所属厂区/部门组织安全标签值（与 OrgUnit.scope_tag 对应）",
-                )
-            ]
-        },
+        require_x_prefix=False,
     )
-    compiled = compile_blueprint(apply_overlay(base, overlay), seed_ontology=BUSINESS_SEED_ONTOLOGY)
-    po_cls = compiled.get_object_type("P2pPurchaseOrder")
-    po_cls.__security_tag_fields__ = ("org",)
-    return compiled
+    ov.extend_object(
+        "P2pPurchaseOrder",
+        fields={"org": (str, "")},
+        owned_fields=("org",),
+        security_tag_fields=("org",),
+    )
+    return ov.build()
 
 
 def _default_scope_tag(unit_id: str, overrides: Mapping[str, str] | None) -> str:

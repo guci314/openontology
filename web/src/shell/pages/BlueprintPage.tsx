@@ -30,7 +30,7 @@ interface BlueprintPageProps {
 }
 
 type BottomTab = 'actions' | 'primitives' | 'invariants';
-type ActionFilter = 'all' | 'rule' | 'edit_function' | 'selected';
+type ActionFilter = 'all' | 'edit_function' | 'selected';
 
 const AUTONOMY_BADGE: Record<string, { label: string; cls: string }> = {
   auto: {
@@ -124,7 +124,6 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
   const filteredActions = useMemo(() => {
     if (!activeBlueprint) return [];
     return activeBlueprint.actions.filter((act) => {
-      if (actionFilter === 'rule') return act.implementation_kind === 'rule';
       if (actionFilter === 'edit_function') return act.implementation_kind === 'edit_function';
       if (actionFilter === 'selected') {
         return !selectedType || act.touched_object_types.includes(selectedType);
@@ -226,8 +225,6 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
             {summary.action_count} 项
           </div>
           <div className="mt-1 flex items-center gap-2 text-[11px]">
-            <span className="font-medium text-sky-700">Rule {summary.rule_action_count}</span>
-            <span className="text-slate-300">|</span>
             <span className="font-medium text-violet-700">
               EditFn {summary.edit_function_action_count}
             </span>
@@ -347,8 +344,7 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
               {(
                 [
                   ['all', `全部 (${activeBlueprint.actions.length})`],
-                  ['rule', `声明式 Rule (${summary.rule_action_count})`],
-                  ['edit_function', `受审 EditFunction (${summary.edit_function_action_count})`],
+                  ['edit_function', `原生 EditFunction (${summary.edit_function_action_count})`],
                   ['selected', selectedEntity ? `仅 ${selectedEntity.display_label}` : '当前选中'],
                 ] as const
               ).map(([key, label]) => (

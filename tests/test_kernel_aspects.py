@@ -1254,7 +1254,8 @@ def test_read_only_source_spec_blocks_action_source_writes_but_allows_snapshots_
         name="rogue_source_action",
         params=_CustomerEditParams,
         handler=lambda ctx, params: None,
-        implementation_kind="rule",
+        implementation_kind="edit_function",
+        edit_function="rogue_source_action",
         allowed_roles=("admin",),
         affects_source=True,
     )
