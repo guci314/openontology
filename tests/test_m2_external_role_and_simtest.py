@@ -493,6 +493,72 @@ def test_simulation_suite_dual_layer_veto_lockfree_llm_and_surface_gating() -> N
         finally:
             svc.runtime.close()
 
+    # Regression (P2-1 & P2-2): When primary SS-01 already jumped to gamma with 2 fuel cells left,
+    # suite MUST still pass 4/4 via adaptive co-located target selection (Voyager/DEPOT-BETA),
+    # and prerequisite claim notes MUST use localized Chinese action labels instead of snake_case.
+    star_gamma_svc = build_starship_console(demo_actor_switch=True, auto_start_workers=False)
+    star_gamma_svc.enable_llm_assistant = False
+    try:
+        picard = star_gamma_svc.org_directory.resolve_actor("cmd-picard")
+        star_gamma_svc.runtime.submit_action(
+            "SEED-GAMMA-DEPLETED",
+            "jump_sector",
+            {"ship_id": "SS-01", "target_sector": "gamma", "cost_cells": 6},
+            picard,
+        )
+        ss01 = star_gamma_svc.runtime.get_object("Starship", "SS-01", picard)
+        assert ss01.sector == "gamma" and ss01.fuel_cells == 2
+
+        fp_gamma_before = star_gamma_svc.runtime.state_fingerprint()
+        tester_gamma = OntologySimulationTester(star_gamma_svc)
+        suite_gamma = tester_gamma.run_simulation(SimulationTestRequest(mode="suite"))
+        assert suite_gamma["all_passed"] is True
+        assert len(suite_gamma["suite_summary"]) == 4
+        assert all(it["overall_verdict"] == "PASS" and it["hard_passed"] for it in suite_gamma["suite_summary"])
+
+        relay_detail = tester_gamma.run_simulation(
+            SimulationTestRequest(mode="scenario", scenario_id="cross_role_relay")
+        )
+        assert relay_detail["verdict"]["overall_verdict"] == "PASS"
+        step_roles = {
+            e.get("actor_role")
+            for e in relay_detail["work_log"]
+            if e.get("kind") == "agent_step"
+        }
+        assert "navigator" in step_roles and "chief_engineer" in step_roles
+        assert star_gamma_svc.runtime.state_fingerprint() == fp_gamma_before
+
+        # Verify P2-2 localized Chinese claim note on prerequisite delegation
+        star_gamma_svc.runtime.submit_action(
+            "ORD-CHECK-CLAIM-LABEL",
+            "issue_mission_order",
+            {
+                "order_id": "MO-CLAIM-LABEL-01",
+                "title": "校验前置等待中文标签",
+                "card_kind": "EXECUTION",
+                "assignee_role": "navigator",
+                "target_object_type": "Starship",
+                "target_object_id": "SS-02",
+                "requested_action": "jump_sector",
+                "requested_params_json": '{"ship_id": "SS-02", "target_sector": "omega", "cost_cells": 10}',
+                "sector": "beta",
+            },
+            picard,
+        )
+        star_gamma_svc.role_agent_registry.tick(
+            star_gamma_svc.runtime,
+            star_gamma_svc.autonomy_controller,
+            max_rounds=1,
+            worker_id="worker-navigator",
+            display=star_gamma_svc._merged_display(),
+        )
+        claimed_mo = star_gamma_svc.runtime.get_object("MissionOrder", "MO-CLAIM-LABEL-01", picard)
+        assert "等待跨岗协同前置：从补给站输注燃料" in claimed_mo.external_ref
+        assert "refuel_from_depot" not in claimed_mo.external_ref
+    finally:
+        star_gamma_svc.close()
+        star_gamma_svc.runtime.close()
+
     # Mock LLM judge lock-freedom + Hard Oracle Veto verification
     ent_svc = build_standalone_enterprise_console()
     try:

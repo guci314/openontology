@@ -631,8 +631,9 @@ class RoleAgentWorker:
                 continue
             eligible.append(it)
 
-        act_labels = (display or {}).get("actions") or {}
-        role_labels = (display or {}).get("roles") or {}
+        spec_disp = runtime.spec.display or {}
+        act_labels = {**(spec_disp.get("actions") or {}), **((display or {}).get("actions") or {})}
+        role_labels = {**(spec_disp.get("roles") or {}), **((display or {}).get("roles") or {})}
         worker_role_label = str(role_labels.get(actor.role) or actor.role)
 
         if policy.emergency_halt or actor.role in policy.halted_roles:
@@ -1024,12 +1025,13 @@ class RoleAgentWorker:
                     llm_advice = f"辅助决策建议暂不可用（{exc}）"
 
             if plan is not None and desc.create_op:
+                plan_act_label = str(act_labels.get(plan.action) or plan.action)
                 if item.get("status") == "OPEN" and desc.claim_op:
                     RoleInbox.resolve_item(
                         runtime,
                         item_id,
                         decision="claim",
-                        note=f"等待跨岗协同前置：{plan.action}",
+                        note=f"等待跨岗协同前置：{plan_act_label}",
                         actor=actor,
                         item_type=obj_type,
                     )
@@ -1275,8 +1277,9 @@ class RoleAgentWorker:
         sender_label: str,
         display: Mapping[str, Any] | None,
     ) -> list[WorkerStepReport]:
-        role_labels = (display or {}).get("roles") or {}
-        act_labels = (display or {}).get("actions") or {}
+        spec_disp = runtime.spec.display or {}
+        role_labels = {**(spec_disp.get("roles") or {}), **((display or {}).get("roles") or {})}
+        act_labels = {**(spec_disp.get("actions") or {}), **((display or {}).get("actions") or {})}
         obj_type = desc.object_type
         item_id = str(item["item_id"])
         item_title = str(item.get("title") or item_id)
@@ -1425,6 +1428,7 @@ class RoleAgentWorker:
                 else None
             )
             if rem_plan is not None and desc.create_op and rem_plan.assignee_role != actor.role:
+                rem_act_label = str(act_labels.get(rem_plan.action) or rem_plan.action)
                 spawned_rem = self._delegate_child_work_item(
                     runtime,
                     desc,
@@ -1435,7 +1439,7 @@ class RoleAgentWorker:
                     params=rem_plan.params,
                     target_object_type=rem_plan.target_object_type,
                     target_object_id=rem_plan.target_object_id,
-                    title=rem_plan.title or f"前置协同：{rem_plan.action}",
+                    title=rem_plan.title or f"前置协同：{rem_act_label}",
                     extra_fields=rem_plan.extra_order_fields,
                 )
                 reports.append(
@@ -1627,8 +1631,9 @@ class RoleAgentWorker:
         ).strip()
         sender_role = _extract_item_sender_role(runtime, item)
         msg_kind = str(intent_params.get("message_kind") or "").strip().lower()
-        role_labels = (display or {}).get("roles") or {}
-        act_labels = (display or {}).get("actions") or {}
+        spec_disp = runtime.spec.display or {}
+        role_labels = {**(spec_disp.get("roles") or {}), **((display or {}).get("roles") or {})}
+        act_labels = {**(spec_disp.get("actions") or {}), **((display or {}).get("actions") or {})}
         sender_label = str(role_labels.get(sender_role) or sender_role or "上游协同方")
         worker_role_label = str(role_labels.get(actor.role) or actor.role)
 
@@ -2150,6 +2155,7 @@ class RoleAgentWorker:
             )
             if plan is not None and desc.create_op:
                 # Delegate target action once remediated cleanly by wrapping prerequisite + target
+                plan_act_label = str(act_labels.get(plan.action) or plan.action)
                 spawned_rem = self._delegate_child_work_item(
                     runtime,
                     desc,
@@ -2160,7 +2166,7 @@ class RoleAgentWorker:
                     params=plan.params,
                     target_object_type=plan.target_object_type,
                     target_object_id=plan.target_object_id,
-                    title=plan.title or f"前置协同：{plan.action}",
+                    title=plan.title or f"前置协同：{plan_act_label}",
                     extra_fields=plan.extra_order_fields,
                 )
                 return [

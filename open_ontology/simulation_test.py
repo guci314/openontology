@@ -394,6 +394,145 @@ def _synthesize_scenarios(
             except Exception:
                 continue
 
+    def _adapt_title_for_target(
+        base_title: str,
+        *,
+        orig_oid: str,
+        orig_label: str,
+        new_oid: str,
+        new_label: str,
+        old_num: int | float | None = None,
+        new_num: int | float | None = None,
+    ) -> str:
+        out = str(base_title)
+        if orig_label and new_label and orig_label in out:
+            out = out.replace(orig_label, new_label)
+        if orig_oid and new_oid and orig_oid in out:
+            out = out.replace(orig_oid, new_oid)
+        if old_num is not None and new_num is not None:
+            old_s = str(int(old_num)) if isinstance(old_num, int) or float(old_num).is_integer() else str(old_num)
+            new_s = str(int(new_num)) if isinstance(new_num, int) or float(new_num).is_integer() else str(new_num)
+            out = re.sub(rf"(?<![A-Za-z0-9_-]){re.escape(old_s)}(?![A-Za-z0-9_-])", new_s, out, count=1)
+        if new_oid != orig_oid and new_label and new_label not in out and new_oid not in out:
+            out = f"{out}（{new_label}）"
+        return out
+
+    def _probe_remediation_candidate(
+        *,
+        req_act: str,
+        req_params: Mapping[str, Any],
+        target_role: str,
+        tgt_ot: str,
+        tgt_oid: str,
+        title: str,
+        extra_fields: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        if target_role not in base_planners:
+            return None
+        ev_cand = _evaluate_step_candidate(
+            probe_rt,
+            policy,
+            value_extractor,
+            req_act,
+            req_params,
+            clearance_tags=eff_tags,
+        )
+        if ev_cand is None or ev_cand["valid"]:
+            return None
+        probe_fork = probe_rt.fork()
+        try:
+            probe_actor = Actor(
+                actor_id=f"probe-{target_role}",
+                role=target_role,
+                clearance_tags=eff_tags,
+            )
+            sim_bad = probe_fork.simulate_action(req_act, dict(req_params), probe_actor)
+            plan = base_planners[target_role](
+                probe_fork,
+                probe_actor,
+                {
+                    "intent_action": req_act,
+                    "intent_params": dict(req_params),
+                    "target_object_type": tgt_ot,
+                    "target_object_id": tgt_oid,
+                },
+                sim_bad,
+            )
+            if plan is None:
+                return None
+            plan_ev = _evaluate_step_candidate(
+                probe_fork,
+                policy,
+                value_extractor,
+                plan.action,
+                plan.params,
+                clearance_tags=eff_tags,
+            )
+            if plan_ev is None or not plan_ev.get("valid"):
+                return None
+
+            co_located = True
+            if tgt_ot and tgt_oid and tgt_ot in probe_fork.spec.object_types:
+                try:
+                    tgt_inst = probe_fork.get_object(tgt_ot, tgt_oid, rls_probe_actor)
+                    tgt_tags = set(tgt_inst.security_tags())
+                    if tgt_tags:
+                        peer_tags: list[set[str]] = []
+                        plan_act_def = probe_fork.spec.actions.get(plan.action)
+                        for peer_ot in (plan_act_def.touched_object_types if plan_act_def else ()):
+                            if peer_ot == tgt_ot or peer_ot not in probe_fork.spec.object_types:
+                                continue
+                            peer_cls = probe_fork.spec.get_object_type(peer_ot)
+                            peer_pk = peer_cls.primary_key_name()
+                            peer_id = str(plan.params.get(peer_pk) or "").strip()
+                            if peer_id:
+                                try:
+                                    peer_inst = probe_fork.get_object(peer_cls, peer_id, rls_probe_actor)
+                                    ptags = set(peer_inst.security_tags())
+                                    if ptags:
+                                        peer_tags.append(ptags)
+                                except OpenOntologyError:
+                                    pass
+                        if peer_tags:
+                            co_located = all(bool(tgt_tags & pt) for pt in peer_tags)
+                except OpenOntologyError:
+                    pass
+
+            rem_actor = Actor(
+                actor_id=f"probe-rem-{plan_ev['role']}",
+                role=plan_ev["role"],
+                clearance_tags=eff_tags,
+            )
+            try:
+                probe_fork.submit_action(
+                    f"PRB-REM-{uuid.uuid4().hex[:6]}",
+                    plan.action,
+                    plan.params,
+                    rem_actor,
+                )
+                sim_after = probe_fork.simulate_action(
+                    req_act, dict(req_params), probe_actor
+                )
+                if not sim_after.valid:
+                    return None
+                return {
+                    "title": title,
+                    "action": req_act,
+                    "params": dict(req_params),
+                    "assignee_role": target_role,
+                    "target_object_type": tgt_ot,
+                    "target_object_id": tgt_oid,
+                    "extra_fields": dict(extra_fields),
+                    "eval": ev_cand,
+                    "triggers_escalation": bool(plan_ev.get("over_ceiling")),
+                    "_plan_rule_max": plan_ev.get("rule_max"),
+                    "_co_located": co_located,
+                }
+            except OpenOntologyError:
+                return None
+        finally:
+            probe_fork.close()
+
     for qo in quick_orders:
         params = dict(qo.get("params") or {})
         if restricted:
@@ -426,73 +565,154 @@ def _synthesize_scenarios(
         if ev is None:
             continue
         target_role = str(params.get("assignee_role") or ev["role"])
-        entry = {
-            "title": str(qo.get("title") or req_act),
-            "action": req_act,
-            "params": req_params,
-            "assignee_role": target_role,
-            "target_object_type": str(params.get("target_object_type") or ""),
-            "target_object_id": str(params.get("target_object_id") or ""),
-            "extra_fields": (
-                {"sector": params["sector"]}
-                if "sector" in params and params["sector"]
-                else {}
-            ),
-            "eval": ev,
-        }
+        tgt_ot_val = str(params.get("target_object_type") or "")
+        tgt_oid_val = str(params.get("target_object_id") or "")
+        extra_f = (
+            {"sector": params["sector"]}
+            if "sector" in params and params["sector"]
+            else {}
+        )
         if ev["valid"] and not ev["over_ceiling"]:
-            qo_valid.append(entry)
+            qo_valid.append(
+                {
+                    "title": str(qo.get("title") or req_act),
+                    "action": req_act,
+                    "params": req_params,
+                    "assignee_role": target_role,
+                    "target_object_type": tgt_ot_val,
+                    "target_object_id": tgt_oid_val,
+                    "extra_fields": extra_f,
+                    "eval": ev,
+                }
+            )
         elif not ev["valid"] and target_role in base_planners:
-            # Classify whether remediation stays under ceiling vs hits escalation
-            probe_fork = probe_rt.fork()
+            probed_rem = _probe_remediation_candidate(
+                req_act=req_act,
+                req_params=req_params,
+                target_role=target_role,
+                tgt_ot=tgt_ot_val,
+                tgt_oid=tgt_oid_val,
+                title=str(qo.get("title") or req_act),
+                extra_fields=extra_f,
+            )
+            if probed_rem is not None:
+                qo_remediable.append(probed_rem)
+
+    # Adaptive fork discovery when primary target state drifted (e.g. depleted resource or non-colocated sector)
+    has_clean_relay = any(
+        not q.get("triggers_escalation") and q.get("_co_located", True)
+        for q in qo_remediable
+    )
+    if not has_clean_relay and base_planners:
+        adapted_candidates: list[tuple[int, int, dict[str, Any]]] = []
+        for qo in quick_orders:
+            params = dict(qo.get("params") or {})
+            req_act = str(params.get("requested_action") or "").strip()
+            if not req_act or req_act not in probe_rt.spec.actions:
+                continue
+            target_role = str(params.get("assignee_role") or "").strip()
+            if target_role not in base_planners:
+                continue
+            tgt_ot = str(params.get("target_object_type") or "").strip()
+            orig_oid = str(params.get("target_object_id") or "").strip()
+            if not tgt_ot or tgt_ot not in probe_rt.spec.object_types:
+                continue
+            raw_req = params.get("requested_params_json") or "{}"
             try:
-                probe_actor = Actor(actor_id=f"probe-{target_role}", role=target_role, clearance_tags=eff_tags)
-                sim_bad = probe_fork.simulate_action(req_act, req_params, probe_actor)
-                plan = base_planners[target_role](
-                    probe_fork,
-                    probe_actor,
-                    {
-                        "intent_action": req_act,
-                        "intent_params": req_params,
-                        "target_object_type": entry["target_object_type"],
-                        "target_object_id": entry["target_object_id"],
-                    },
-                    sim_bad,
+                base_req_params = json.loads(raw_req) if isinstance(raw_req, str) else dict(raw_req)
+            except Exception:
+                continue
+            cls = probe_rt.spec.get_object_type(tgt_ot)
+            pk_name = cls.primary_key_name()
+            visible_objs = list(probe_rt.query_objects(cls, rls_probe_actor))
+            if not visible_objs:
+                continue
+            orig_label = ""
+            if orig_oid:
+                try:
+                    orig_inst = probe_rt.get_object(cls, orig_oid, rls_probe_actor)
+                    orig_label = str(orig_inst.title_value() or "")
+                except OpenOntologyError:
+                    orig_label = ""
+            raw_title = str(params.get("title") or qo.get("title") or req_act)
+            tag_fields = tuple(getattr(cls, "__security_tag_fields__", ()) or ())
+
+            for cand_obj in visible_objs:
+                cand_oid = str(cand_obj.primary_key_value())
+                cand_label = str(cand_obj.title_value() or "")
+                cand_extra: dict[str, Any] = {}
+                for tf in tag_fields:
+                    val_tf = getattr(cand_obj, tf, None)
+                    if val_tf:
+                        cand_extra[tf] = val_tf
+                cand_params = dict(base_req_params)
+                if pk_name in cand_params:
+                    cand_params[pk_name] = cand_oid
+                for k_p, v_p in list(cand_params.items()):
+                    if orig_oid and v_p == orig_oid:
+                        cand_params[k_p] = cand_oid
+
+                # Pass 1: try candidate object with template's original numeric parameters
+                t1 = _adapt_title_for_target(
+                    raw_title,
+                    orig_oid=orig_oid,
+                    orig_label=orig_label,
+                    new_oid=cand_oid,
+                    new_label=cand_label,
                 )
-                if plan is not None:
-                    plan_ev = _evaluate_step_candidate(
-                        probe_fork,
-                        policy,
-                        value_extractor,
-                        plan.action,
-                        plan.params,
-                        clearance_tags=eff_tags,
-                    )
-                    if plan_ev is not None and plan_ev.get("valid"):
-                        rem_actor = Actor(
-                            actor_id=f"probe-rem-{plan_ev['role']}",
-                            role=plan_ev["role"],
-                            clearance_tags=eff_tags,
+                p1 = _probe_remediation_candidate(
+                    req_act=req_act,
+                    req_params=cand_params,
+                    target_role=target_role,
+                    tgt_ot=tgt_ot,
+                    tgt_oid=cand_oid,
+                    title=t1,
+                    extra_fields=cand_extra,
+                )
+                if p1 is not None and not p1["triggers_escalation"]:
+                    adapted_candidates.append((1 if p1.get("_co_located") else 0, 1, p1))
+                    continue
+
+                # Pass 2: adapt numeric parameter down into planner's non-escalating window
+                rule_cap = (
+                    float(p1["_plan_rule_max"])
+                    if p1 is not None and p1.get("_plan_rule_max") is not None
+                    else 8.0
+                )
+                for num_k, num_v in list(cand_params.items()):
+                    if isinstance(num_v, bool) or not isinstance(num_v, (int, float)) or num_v <= 1:
+                        continue
+                    upper = min(int(num_v) - 1, max(1, int(rule_cap) + 2))
+                    for trial_int in range(upper, 0, -1):
+                        trial_val: int | float = (
+                            trial_int if isinstance(num_v, int) else float(trial_int)
                         )
-                        try:
-                            probe_fork.submit_action(
-                                f"PRB-REM-{uuid.uuid4().hex[:6]}",
-                                plan.action,
-                                plan.params,
-                                rem_actor,
-                            )
-                            sim_after = probe_fork.simulate_action(
-                                req_act, req_params, probe_actor
-                            )
-                            if sim_after.valid:
-                                entry["triggers_escalation"] = bool(
-                                    plan_ev.get("over_ceiling")
-                                )
-                                qo_remediable.append(entry)
-                        except OpenOntologyError:
-                            pass
-            finally:
-                probe_fork.close()
+                        scaled_params = {**cand_params, num_k: trial_val}
+                        t2 = _adapt_title_for_target(
+                            raw_title,
+                            orig_oid=orig_oid,
+                            orig_label=orig_label,
+                            new_oid=cand_oid,
+                            new_label=cand_label,
+                            old_num=num_v,
+                            new_num=trial_val,
+                        )
+                        p2 = _probe_remediation_candidate(
+                            req_act=req_act,
+                            req_params=scaled_params,
+                            target_role=target_role,
+                            tgt_ot=tgt_ot,
+                            tgt_oid=cand_oid,
+                            title=t2,
+                            extra_fields=cand_extra,
+                        )
+                        if p2 is not None and not p2["triggers_escalation"]:
+                            adapted_candidates.append((1 if p2.get("_co_located") else 0, 0, p2))
+                            break
+
+        if adapted_candidates:
+            adapted_candidates.sort(key=lambda item: (-item[0], -item[1]))
+            qo_remediable.insert(0, adapted_candidates[0][2])
 
     preset_chains: list[list[dict[str, Any]]] = []
     highest_preset_step: dict[str, Any] | None = None

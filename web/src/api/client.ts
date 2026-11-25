@@ -1421,13 +1421,15 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 async function apiStreamSse<TDone>(
   path: string,
   body: unknown,
-  callbacks: SseStreamCallbacks<TDone>
+  callbacks: SseStreamCallbacks<TDone>,
+  signal?: AbortSignal
 ): Promise<TDone | null> {
   const headers = buildApiHeaders({ Accept: 'text/event-stream' }, true);
   const resp = await fetch(path, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    signal,
   });
   if (!resp.ok) {
     const raw = await resp.text();
@@ -2141,6 +2143,7 @@ export const consoleApi = {
     opts: {
       history?: Array<{ role: 'user' | 'assistant'; content: string }>;
       focus_item_id?: string;
+      signal?: AbortSignal;
     },
     callbacks: SseStreamCallbacks<AppWorkerChatDone>
   ) =>
@@ -2151,7 +2154,8 @@ export const consoleApi = {
         focus_item_id: opts?.focus_item_id || '',
         ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
       },
-      callbacks
+      callbacks,
+      opts?.signal
     ),
   generateFdeDriverScaffold: (payload: FdeDriverScaffoldPayload) =>
     apiFetch<FdeDriverScaffoldResponse>('/api/fde/software/driver-scaffold', {

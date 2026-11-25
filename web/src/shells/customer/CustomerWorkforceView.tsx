@@ -419,6 +419,12 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <ActorBadge meta={meta} actorId={w.actor_id} showStatus />
+                        <code
+                          data-testid={`role-worker-actor-id-${w.worker_id}`}
+                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600"
+                        >
+                          {w.actor_id}
+                        </code>
                         <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
                           {w.role_label}
                         </span>

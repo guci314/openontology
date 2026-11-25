@@ -205,6 +205,18 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
     Boolean(meta.autopilot?.running)
   );
   const lastWorkerSigRef = useRef<string>('');
+  const prevCallerIdRef = useRef<string>(meta.actor.actor_id);
+
+  useEffect(() => {
+    if (prevCallerIdRef.current !== meta.actor.actor_id) {
+      prevCallerIdRef.current = meta.actor.actor_id;
+      setAgentChatOpen(false);
+      setAgentChatActorId('');
+      setAgentChatFocusId('');
+      setAgentChatAutoAsk(false);
+      setRecentChanges([]);
+    }
+  }, [meta.actor.actor_id]);
 
   const openAgentChat = (
     actorId: string,
@@ -482,6 +494,7 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
       </main>
 
       <RoleAgentChatDrawer
+        key={meta.actor.actor_id}
         open={agentChatOpen}
         meta={meta}
         initialActorId={agentChatActorId}

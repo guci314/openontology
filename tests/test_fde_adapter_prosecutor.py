@@ -322,6 +322,63 @@ def test_lock_free_llm_prosecutor_vetoed_by_hard_evidence() -> None:
         # Hard defect MUST veto optimistic LLM clearance
         assert data["vetoed_by_hard_evidence"] is True
         assert data["verdict"] == "HARD_FALSIFIED"
+        assert data["ontology_contract_summary"]["affects_source"] is True
+        assert data["ontology_contract_summary"]["target_action"] != "annotate_order_risk_note"
+    finally:
+        svc.close()
+
+
+def test_preset_affects_source_contract_and_clean_multistep_llm_guardrail() -> None:
+    svc = build_console_service(mode="standalone", demo_actor_switch=True)
+
+    def _overzealous_llm(body: dict[str, Any]) -> dict[str, Any]:
+        return _text_reply(
+            json.dumps(
+                {
+                    "prosecutor_opinion": "HARD_FALSIFIED",
+                    "summary_zh": "误报多表写入为旁路修改",
+                    "extra_findings": [
+                        {
+                            "category": "UNDECLARED_COLLATERAL_WRITE",
+                            "severity": "HARD_DEFECT",
+                            "title_zh": "臆造未声明写表",
+                            "detail_zh": "试图将已声明的 3 表联动误判为旁路修改",
+                        },
+                        {
+                            "category": "WRONG_CONCEPT_BINDING",
+                            "severity": "HARD_DEFECT",
+                            "title_zh": "臆造概念错绑",
+                            "detail_zh": "试图将干净多表同步误判为概念混淆",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    svc._resolve_llm_mode_and_cfg = lambda: (True, {"api_key": "mock"}, "mock-overzealous")  # type: ignore[method-assign]
+    svc.assistant_llm_client = _overzealous_llm
+    try:
+        client = TestClient(create_console_app(svc))
+        hdr = {"X-Actor-Id": "act-cfo"}
+        r_presets = client.get("/api/fde/software/prosecutor/presets", headers=hdr).json()["presets"]
+        assert all(p["target_action"] != "annotate_order_risk_note" for p in r_presets)
+
+        r_gray = client.post(
+            "/api/fde/software/prosecutor/audit",
+            headers=hdr,
+            json={"mode": "preset", "preset_id": "gray_zone_dual_concept", "judge_with_llm": True},
+        ).json()
+        assert r_gray["verdict"] == "GRAY_ZONE_ESCALATED"
+        assert r_gray["spawned_work_item_id"] and r_gray["spawned_work_item_role"] == "steward"
+
+        r_ok = client.post(
+            "/api/fde/software/prosecutor/audit",
+            headers=hdr,
+            json={"mode": "preset", "preset_id": "verified_full_multistep", "judge_with_llm": True},
+        ).json()
+        assert r_ok["verdict"] == "PROSECUTOR_CLEARED"
+        assert r_ok["findings"] == []
     finally:
         svc.close()
 

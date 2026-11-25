@@ -87,6 +87,27 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
   const [busy, setBusy] = useState<boolean>(false);
   const [expandedBasis, setExpandedBasis] = useState<Record<string, boolean>>({});
   const lastAutoTriggerRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeCallerIdRef = useRef<string>(meta.actor.actor_id);
+
+  useEffect(() => {
+    if (activeCallerIdRef.current !== meta.actor.actor_id) {
+      activeCallerIdRef.current = meta.actor.actor_id;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      setMessagesByKey({});
+      setExpandedBasis({});
+      setInput('');
+      setBusy(false);
+    }
+  }, [meta.actor.actor_id]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -109,7 +130,8 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
     [agentMembers, selectedAgentId]
   );
 
-  const threadKey = activeAgent ? `${activeAgent.actor_id}::${focusItemId || 'general'}` : '';
+  const callerId = meta.actor.actor_id;
+  const threadKey = activeAgent ? `${callerId}:${activeAgent.actor_id}::${focusItemId || 'general'}` : '';
   const messages = threadKey ? messagesByKey[threadKey] || [] : [];
 
   const patchMsg = (
@@ -132,7 +154,8 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
     const fid = targetFocusId !== undefined ? targetFocusId : focusItemId;
     const trimmed = textToSend.trim();
     if (!aid || !trimmed || busy) return;
-    const k = `${aid}::${fid || 'general'}`;
+    const reqCallerId = meta.actor.actor_id;
+    const k = `${reqCallerId}:${aid}::${fid || 'general'}`;
     const prevMsgs = messagesByKey[k] || [];
     const historyTurns = prevMsgs
       .filter((m) => m.text.trim().length > 0)
@@ -152,12 +175,17 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
       streaming: true,
       basis: [],
     };
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setMessagesByKey((prev) => ({
       ...prev,
       [k]: [...(prev[k] || []), userMsg, placeholderMsg],
     }));
     setInput('');
     setBusy(true);
+
+    const isStale = () =>
+      controller.signal.aborted || activeCallerIdRef.current !== reqCallerId;
 
     try {
       let receivedDone = false;
@@ -167,15 +195,18 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
         {
           history: historyTurns,
           focus_item_id: fid || '',
+          signal: controller.signal,
         },
         {
           onDelta: (chunk) => {
+            if (isStale()) return;
             patchMsg(k, replyId, (cur) => ({
               ...cur,
               text: `${cur.text}${chunk}`,
             }));
           },
           onDone: (res) => {
+            if (isStale()) return;
             receivedDone = true;
             patchMsg(k, replyId, (cur) => ({
               ...cur,
@@ -185,6 +216,7 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
             }));
           },
           onError: (errMsg) => {
+            if (isStale()) return;
             receivedDone = true;
             patchMsg(k, replyId, (cur) => ({
               ...cur,
@@ -194,20 +226,26 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
           },
         }
       );
-      if (!receivedDone) {
+      if (!receivedDone && !isStale()) {
         patchMsg(k, replyId, (cur) => ({
           ...cur,
           streaming: false,
         }));
       }
     } catch (err) {
+      if (isStale()) return;
       patchMsg(k, replyId, (cur) => ({
         ...cur,
         text: err instanceof Error ? err.message : '数字员工答复暂不可用，请稍后重试',
         streaming: false,
       }));
     } finally {
-      setBusy(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (!isStale()) {
+        setBusy(false);
+      }
     }
   };
 
@@ -260,9 +298,10 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
             <select
               aria-label="选择在岗数字员工"
               data-testid="app-agent-chat-select"
+              disabled={busy}
               value={activeAgent?.actor_id || ''}
               onChange={(e) => setSelectedAgentId(e.target.value)}
-              className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
+              className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
             >
               {agentMembers.length === 0 ? (
                 <option value="">当前未配置在岗数字员工</option>
@@ -386,6 +425,16 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
           )}
         </div>
 
+        {busy && activeAgent && (
+          <div
+            data-testid="role-agent-chat-streaming-hint"
+            className="flex items-center gap-2 border-t border-indigo-100 bg-indigo-50/80 px-5 py-1.5 text-[11px] font-medium text-indigo-700"
+          >
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-600" />
+            <span>「{activeAgent.display_name}」正在生成答复，请等待流式输出完成后再继续提问…</span>
+          </div>
+        )}
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -399,18 +448,20 @@ export const RoleAgentChatDrawer: React.FC<RoleAgentChatDrawerProps> = ({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={
-              activeAgent
-                ? `询问「${activeAgent.display_name}」刚才的处理理由…`
-                : '请选择在岗数字员工'
+              !activeAgent
+                ? '请选择在岗数字员工'
+                : busy
+                  ? `「${activeAgent.display_name}」正在流式答复中，请稍候…`
+                  : `询问「${activeAgent.display_name}」刚才的处理理由…`
             }
-            disabled={!activeAgent}
-            className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none disabled:bg-slate-50"
+            disabled={busy || !activeAgent}
+            className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
           />
           <button
             type="submit"
             data-testid="role-agent-chat-send"
             disabled={busy || !activeAgent || !input.trim()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />
             <span>{busy ? '答复中...' : '提问'}</span>

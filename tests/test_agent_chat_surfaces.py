@@ -489,8 +489,10 @@ def test_playwright_fde_debug_chat_and_app_causal_drawer_e2e() -> None:
             assert "SQL_MASKED_FIELD_PREDICATE_FORBIDDEN" in trace_text
             assert "CAL-MK4-991" not in trace_text
 
-            # 2) /app/workforce -> dispatch escalation & open drawer from worker card
+            # 2) /app/workforce -> verify monospace worker actor_id badges, dispatch escalation & open drawer
             page.goto(f"{handle.base_url}/app/workforce", wait_until="networkidle")
+            assert page.inner_text('[data-testid="role-worker-actor-id-worker-navigator"]').strip() == "agent-nav-fleet"
+            assert page.inner_text('[data-testid="role-worker-actor-id-worker-engineer"]').strip() == "agent-eng-scotty"
             with page.expect_response(
                 lambda r: r.url.endswith("/api/app/agents/workers/dispatch")
                 and r.request.method == "POST"
@@ -533,6 +535,63 @@ def test_playwright_fde_debug_chat_and_app_causal_drawer_e2e() -> None:
 
             page.get_by_test_id("role-agent-chat-basis-toggle").click()
             page.wait_for_selector('[data-testid="role-agent-chat-basis-list"]')
+
+            # Also chat with Astra under cmd-picard so Astra general thread has Picard-scoped messages
+            page.select_option('[data-testid="app-agent-chat-select"]', "agent-nav-fleet")
+            page.fill('[data-testid="role-agent-chat-input"]', "Picard专属追问标记：请汇报刚才经办事项")
+            page.get_by_test_id("role-agent-chat-send").click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid=\"role-agent-chat-msg-assistant\"]').length >= 1 "
+                "&& !document.querySelector('[data-testid=\"role-agent-chat-streaming-hint\"]')",
+                timeout=10000,
+            )
+            assert "Picard专属追问标记" in page.inner_text('[data-testid="role-agent-chat-messages"]')
+            page.get_by_test_id("close-role-agent-chat-drawer").click()
+
+            # 4) Regression (P1-2 & P2-3): Hot-switch top-bar account to nav-alpha WITHOUT page reload!
+            # Verify 0 residual Picard bubbles / 0 history leakage, and verify input lock + streaming hint while busy.
+            captured_alpha_chat_bodies: list[dict[str, Any]] = []
+
+            def _delay_and_record_chat(route: Any) -> None:
+                try:
+                    body_json = json.loads(route.request.post_data or "{}")
+                except Exception:
+                    body_json = {}
+                captured_alpha_chat_bodies.append(body_json)
+                time.sleep(0.25)
+                route.continue_()
+
+            page.route("**/api/app/agents/workers/*/chat/stream", _delay_and_record_chat)
+            page.goto(f"{handle.base_url}/app/workforce", wait_until="networkidle")
+            page.select_option('[data-testid="actor-switcher"]', "nav-alpha")
+            page.wait_for_timeout(150)
+
+            page.get_by_test_id("worker-chat-btn-worker-navigator").click()
+            page.wait_for_selector('[data-testid="role-agent-chat-drawer"]')
+            # P2-3: While initial auto-ask is streaming, input & send button MUST be disabled and streaming hint visible!
+            page.wait_for_selector('[data-testid="role-agent-chat-streaming-hint"]', timeout=5000)
+            assert page.get_by_test_id("role-agent-chat-input").is_disabled() is True
+            assert page.get_by_test_id("role-agent-chat-send").is_disabled() is True
+
+            # Wait for stream completion
+            page.wait_for_function(
+                "() => !document.querySelector('[data-testid=\"role-agent-chat-streaming-hint\"]')",
+                timeout=10000,
+            )
+            assert page.get_by_test_id("role-agent-chat-input").is_disabled() is False
+
+            # P1-2: Zero Picard message residue in DOM and zero history leaked in first request payload!
+            alpha_drawer_msgs = page.inner_text('[data-testid="role-agent-chat-messages"]')
+            assert "Picard专属追问标记" not in alpha_drawer_msgs
+            assert esc_id not in alpha_drawer_msgs
+            assert page.locator('[data-testid="role-agent-chat-focus-item"]').count() == 0
+            assert page.locator('[data-testid="role-agent-chat-msg-user"]').count() == 1
+            assert page.locator('[data-testid="role-agent-chat-msg-assistant"]').count() == 1
+            assert len(captured_alpha_chat_bodies) >= 1
+            assert not captured_alpha_chat_bodies[0].get("history"), (
+                f"Leaked previous actor chat history into nav-alpha request: {captured_alpha_chat_bodies[0]}"
+            )
+            page.unroute("**/api/app/agents/workers/*/chat/stream")
 
             browser.close()
     finally:

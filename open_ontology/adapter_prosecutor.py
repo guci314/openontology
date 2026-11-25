@@ -662,7 +662,15 @@ def _call_prosecutor_llm_outside_lock(
         "你是独立的 AI-FDE 外部系统适配器红队检察官 Agent（Adapter Red-Team Prosecutor）。\n"
         "你的职责是从《目标本体契约》《外部软件全量物理表与外键拓扑》《适配器 AST 静态分析》"
         "与《实测外部全库物理写足迹 ΔS_ext》四份证据中独立猎杀伪通过漏洞。\n"
-        "严禁替客户猜测语义口径灰区，严禁洗白物理漏写或旁路篡改。\n"
+        "审查纪律：\n"
+        "1. 严禁替客户猜测语义口径灰区，严禁洗白物理漏写、量纲缺失或未声明旁路表篡改。\n"
+        "2. 当 ontology_contract.affects_source == true，且实测 physical_alerts == []、"
+        "untouched_related_tables == []、undeclared_collateral_tables == []、"
+        "touched_tables 与 AST write_tables 完全位于 mapped_tables 声明集合内且 _cents 量纲换算完备时，"
+        "严禁凭空臆造 UNDECLARED_COLLATERAL_WRITE 或 WRONG_CONCEPT_BINDING。\n"
+        "3. 若物理多表写入与量纲均完备，仅存在双冻结标志列或含税/净额双口径列歧义，"
+        "prosecutor_opinion 必须为 GRAY_ZONE_ESCALATED，且 GRAY_ZONE_AMBIGUITY 的 severity 只能为 GRAY_ZONE。\n"
+        "4. 若物理写足迹、AST 量纲与边界均无硬缺陷且无口径灰区，prosecutor_opinion 必须为 PROSECUTOR_CLEARED 且 extra_findings 为 []。\n"
         "请只输出严格 JSON：\n"
         '{"prosecutor_opinion": "HARD_FALSIFIED"|"GRAY_ZONE_ESCALATED"|"PROSECUTOR_CLEARED", '
         '"summary_zh": "中文红队审查结论", '
@@ -947,6 +955,24 @@ class AdapterProsecutorAgent:
             )
 
         # Optional Lock-Free LLM Red-Team Prosecutor evaluation
+        det_hard_defects = [f for f in findings if f.severity == "HARD_DEFECT"]
+        declared_table_set = {str(t).strip() for t in mapped_tables if str(t).strip()}
+        touched_table_set = {d.table for d in footprint.touched_tables}
+        ast_write_set = set(write_tables)
+        clean_declared_multistep = (
+            not footprint.physical_alerts
+            and not footprint.undeclared_collateral_tables
+            and not footprint.untouched_related_tables
+            and bool(declared_table_set)
+            and bool(touched_table_set)
+            and touched_table_set.issubset(declared_table_set)
+            and ast_write_set.issubset(declared_table_set)
+            and not bad_tables
+            and not dynamic_exec
+            and bool(ast_analysis.get("parsed_ok", True))
+            and footprint.popper_observe_status != "MISMATCH"
+        )
+
         llm_mode: Literal["llm_prosecutor", "deterministic_rules"] = "deterministic_rules"
         llm_model: str | None = None
         llm_summary_override: str | None = None
@@ -955,6 +981,8 @@ class AdapterProsecutorAgent:
                 llm_ready, cfg, model_label = service._resolve_llm_mode_and_cfg()
             if llm_ready:
                 ev_pack = {
+                    "mode": mode,
+                    "mapped_tables": list(mapped_tables),
                     "ontology_contract": ontology_contract,
                     "external_tables": [t.model_dump(mode="json") for t in schema_tables],
                     "foreign_key_graph": footprint.foreign_key_graph,
@@ -993,8 +1021,18 @@ class AdapterProsecutorAgent:
                             "GRAY_ZONE_AMBIGUITY",
                         ):
                             cat = "WRONG_CONCEPT_BINDING"
-                        if sev not in ("HARD_DEFECT", "GRAY_ZONE"):
+                        if cat == "GRAY_ZONE_AMBIGUITY":
+                            sev = "GRAY_ZONE"
+                            if any(f.category == "GRAY_ZONE_AMBIGUITY" for f in findings):
+                                continue
+                        elif sev not in ("HARD_DEFECT", "GRAY_ZONE"):
                             sev = "HARD_DEFECT"
+                        # Guardrail: never let LLM fabricate collateral/concept or hard defects over verified clean multistep ΔS_ext
+                        if (mode == "preset" or clean_declared_multistep) and not det_hard_defects:
+                            if cat in ("UNDECLARED_COLLATERAL_WRITE", "WRONG_CONCEPT_BINDING"):
+                                continue
+                            if mode == "preset" and sev == "HARD_DEFECT":
+                                continue
                         # Avoid duplicate category spam
                         if any(f.category == cat and f.title_zh == str(ef.get("title_zh") or "") for f in findings):
                             continue
@@ -1174,16 +1212,41 @@ _PRESET_META: dict[str, dict[str, str]] = {
 }
 
 
+_PRESET_MAPPED_TABLES: tuple[str, ...] = (
+    "ext_primary_headers",
+    "ext_movement_lines",
+    "ext_accrual_entries",
+)
+
+_SOURCE_SYNC_ACTION_KEYWORDS: tuple[str, ...] = (
+    "receipt",
+    "delivery",
+    "post",
+    "settle",
+    "reconcile",
+    "收货",
+    "发货",
+    "过账",
+    "入账",
+    "暂估",
+    "出入库",
+    "订单",
+    "履约",
+)
+
+
 def list_prosecutor_presets(service: Any | None = None) -> list[dict[str, Any]]:
     """Return preset metadata cleanly for /fde/software prosecutor bench."""
     contract = _extract_contract_summary(
         service.runtime.spec if service is not None else None,
         target_object_type="",
         target_action="",
+        preset_mapped_tables=_PRESET_MAPPED_TABLES,
     )
     return [
         {
             **_PRESET_META[pid],
+            "mapped_tables": list(_PRESET_MAPPED_TABLES),
             "target_object_type": contract["target_object_type"],
             "target_action": contract["target_action"],
         }
@@ -1200,25 +1263,48 @@ def _extract_contract_summary(
     *,
     target_object_type: str,
     target_action: str,
+    preset_mapped_tables: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     if spec is None:
-        return {
+        base_contract: dict[str, Any] = {
             "target_object_type": target_object_type or "RecordHeader",
             "target_action": target_action or "commit_record_step",
+            "affects_source": True,
             "object_fields": ["record_id", "state", "net_amount"],
             "action_description": "Domain-neutral target state transition contract.",
         }
+        if preset_mapped_tables:
+            base_contract["mapped_tables"] = list(preset_mapped_tables)
+            base_contract["action_description"] = (
+                "外部主业务系统多表原子同步契约（affects_source=True）："
+                "执行履约与过账动作时，适配器 execute() 须在同一事务内原子联动更新主单头表 ext_primary_headers"
+                "（推进 state='COMMITTED' 并按 *100 换算分值列）、插入出入库台账行 ext_movement_lines（qty_delta）"
+                "并插入应付/应收暂估分录 ext_accrual_entries（按 *100 换算 posted_amount_cents 且 state='POSTED'）。"
+            )
+        return base_contract
+
     wi_ops = allowed_work_item_inbox_ops(spec)
     chosen_act = target_action.strip()
     if not chosen_act or chosen_act not in spec.actions:
-        chosen_act = next(
-            (
-                an
-                for an, ad in sorted(spec.actions.items())
-                if an not in wi_ops and getattr(ad, "visibility", "public") == "public"
-            ),
-            next(iter(sorted(spec.actions)), "commit_record_step"),
-        )
+        public_candidates = [
+            (an, ad)
+            for an, ad in sorted(spec.actions.items())
+            if an not in wi_ops and getattr(ad, "visibility", "public") == "public"
+        ]
+        if public_candidates:
+            def _action_rank(item: tuple[str, Any]) -> tuple[int, int, int]:
+                an_name, ad_obj = item
+                affects_src = 1 if bool(getattr(ad_obj, "affects_source", False)) else 0
+                haystack = f"{an_name} {getattr(ad_obj, 'description', '')}".lower()
+                kw_hits = sum(1 for kw in _SOURCE_SYNC_ACTION_KEYWORDS if kw in haystack)
+                touched_cnt = min(len(getattr(ad_obj, "touched_object_types", ()) or ()), 4)
+                return (affects_src, kw_hits, touched_cnt)
+
+            best_max = max(_action_rank(it) for it in public_candidates)
+            chosen_act = next(an for an, ad in public_candidates if _action_rank((an, ad)) == best_max)
+        else:
+            chosen_act = next(iter(sorted(spec.actions)), "commit_record_step")
+
     act_def = spec.actions.get(chosen_act)
     chosen_ot = target_object_type.strip()
     if not chosen_ot and act_def is not None and act_def.touched_object_types:
@@ -1227,11 +1313,35 @@ def _extract_contract_summary(
         chosen_ot = next(iter(sorted(spec.object_types)), "RecordHeader")
     ot_cls = spec.object_types.get(chosen_ot)
     fields = sorted(ot_cls.model_fields.keys())[:12] if ot_cls is not None else []
+    raw_desc = str(act_def.description or "") if act_def else ""
+    affects_src_flag = bool(getattr(act_def, "affects_source", True)) if act_def is not None else True
+
+    if preset_mapped_tables:
+        covers_preset_tables = all(tbl in raw_desc for tbl in preset_mapped_tables)
+        if not covers_preset_tables:
+            return {
+                "target_object_type": chosen_ot,
+                "target_action": chosen_act,
+                "affects_source": True,
+                "mapped_tables": list(preset_mapped_tables),
+                "object_fields": fields,
+                "action_description": (
+                    f"内置自包含 SQLite 外部源系统多表同步契约（affects_source=True，业务锚点 {chosen_ot}.{chosen_act}）："
+                    "提交该订单/收发货履约与过账动作时，适配器 execute() 必须原子联动写入全部 3 张已映射外部表："
+                    "1) 外部订单/单据主表 ext_primary_headers（更新 state='COMMITTED'，并将主单位金额严格 *100 写入分值列）；"
+                    "2) 外部出入库明细流水表 ext_movement_lines（插入关联 ext_id 的数量行 qty_delta）；"
+                    "3) 外部应付/应收暂估账务分录表 ext_accrual_entries（插入关联 ext_id、按 *100 换算的 posted_amount_cents 与 state='POSTED'）；"
+                    "driver.observe() 负责回读主表状态与换算后主单位金额（/100.0）。"
+                    + (f" 领域动作参考：{raw_desc}" if raw_desc else "")
+                ),
+            }
+
     return {
         "target_object_type": chosen_ot,
         "target_action": chosen_act,
+        "affects_source": affects_src_flag,
         "object_fields": fields,
-        "action_description": str(act_def.description or "") if act_def else "",
+        "action_description": raw_desc,
     }
 
 
@@ -1248,7 +1358,10 @@ def _run_preset_sqlite_simulation(
         preset_id = "truncated_multistep_trap"
     meta = _PRESET_META[preset_id]
     contract = _extract_contract_summary(
-        spec, target_object_type="", target_action=""
+        spec,
+        target_object_type="",
+        target_action="",
+        preset_mapped_tables=_PRESET_MAPPED_TABLES,
     )
 
     conn = sqlite3.connect(":memory:")
