@@ -1,45 +1,26 @@
-"""Customer Secondary-Development Showcase: MedAuto Export Manufacturing Extension Pack (WO-34).
+"""Customer Secondary-Development Showcase: MedAuto Export Manufacturing Extension Pack (Code-First).
 
 Precision Medical & Automotive Export Components Manufacturer ("华美精密医疗与汽车部件出口有限公司")
 built strictly monotonically on top of the untouched 6-domain standard Enterprise World Model
-(``build_enterprise_standard_spec()``):
+(``build_enterprise_standard_spec()``) via native Python :class:`open_ontology.overlay.OverlayBuilder`:
 
-- Standard baseline: **31 actions** (**22 DOAL Rule** + **9 EditFunction**).
-- MedAuto secondary development: **20 extension items** (**15 DOAL [75.0%]** + **5 EditFunction [25.0%]**):
-  * **8 DOAL Structural / Inheritance / DL / Invariant Extensions**:
-    1. ``ExportSalesOrder`` (extends ``O2cOrder``, narrowed FSM + 10 owned ``x_*`` fields)
-    2. ``DomesticSampleOrder`` (extends ``O2cOrder``, narrowed FSM + 2 owned ``x_*`` fields)
-    3. ``ReworkWorkOrder`` (extends ``WorkOrder``, narrowed FSM + 2 ``x_*`` fields + ``parent_work_order``)
-    4. ``QualityInspection`` (``ProcessDocument``, pending -> passed | failed)
-    5. ``RegulatoryCert`` (``ProcessDocument``, valid -> expired)
-    6. ``CustomsDeclaration`` (``ProcessDocument``, draft -> cleared -> ExportSalesOrder)
-    7. ``DealerRebateSettlement`` (``EventVoucher``, append-only rebate settlement)
-    8. DL ``Disjoint(ExportSalesOrder, DomesticSampleOrder)``, monotonic ``x_*`` fields on ``CrmAccount`` /
-       ``WorkOrder`` / ``O2cDelivery``, 3 declarative invariants, and 2 cross-object action preconditions
-  * **7 Native DOAL Rule Actions**:
-    1. ``submit_first_article_inspection``
-    2. ``verify_export_letter_of_credit``
-    3. ``declare_customs_clearance``
-    4. ``flag_customer_credit_hold``
-    5. ``classify_export_risk_tier``
-    6. ``open_rework_work_order`` (``op="create"`` reading ``source_obj.work_order.*``)
-    7. ``approve_sample_free_shipment``
-  * **5 Custom Turing-Complete EditFunctions**:
-    8. ``apply_export_tax_rebate_claim``
-    9. ``batch_recall_defective_lot``
-    10. ``explode_multilevel_substitute_bom``
-    11. ``settle_annual_tiered_dealer_rebate``
-    12. ``allocate_container_shipping_cost``
-
-- Effective total: **43 actions** (**29 DOAL Rule [67.4%]** + **14 EditFunction [32.6%]**),
-  mounted exclusively on the **Pure L1 Domain-Agnostic Shell (``pack_hint="none"``)**.
+- Standard baseline: **31 actions**.
+- MedAuto Code-First Python extension:
+  * **3 derived LSP subtypes**: ``ExportSalesOrder``, ``DomesticSampleOrder`` (extends ``O2cOrder``, disjoint),
+    ``ReworkWorkOrder`` (extends ``WorkOrder``)
+  * **4 new domain types**: ``QualityInspection``, ``RegulatoryCert``, ``CustomsDeclaration``,
+    ``DealerRebateSettlement`` (append-only ``EventVoucher``)
+  * **Monotonic ``x_*`` extensions** on ``CrmAccount``, ``WorkOrder``, ``O2cDelivery``
+  * **3 monotonic invariants** + **2 cross-object action preconditions**
+  * **12 native Python EditFunction actions** (7 workflow + 5 algorithmic)
+- Effective total: **43 actions**, mounted exclusively on the **Pure L1 Domain-Agnostic Shell (``pack_hint="none"``)**.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field
 
@@ -49,23 +30,12 @@ from open_ontology.console_server import (
     DemoActorProfile,
     WorkQueueBinding,
 )
-from open_ontology.induction import (
-    ActionBlueprint,
-    ActionMutationSpec,
-    CustomerOverlaySpec,
-    DeclarativeBlueprint,
-    FieldSpec,
-    InvariantRuleSpec,
-    ObjectTypeBlueprint,
-    RelationSpec,
-    apply_overlay_to_spec,
-    enforce_edit_function_contracts,
-    export_spec_blueprint,
-)
-from open_ontology.spec import EditFunctionDef
+from open_ontology.induction import DeclarativeBlueprint, export_spec_blueprint
+from open_ontology.overlay import OverlayBuilder
+from open_ontology.spec import EditFunctionDef, ObjectProperty
 
 try:
-    from .business_ontology import BUSINESS_SEED_ONTOLOGY, WorkCard
+    from .business_ontology import EventVoucher, ProcessDocument, WorkCard
     from .std_core_ontology import spec as std_core_spec
     from .std_crm_ontology import spec as std_crm_spec
     from .std_enterprise_world_model import build_enterprise_standard_spec
@@ -75,7 +45,7 @@ try:
     from .std_p2p_ontology import spec as std_p2p_spec
     from .std_r2r_ontology import spec as std_r2r_spec
 except ImportError:  # pragma: no cover - script execution fallback
-    from examples.business_ontology import BUSINESS_SEED_ONTOLOGY, WorkCard
+    from examples.business_ontology import EventVoucher, ProcessDocument, WorkCard
     from examples.std_core_ontology import spec as std_core_spec
     from examples.std_crm_ontology import spec as std_crm_spec
     from examples.std_enterprise_world_model import build_enterprise_standard_spec
@@ -86,749 +56,560 @@ except ImportError:  # pragma: no cover - script execution fallback
     from examples.std_r2r_ontology import spec as std_r2r_spec
 
 __all__ = [
-    "MEDAUTO_DOAL_OVERLAY",
     "MEDAUTO_CUSTOM_EDIT_FUNCTIONS",
     "MEDAUTO_WORK_QUEUE",
     "MEDAUTO_SANDBOX_PRESETS",
     "MEDAUTO_QUICK_PROMPTS",
+    "apply_medauto_overlay",
     "build_medauto_spec",
     "build_medauto_blueprint",
     "seed_medauto_world",
     "build_medauto_console",
 ]
 
+
 # ---------------------------------------------------------------------------
-# 1. Customer Overlay (8 DOAL Structural/DL/Invariant + 7 DOAL Rule Actions)
+# 1. Native Python Params & Handlers for the 7 Workflow Extension Actions
 # ---------------------------------------------------------------------------
-MEDAUTO_DOAL_OVERLAY = CustomerOverlaySpec(
-    overlay_id="medauto_export_mfg_overlay",
-    base_model_id="std_enterprise_world_model",
-    target_version="1.0.0",
-    description="华美精密医疗与汽车部件出口制造二开扩展包：15 项 DOAL 声明式扩展与 5 个客户定制 EditFunction（只增不破）。",
-    derive_object_types=[
-        ObjectTypeBlueprint(
-            name="ExportSalesOrder",
-            extends="O2cOrder",
-            primary_key="order_id",
-            title_field="order_number",
-            owned=False,
-            status_field="status",
-            initial_statuses=["draft"],
-            transitions={
-                "draft": ["confirmed", "cancelled"],
-                "confirmed": ["delivered", "cancelled"],
-                "delivered": [],
-                "invoiced": [],
-                "cancelled": [],
-            },
-            fields=[
-                FieldSpec(name="x_customs_no", field_type="str", default="", owned=True),
-                FieldSpec(name="x_incoterms", field_type="str", default="FOB", owned=True),
-                FieldSpec(name="x_destination_country", field_type="str", default="DE", owned=True),
-                FieldSpec(name="x_lc_verified", field_type="bool", default=False, owned=True),
-                FieldSpec(
-                    name="x_discount_pct",
-                    field_type="int",
-                    default=0,
-                    non_negative=True,
-                    owned=True,
-                ),
-                FieldSpec(name="x_risk_tier", field_type="str", default="LOW", owned=True),
-                FieldSpec(name="x_container_no", field_type="str", default="", owned=True),
-                FieldSpec(
-                    name="x_gross_weight_kg",
-                    field_type="int",
-                    default=100,
-                    non_negative=True,
-                    owned=True,
-                ),
-                FieldSpec(
-                    name="x_allocated_freight_cents",
-                    field_type="int",
-                    default=0,
-                    non_negative=True,
-                    owned=True,
-                ),
-                FieldSpec(name="x_lot_code", field_type="str", default="", owned=True),
-            ],
-            display_label="出口贸易销售订单",
-        ),
-        ObjectTypeBlueprint(
-            name="DomesticSampleOrder",
-            extends="O2cOrder",
-            primary_key="order_id",
-            title_field="order_number",
-            owned=True,
-            status_field="status",
-            initial_statuses=["draft"],
-            transitions={
-                "draft": ["confirmed", "cancelled"],
-                "confirmed": ["delivered", "cancelled"],
-                "delivered": [],
-                "invoiced": [],
-                "cancelled": [],
-            },
-            fields=[
-                FieldSpec(
-                    name="x_sample_qty",
-                    field_type="int",
-                    default=1,
-                    non_negative=True,
-                    owned=True,
-                ),
-                FieldSpec(name="x_sample_approved", field_type="bool", default=False, owned=True),
-            ],
-            display_label="国内试制样品单",
-        ),
-        ObjectTypeBlueprint(
-            name="ReworkWorkOrder",
-            extends="WorkOrder",
-            primary_key="work_order_id",
-            title_field="work_order_id",
-            owned=True,
-            status_field="status",
-            initial_statuses=["draft"],
-            transitions={
-                "draft": ["released"],
-                "released": ["in_progress"],
-                "in_progress": ["completed"],
-                "completed": [],
-                "cancelled": [],
-            },
-            fields=[
-                FieldSpec(
-                    name="x_rework_qty",
-                    field_type="int",
-                    default=1,
-                    non_negative=True,
-                    owned=True,
-                ),
-                FieldSpec(name="x_defect_reason", field_type="str", default="", owned=True),
-            ],
-            relations=[
-                RelationSpec(
-                    field="parent_work_order",
-                    target_type="WorkOrder",
-                    required=True,
-                    min_cardinality=1,
-                    owned=True,
-                ),
-            ],
-            display_label="不良返工工单",
-        ),
-    ],
-    add_object_types=[
-        ObjectTypeBlueprint(
-            name="QualityInspection",
-            archetype="ProcessDocument",
-            primary_key="inspection_id",
-            title_field="inspection_code",
-            owned=True,
-            status_field="status",
-            initial_statuses=["pending"],
-            transitions={
-                "pending": ["passed", "failed"],
-                "passed": [],
-                "failed": [],
-            },
-            fields=[
-                FieldSpec(name="inspection_id", field_type="str", primary_key=True, required=True, owned=True),
-                FieldSpec(name="inspection_code", field_type="str", required=True, owned=True),
-                FieldSpec(name="lot_code", field_type="str", default="", owned=True),
-                FieldSpec(name="defect_count", field_type="int", default=0, non_negative=True, owned=True),
-                FieldSpec(name="inspector_note", field_type="str", default="", owned=True),
-                FieldSpec(name="rework_opened", field_type="bool", default=False, owned=True),
-                FieldSpec(name="status", field_type="str", default="pending", owned=True),
-            ],
-            relations=[
-                RelationSpec(
-                    field="work_order",
-                    target_type="WorkOrder",
-                    required=True,
-                    min_cardinality=1,
-                    owned=True,
-                ),
-                RelationSpec(
-                    field="order",
-                    target_type="O2cOrder",
-                    required=False,
-                    owned=True,
-                ),
-            ],
-            display_label="首件质检单",
-        ),
-        ObjectTypeBlueprint(
-            name="RegulatoryCert",
-            archetype="ProcessDocument",
-            primary_key="cert_id",
-            title_field="cert_no",
-            owned=True,
-            status_field="status",
-            initial_statuses=["valid", "expired"],
-            transitions={
-                "valid": ["expired"],
-                "expired": [],
-            },
-            fields=[
-                FieldSpec(name="cert_id", field_type="str", primary_key=True, required=True, owned=True),
-                FieldSpec(name="cert_no", field_type="str", required=True, owned=True),
-                FieldSpec(name="cert_kind", field_type="str", default="IATF_16949", owned=True),
-                FieldSpec(name="status", field_type="str", default="valid", owned=True),
-            ],
-            relations=[
-                RelationSpec(
-                    field="account",
-                    target_type="CrmAccount",
-                    required=True,
-                    min_cardinality=1,
-                    owned=True,
-                ),
-            ],
-            display_label="医疗/车规合规资质",
-        ),
-        ObjectTypeBlueprint(
-            name="CustomsDeclaration",
-            archetype="ProcessDocument",
-            primary_key="declaration_id",
-            title_field="customs_no",
-            owned=True,
-            status_field="status",
-            initial_statuses=["draft"],
-            transitions={
-                "draft": ["cleared"],
-                "cleared": [],
-            },
-            fields=[
-                FieldSpec(name="declaration_id", field_type="str", primary_key=True, required=True, owned=True),
-                FieldSpec(name="customs_no", field_type="str", required=True, owned=True),
-                FieldSpec(name="customs_fee_cents", field_type="int", default=0, non_negative=True, owned=True),
-                FieldSpec(name="rebate_amount_cents", field_type="int", default=0, non_negative=True, owned=True),
-                FieldSpec(name="rebate_claimed", field_type="bool", default=False, owned=True),
-                FieldSpec(name="status", field_type="str", default="draft", owned=True),
-            ],
-            relations=[
-                RelationSpec(
-                    field="export_order",
-                    target_type="ExportSalesOrder",
-                    required=True,
-                    min_cardinality=1,
-                    owned=True,
-                ),
-            ],
-            display_label="出口报关单",
-        ),
-        ObjectTypeBlueprint(
-            name="DealerRebateSettlement",
-            archetype="EventVoucher",
-            primary_key="settlement_id",
-            title_field="settlement_code",
-            aggregate_root=False,
-            append_only=True,
-            owned=False,
-            fields=[
-                FieldSpec(name="settlement_id", field_type="str", primary_key=True, required=True, owned=False),
-                FieldSpec(name="settlement_code", field_type="str", required=True, owned=False),
-                FieldSpec(name="annual_sales_cents", field_type="int", default=0, non_negative=True, owned=False),
-                FieldSpec(name="rebate_cents", field_type="int", default=0, non_negative=True, owned=False),
-                FieldSpec(name="offset_invoice_count", field_type="int", default=0, non_negative=True, owned=False),
-            ],
-            relations=[
-                RelationSpec(
-                    field="account",
-                    target_type="CrmAccount",
-                    required=True,
-                    min_cardinality=1,
-                    owned=False,
-                ),
-            ],
-            display_label="经销商年度阶梯返利凭证",
-        ),
-    ],
-    add_disjoint_types=[("ExportSalesOrder", "DomesticSampleOrder")],
-    add_fields={
-        "CrmAccount": [
-            FieldSpec(
-                name="x_credit_status",
-                field_type="str",
-                default="NORMAL",
-                owned=True,
-                description="出口客户信用管控状态（NORMAL / HOLD）",
-            ),
-        ],
-        "WorkOrder": [
-            FieldSpec(name="x_lot_code", field_type="str", default="", owned=True),
-            FieldSpec(name="x_quarantined", field_type="bool", default=False, owned=True),
-        ],
-        "O2cDelivery": [
-            FieldSpec(name="x_lot_code", field_type="str", default="", owned=True),
-            FieldSpec(name="x_quarantined", field_type="bool", default=False, owned=True),
-        ],
-    },
-    add_invariants=[
-        InvariantRuleSpec(
-            name="export_discount_cap",
-            code="EXPORT_DISCOUNT_CAP_EXCEEDED",
-            target_type="ExportSalesOrder",
-            must_hold={
-                "op": "le",
-                "left": {"ref": "obj.x_discount_pct"},
-                "right": {"lit": 12},
-            },
-            description="出口销售订单允许商业折扣比例不得超过 12%。",
-        ),
-        InvariantRuleSpec(
-            name="rework_qty_within_planned",
-            code="REWORK_EXCEEDS_PLANNED_QTY",
-            target_type="ReworkWorkOrder",
-            must_hold={
-                "op": "le",
-                "left": {"ref": "obj.x_rework_qty"},
-                "right": {"ref": "obj.planned_qty"},
-            },
-            description="返工工单返修数量不得超过母工单计划产量。",
-        ),
-        InvariantRuleSpec(
-            name="export_high_value_requires_lc",
-            code="EXPORT_HIGH_VALUE_REQUIRES_LC",
-            target_type="ExportSalesOrder",
-            when={
-                "op": "and",
-                "args": [
-                    {"op": "ne", "left": {"ref": "obj.status"}, "right": {"lit": "draft"}},
-                    {"op": "gt", "left": {"ref": "obj.amount_total"}, "right": {"lit": 500000.0}},
-                ],
-            },
-            must_hold={
-                "op": "eq",
-                "left": {"ref": "obj.x_lc_verified"},
-                "right": {"lit": True},
-            },
-            description="金额超过 500,000 的非草稿出口订单必须完成信用证（L/C）核验。",
-        ),
-    ],
-    add_action_preconditions={
-        "complete_o2c_delivery": [
-            InvariantRuleSpec(
-                name="delivery_requires_passed_fai",
-                code="DELIVERY_MISSING_PASSED_FAI",
-                target_type="O2cDelivery",
-                id_param="delivery_id",
-                must_hold={
-                    "op": "exists",
-                    "object_type": "QualityInspection",
-                    "where": {
-                        "op": "and",
-                        "args": [
-                            {"op": "eq", "left": {"ref": "target.order"}, "right": {"ref": "obj.order"}},
-                            {"op": "eq", "left": {"ref": "target.status"}, "right": {"lit": "passed"}},
-                        ],
-                    },
-                },
-                description="红线拦截：完成出库发货前必须关联一条已通过（passed）的首件质检单。",
-            ),
-        ],
-        "confirm_o2c_order": [
-            InvariantRuleSpec(
-                name="cert_not_expired_blocks_confirm",
+
+
+class SubmitFirstArticleInspectionParams(BaseModel):
+    inspection_id: str
+    defect_count: int
+    inspector_note: str = ""
+
+
+class VerifyExportLetterOfCreditParams(BaseModel):
+    order_id: str
+
+
+class DeclareCustomsClearanceParams(BaseModel):
+    declaration_id: str
+    customs_fee_cents: int = 0
+
+
+class FlagCustomerCreditHoldParams(BaseModel):
+    account_id: str
+
+
+class ClassifyExportRiskTierParams(BaseModel):
+    order_id: str
+
+
+class OpenReworkWorkOrderParams(BaseModel):
+    inspection_id: str
+    rework_work_order_id: str
+    rework_qty: int
+    defect_reason: str
+
+
+class ApproveSampleFreeShipmentParams(BaseModel):
+    order_id: str
+
+
+def _get_polymorphic(ctx: Any, base_name: str, obj_id: str) -> Any | None:
+    for sub_cls in ctx.spec.subtypes_of(base_name):
+        found = ctx.get(sub_cls, obj_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _guard_delivery_requires_passed_fai(ctx: Any, params: Any) -> None:
+    dlv = ctx.require(ctx.spec.get_object_type("O2cDelivery"), params.delivery_id)
+    QiCls = ctx.spec.get_object_type("QualityInspection")
+    if not any(qi.order == dlv.order and qi.status == "passed" for qi in ctx.query(QiCls)):
+        raise InvariantError(
+            f"O2cDelivery:{dlv.delivery_id} requires a passed QualityInspection for order {dlv.order!r}",
+            code="DELIVERY_MISSING_PASSED_FAI",
+        )
+
+
+def _guard_cert_not_expired_before_confirm(ctx: Any, params: Any) -> None:
+    order = _get_polymorphic(ctx, "O2cOrder", params.order_id)
+    if order is None:
+        return
+    cust = ctx.get(ctx.spec.get_object_type("O2cCustomerProfile"), order.customer)
+    if cust is None:
+        return
+    AccCls = ctx.spec.get_object_type("CrmAccount")
+    CertCls = ctx.spec.get_object_type("RegulatoryCert")
+    for cert in ctx.query(CertCls):
+        if cert.status != "expired":
+            continue
+        acc = ctx.get(AccCls, cert.account)
+        if acc is not None and acc.party == cust.party:
+            raise InvariantError(
+                f"RegulatoryCert:{cert.cert_id} expired for party {cust.party!r}; order confirmation blocked",
                 code="CUSTOMER_REGULATORY_CERT_EXPIRED",
-                target_type="O2cOrder",
-                id_param="order_id",
-                must_hold={
-                    "op": "not_exists",
-                    "object_type": "RegulatoryCert",
-                    "where": {
-                        "op": "and",
-                        "args": [
-                            {
-                                "op": "eq",
-                                "left": {"ref": "target.account.party"},
-                                "right": {"ref": "obj.customer.party"},
-                            },
-                            {"op": "eq", "left": {"ref": "target.status"}, "right": {"lit": "expired"}},
-                        ],
-                    },
-                },
-                description="红线拦截：若客户名下存在已过期医疗/车规合规证书，严禁确认销售订单。",
-            ),
-        ],
-    },
-    add_actions=[
-        # 1. submit_first_article_inspection
-        ActionBlueprint(
-            name="submit_first_article_inspection",
-            description="提交首件质检结论：0 缺陷自动判定 passed，存在缺陷判定 failed。",
-            allowed_roles=["ops", "plant_manager", "steward", "ai_agent", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="inspection_id", field_type="str", required=True),
-                FieldSpec(name="defect_count", field_type="int", required=True),
-                FieldSpec(name="inspector_note", field_type="str", default=""),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="fai_must_be_pending",
-                    code="INSPECTION_NOT_PENDING",
-                    target_type="QualityInspection",
-                    id_param="inspection_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.status"}, "right": {"lit": "pending"}},
-                    description="仅待检状态（pending）首件质检单允许录入结论。",
-                ),
-                InvariantRuleSpec(
-                    name="fai_defect_count_non_negative",
-                    code="NEGATIVE_DEFECT_COUNT",
-                    target_type="QualityInspection",
-                    id_param="inspection_id",
-                    must_hold={"op": "ge", "left": {"ref": "param.defect_count"}, "right": {"lit": 0}},
-                    description="缺陷数不得为负。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="QualityInspection",
-                    id_param="inspection_id",
-                    when={"op": "eq", "left": {"ref": "param.defect_count"}, "right": {"lit": 0}},
-                    set_fields={
-                        "defect_count": {"ref": "param.defect_count"},
-                        "inspector_note": {"ref": "param.inspector_note"},
-                        "status": {"lit": "passed"},
-                    },
-                ),
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="QualityInspection",
-                    id_param="inspection_id",
-                    when={"op": "gt", "left": {"ref": "param.defect_count"}, "right": {"lit": 0}},
-                    set_fields={
-                        "defect_count": {"ref": "param.defect_count"},
-                        "inspector_note": {"ref": "param.inspector_note"},
-                        "status": {"lit": "failed"},
-                    },
-                ),
-            ],
-            display_label="录入首件质检结论",
-        ),
-        # 2. verify_export_letter_of_credit
-        ActionBlueprint(
-            name="verify_export_letter_of_credit",
-            description="核验高额出口订单信用证（L/C）开立与真实性。",
-            allowed_roles=["finance_director", "finance", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="order_id", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="lc_order_not_cancelled",
-                    code="ORDER_CANCELLED",
-                    target_type="ExportSalesOrder",
-                    id_param="order_id",
-                    must_hold={"op": "ne", "left": {"ref": "obj.status"}, "right": {"lit": "cancelled"}},
-                    description="已取消出口订单不可核验信用证。",
-                ),
-                InvariantRuleSpec(
-                    name="lc_not_yet_verified",
-                    code="LC_ALREADY_VERIFIED",
-                    target_type="ExportSalesOrder",
-                    id_param="order_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.x_lc_verified"}, "right": {"lit": False}},
-                    description="信用证已核验通过，请勿重复核验。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="ExportSalesOrder",
-                    id_param="order_id",
-                    set_fields={"x_lc_verified": {"lit": True}},
-                ),
-            ],
-            display_label="核验出口信用证",
-        ),
-        # 3. declare_customs_clearance
-        ActionBlueprint(
-            name="declare_customs_clearance",
-            description="完成出口报关清关放行，并同步回填关联出口订单的报关单号。",
-            allowed_roles=["ops", "warehouse", "finance", "steward", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="declaration_id", field_type="str", required=True),
-                FieldSpec(name="customs_fee_cents", field_type="int", default=0),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="customs_must_be_draft",
-                    code="CUSTOMS_NOT_DRAFT",
-                    target_type="CustomsDeclaration",
-                    id_param="declaration_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.status"}, "right": {"lit": "draft"}},
-                    description="仅草稿报关单允许申报清关。",
-                ),
-                InvariantRuleSpec(
-                    name="customs_export_order_delivered",
-                    code="EXPORT_ORDER_NOT_DELIVERED",
-                    target_type="CustomsDeclaration",
-                    id_param="declaration_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.export_order.status"}, "right": {"lit": "delivered"}},
-                    description="关联出口订单必须已完成发货出库（delivered）方可清关。",
-                ),
-                InvariantRuleSpec(
-                    name="customs_fee_non_negative",
-                    code="NEGATIVE_CUSTOMS_FEE",
-                    target_type="CustomsDeclaration",
-                    id_param="declaration_id",
-                    must_hold={"op": "ge", "left": {"ref": "param.customs_fee_cents"}, "right": {"lit": 0}},
-                    description="报关规费金额不得为负。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="CustomsDeclaration",
-                    id_param="declaration_id",
-                    set_fields={
-                        "customs_fee_cents": {"ref": "param.customs_fee_cents"},
-                        "status": {"lit": "cleared"},
-                    },
-                ),
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="ExportSalesOrder",
-                    id_param="order_id",
-                    target_ref="obj.export_order",
-                    set_fields={
-                        "x_customs_no": {"ref": "source_obj.customs_no"},
-                    },
-                ),
-            ],
-            display_label="申报出口报关放行",
-        ),
-        # 4. flag_customer_credit_hold
-        ActionBlueprint(
-            name="flag_customer_credit_hold",
-            description="当客户存在已过账未结清应收发票时，将其信用状态锁定为 HOLD。",
-            allowed_roles=["finance", "finance_director", "sales_manager", "steward", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="account_id", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="credit_account_not_already_hold",
-                    code="ALREADY_ON_CREDIT_HOLD",
-                    target_type="CrmAccount",
-                    id_param="account_id",
-                    must_hold={"op": "ne", "left": {"ref": "obj.x_credit_status"}, "right": {"lit": "HOLD"}},
-                    description="客户已处于信用冻结状态。",
-                ),
-                InvariantRuleSpec(
-                    name="credit_has_unpaid_posted_invoice",
-                    code="NO_UNPAID_INVOICE",
-                    target_type="CrmAccount",
-                    id_param="account_id",
-                    must_hold={
-                        "op": "exists",
-                        "object_type": "O2cInvoice",
-                        "where": {
-                            "op": "and",
-                            "args": [
-                                {"op": "eq", "left": {"ref": "target.status"}, "right": {"lit": "posted"}},
-                                {"op": "ne", "left": {"ref": "target.payment_state"}, "right": {"lit": "paid"}},
-                                {
-                                    "op": "eq",
-                                    "left": {"ref": "target.order.customer.party"},
-                                    "right": {"ref": "obj.party"},
-                                },
-                            ],
-                        },
-                    },
-                    description="仅在关联企业存在未结清已过账应收发票时触发信用冻结。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="CrmAccount",
-                    id_param="account_id",
-                    set_fields={"x_credit_status": {"lit": "HOLD"}},
-                ),
-            ],
-            display_label="锁定客户逾期信用冻结",
-        ),
-        # 5. classify_export_risk_tier
-        ActionBlueprint(
-            name="classify_export_risk_tier",
-            description="按出口订单金额三段自动定级风险等级（HIGH / MEDIUM / LOW）。",
-            allowed_roles=["sales_manager", "finance_director", "ops", "steward", "ai_agent", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="order_id", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="risk_order_active",
-                    code="ORDER_CANCELLED",
-                    target_type="ExportSalesOrder",
-                    id_param="order_id",
-                    must_hold={"op": "ne", "left": {"ref": "obj.status"}, "right": {"lit": "cancelled"}},
-                    description="已取消出口订单不参与风险定级。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="ExportSalesOrder",
-                    id_param="order_id",
-                    when={"op": "gt", "left": {"ref": "obj.amount_total"}, "right": {"lit": 500000.0}},
-                    set_fields={"x_risk_tier": {"lit": "HIGH"}},
-                ),
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="ExportSalesOrder",
-                    id_param="order_id",
-                    when={
-                        "op": "and",
-                        "args": [
-                            {"op": "ge", "left": {"ref": "obj.amount_total"}, "right": {"lit": 200000.0}},
-                            {"op": "le", "left": {"ref": "obj.amount_total"}, "right": {"lit": 500000.0}},
-                        ],
-                    },
-                    set_fields={"x_risk_tier": {"lit": "MEDIUM"}},
-                ),
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="ExportSalesOrder",
-                    id_param="order_id",
-                    when={"op": "lt", "left": {"ref": "obj.amount_total"}, "right": {"lit": 200000.0}},
-                    set_fields={"x_risk_tier": {"lit": "LOW"}},
-                ),
-            ],
-            display_label="出口订单风险三档定级",
-        ),
-        # 6. open_rework_work_order (uses op="create" reading source_obj.work_order.*)
-        ActionBlueprint(
-            name="open_rework_work_order",
-            description="根据未通过的首件质检单自动派生返工工单，并标记原质检单已开立返工。",
-            allowed_roles=["plant_manager", "production_planner", "ops", "steward", "admin"],
-            affects_source=False,
-            params=[
-                FieldSpec(name="inspection_id", field_type="str", required=True),
-                FieldSpec(name="rework_work_order_id", field_type="str", required=True),
-                FieldSpec(name="rework_qty", field_type="int", required=True),
-                FieldSpec(name="defect_reason", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="rework_requires_failed_fai",
-                    code="INSPECTION_NOT_FAILED",
-                    target_type="QualityInspection",
-                    id_param="inspection_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.status"}, "right": {"lit": "failed"}},
-                    description="仅不合格（failed）首件质检单可开立返工工单。",
-                ),
-                InvariantRuleSpec(
-                    name="rework_not_already_opened",
-                    code="REWORK_ALREADY_OPENED",
-                    target_type="QualityInspection",
-                    id_param="inspection_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.rework_opened"}, "right": {"lit": False}},
-                    description="该质检单已派生返工工单，禁止重复开立。",
-                ),
-                InvariantRuleSpec(
-                    name="rework_qty_positive",
-                    code="NON_POSITIVE_REWORK_QTY",
-                    target_type="QualityInspection",
-                    id_param="inspection_id",
-                    must_hold={"op": "gt", "left": {"ref": "param.rework_qty"}, "right": {"lit": 0}},
-                    description="返工数量必须严格大于 0。",
-                ),
-                InvariantRuleSpec(
-                    name="rework_qty_within_parent_planned",
+            )
+
+
+def _submit_first_article_inspection(ctx: Any, params: SubmitFirstArticleInspectionParams) -> None:
+    qi = ctx.require(ctx.spec.get_object_type("QualityInspection"), params.inspection_id)
+    if qi.status != "pending":
+        raise InvariantError(
+            f"QualityInspection:{qi.inspection_id} status={qi.status!r} must be pending",
+            code="INSPECTION_NOT_PENDING",
+        )
+    if params.defect_count < 0:
+        raise InvariantError("defect_count must be >= 0", code="NEGATIVE_DEFECT_COUNT")
+    ctx.modify(
+        qi,
+        defect_count=params.defect_count,
+        inspector_note=params.inspector_note,
+        status="passed" if params.defect_count == 0 else "failed",
+    )
+
+
+def _verify_export_letter_of_credit(ctx: Any, params: VerifyExportLetterOfCreditParams) -> None:
+    order = ctx.require(ctx.spec.get_object_type("ExportSalesOrder"), params.order_id)
+    if order.status == "cancelled":
+        raise InvariantError(f"ExportSalesOrder:{order.order_id} is cancelled", code="ORDER_CANCELLED")
+    if order.x_lc_verified:
+        raise InvariantError(f"ExportSalesOrder:{order.order_id} L/C already verified", code="LC_ALREADY_VERIFIED")
+    ctx.modify(order, x_lc_verified=True)
+
+
+def _declare_customs_clearance(ctx: Any, params: DeclareCustomsClearanceParams) -> None:
+    decl = ctx.require(ctx.spec.get_object_type("CustomsDeclaration"), params.declaration_id)
+    if decl.status != "draft":
+        raise InvariantError(f"CustomsDeclaration:{decl.declaration_id} must be draft", code="CUSTOMS_NOT_DRAFT")
+    if params.customs_fee_cents < 0:
+        raise InvariantError("customs_fee_cents must be >= 0", code="NEGATIVE_CUSTOMS_FEE")
+    exp_order = ctx.require(ctx.spec.get_object_type("ExportSalesOrder"), decl.export_order)
+    if exp_order.status != "delivered":
+        raise InvariantError(
+            f"ExportSalesOrder:{exp_order.order_id} status={exp_order.status!r} must be delivered before clearance",
+            code="EXPORT_ORDER_NOT_DELIVERED",
+        )
+    ctx.modify(decl, customs_fee_cents=params.customs_fee_cents, status="cleared")
+    ctx.modify(exp_order, x_customs_no=decl.customs_no)
+
+
+def _flag_customer_credit_hold(ctx: Any, params: FlagCustomerCreditHoldParams) -> None:
+    acc = ctx.require(ctx.spec.get_object_type("CrmAccount"), params.account_id)
+    if acc.x_credit_status == "HOLD":
+        raise InvariantError(f"CrmAccount:{acc.account_id} already on credit HOLD", code="ALREADY_ON_CREDIT_HOLD")
+    CustCls = ctx.spec.get_object_type("O2cCustomerProfile")
+    InvCls = ctx.spec.get_object_type("O2cInvoice")
+    has_unpaid = False
+    for inv in ctx.query(InvCls):
+        if inv.status != "posted" or inv.payment_state == "paid":
+            continue
+        order = _get_polymorphic(ctx, "O2cOrder", inv.order)
+        if order is None:
+            continue
+        cust = ctx.get(CustCls, order.customer)
+        if cust is not None and cust.party == acc.party:
+            has_unpaid = True
+            break
+    if not has_unpaid:
+        raise InvariantError(f"CrmAccount:{acc.account_id} has no unpaid posted invoice", code="NO_UNPAID_INVOICE")
+    ctx.modify(acc, x_credit_status="HOLD")
+
+
+def _classify_export_risk_tier(ctx: Any, params: ClassifyExportRiskTierParams) -> None:
+    order = ctx.require(ctx.spec.get_object_type("ExportSalesOrder"), params.order_id)
+    if order.status == "cancelled":
+        raise InvariantError(f"ExportSalesOrder:{order.order_id} is cancelled", code="ORDER_CANCELLED")
+    amt = float(order.amount_total)
+    tier = "HIGH" if amt > 500_000.0 else ("MEDIUM" if amt >= 200_000.0 else "LOW")
+    ctx.modify(order, x_risk_tier=tier)
+
+
+def _open_rework_work_order(ctx: Any, params: OpenReworkWorkOrderParams) -> None:
+    qi = ctx.require(ctx.spec.get_object_type("QualityInspection"), params.inspection_id)
+    if qi.status != "failed":
+        raise InvariantError(f"QualityInspection:{qi.inspection_id} must be failed", code="INSPECTION_NOT_FAILED")
+    if qi.rework_opened:
+        raise InvariantError(f"QualityInspection:{qi.inspection_id} rework already opened", code="REWORK_ALREADY_OPENED")
+    if params.rework_qty <= 0:
+        raise InvariantError("rework_qty must be > 0", code="NON_POSITIVE_REWORK_QTY")
+    parent_wo = _get_polymorphic(ctx, "WorkOrder", qi.work_order)
+    if parent_wo is None:
+        raise InvariantError(f"WorkOrder:{qi.work_order} not found", code="WORK_ORDER_NOT_FOUND")
+    if params.rework_qty > parent_wo.planned_qty:
+        raise InvariantError(
+            f"rework_qty {params.rework_qty} exceeds parent planned_qty {parent_wo.planned_qty}",
+            code="REWORK_EXCEEDS_PLANNED_QTY",
+        )
+    RwoCls = ctx.spec.get_object_type("ReworkWorkOrder")
+    ctx.create(
+        RwoCls(
+            work_order_id=params.rework_work_order_id,
+            accounting_entity=parent_wo.accounting_entity,
+            bom=parent_wo.bom,
+            output_resource=parent_wo.output_resource,
+            planned_qty=parent_wo.planned_qty,
+            issued_qty=0.0,
+            issued_cost_cents=0,
+            completed_good_qty=0.0,
+            completed_scrap_qty=0.0,
+            status="draft",
+            x_lot_code=qi.lot_code,
+            x_quarantined=False,
+            x_rework_qty=params.rework_qty,
+            x_defect_reason=params.defect_reason,
+            parent_work_order=parent_wo.work_order_id,
+        )
+    )
+    ctx.modify(qi, rework_opened=True)
+
+
+def _approve_sample_free_shipment(ctx: Any, params: ApproveSampleFreeShipmentParams) -> None:
+    order = ctx.require(ctx.spec.get_object_type("DomesticSampleOrder"), params.order_id)
+    if order.status != "draft":
+        raise InvariantError(f"DomesticSampleOrder:{order.order_id} must be draft", code="SAMPLE_ORDER_NOT_DRAFT")
+    if order.x_sample_qty > 5:
+        raise InvariantError(
+            f"DomesticSampleOrder:{order.order_id} sample qty {order.x_sample_qty} exceeds limit 5",
+            code="SAMPLE_QTY_EXCEEDS_FREE_LIMIT",
+        )
+    ctx.modify(order, x_sample_approved=True, status="confirmed")
+
+
+def apply_medauto_overlay(base_spec: OntologySpec) -> OntologySpec:
+    """Apply the monotonic MedAuto Code-First Python overlay onto ``base_spec``."""
+    ov = OverlayBuilder(base_spec, overlay_id="medauto_export_mfg_overlay", require_x_prefix=True)
+
+    # 1. Monotonic x_* field extensions on standard base types (before subtypes inherit them)
+    ov.extend_object("CrmAccount", fields={"x_credit_status": (str, "NORMAL")}, owned_fields=("x_credit_status",))
+    ov.extend_object(
+        "WorkOrder",
+        fields={"x_lot_code": (str, ""), "x_quarantined": (bool, False)},
+        owned_fields=("x_lot_code", "x_quarantined"),
+    )
+    ov.extend_object(
+        "O2cDelivery",
+        fields={"x_lot_code": (str, ""), "x_quarantined": (bool, False)},
+        owned_fields=("x_lot_code", "x_quarantined"),
+    )
+
+    O2cOrderBase = ov.get_object_type("O2cOrder")
+    WorkOrderBase = ov.get_object_type("WorkOrder")
+
+    # 2. Three LSP-compliant subtypes with narrowed FSMs
+    class ExportSalesOrder(O2cOrderBase):
+        """出口贸易销售订单（继承 O2cOrder，收紧 FSM 并追加 10 个自持 x_* 出口业务字段）。"""
+
+        __primary_key__: ClassVar[str] = "order_id"
+        __title__: ClassVar[str] = "order_number"
+        __owned__: ClassVar[dict[str, Any]] = {
+            "x_customs_no": "",
+            "x_incoterms": "FOB",
+            "x_destination_country": "DE",
+            "x_lc_verified": False,
+            "x_discount_pct": 0,
+            "x_risk_tier": "LOW",
+            "x_container_no": "",
+            "x_gross_weight_kg": 100,
+            "x_allocated_freight_cents": 0,
+            "x_lot_code": "",
+        }
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = (
+            "amount_total",
+            "x_discount_pct",
+            "x_gross_weight_kg",
+            "x_allocated_freight_cents",
+        )
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("draft",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "draft": ("confirmed", "cancelled"),
+            "confirmed": ("delivered", "cancelled"),
+            "delivered": (),
+            "invoiced": (),
+            "cancelled": (),
+        }
+
+        x_customs_no: str = ""
+        x_incoterms: str = "FOB"
+        x_destination_country: str = "DE"
+        x_lc_verified: bool = False
+        x_discount_pct: int = Field(default=0, ge=0)
+        x_risk_tier: str = "LOW"
+        x_container_no: str = ""
+        x_gross_weight_kg: int = Field(default=100, ge=0)
+        x_allocated_freight_cents: int = Field(default=0, ge=0)
+        x_lot_code: str = ""
+
+    class DomesticSampleOrder(O2cOrderBase):
+        """国内试制样品单（继承 O2cOrder，全本体自持）。"""
+
+        __primary_key__: ClassVar[str] = "order_id"
+        __title__: ClassVar[str] = "order_number"
+        __owned__: ClassVar[bool] = True
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = ("amount_total", "x_sample_qty")
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("draft",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "draft": ("confirmed", "cancelled"),
+            "confirmed": ("delivered", "cancelled"),
+            "delivered": (),
+            "invoiced": (),
+            "cancelled": (),
+        }
+
+        x_sample_qty: int = Field(default=1, ge=0)
+        x_sample_approved: bool = False
+
+    class ReworkWorkOrder(WorkOrderBase):
+        """不良返工工单（继承 WorkOrder，收紧为不可取消直线闭环 FSM）。"""
+
+        __primary_key__: ClassVar[str] = "work_order_id"
+        __title__: ClassVar[str] = "work_order_id"
+        __owned__: ClassVar[bool] = True
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = (
+            *(getattr(WorkOrderBase, "__non_negative_fields__", ()) or ()),
+            "x_rework_qty",
+        )
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("draft",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "draft": ("released",),
+            "released": ("in_progress",),
+            "in_progress": ("completed",),
+            "completed": (),
+            "cancelled": (),
+        }
+
+        x_rework_qty: int = Field(default=1, ge=0)
+        x_defect_reason: str = ""
+        parent_work_order: ObjectProperty["WorkOrder"]
+
+    # 3. Four new domain object types
+    class QualityInspection(ProcessDocument):
+        """首件质检单。"""
+
+        __primary_key__: ClassVar[str] = "inspection_id"
+        __title__: ClassVar[str] = "inspection_code"
+        __owned__: ClassVar[bool] = True
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("pending",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "pending": ("passed", "failed"),
+            "passed": (),
+            "failed": (),
+        }
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = ("defect_count",)
+
+        inspection_id: str
+        inspection_code: str
+        lot_code: str = ""
+        defect_count: int = Field(default=0, ge=0)
+        inspector_note: str = ""
+        rework_opened: bool = False
+        status: str = "pending"
+        work_order: ObjectProperty["WorkOrder"]
+        order: ObjectProperty["O2cOrder"] | None = None
+
+    class RegulatoryCert(ProcessDocument):
+        """医疗/车规合规资质证书。"""
+
+        __primary_key__: ClassVar[str] = "cert_id"
+        __title__: ClassVar[str] = "cert_no"
+        __owned__: ClassVar[bool] = True
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("valid", "expired")
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "valid": ("expired",),
+            "expired": (),
+        }
+
+        cert_id: str
+        cert_no: str
+        cert_kind: str = "IATF_16949"
+        status: str = "valid"
+        account: ObjectProperty["CrmAccount"]
+
+    class CustomsDeclaration(ProcessDocument):
+        """出口报关单。"""
+
+        __primary_key__: ClassVar[str] = "declaration_id"
+        __title__: ClassVar[str] = "customs_no"
+        __owned__: ClassVar[bool] = True
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("draft",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "draft": ("cleared",),
+            "cleared": (),
+        }
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = ("customs_fee_cents", "rebate_amount_cents")
+
+        declaration_id: str
+        customs_no: str
+        customs_fee_cents: int = Field(default=0, ge=0)
+        rebate_amount_cents: int = Field(default=0, ge=0)
+        rebate_claimed: bool = False
+        status: str = "draft"
+        export_order: ObjectProperty["ExportSalesOrder"]
+
+    class DealerRebateSettlement(EventVoucher):
+        """经销商年度阶梯返利凭证（append-only EventVoucher）。"""
+
+        __primary_key__: ClassVar[str] = "settlement_id"
+        __title__: ClassVar[str] = "settlement_code"
+        __aggregate_root__: ClassVar[bool] = False
+        __append_only__: ClassVar[bool] = True
+        __owned__: ClassVar[bool] = False
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = (
+            "annual_sales_cents",
+            "rebate_cents",
+            "offset_invoice_count",
+        )
+
+        settlement_id: str
+        settlement_code: str
+        annual_sales_cents: int = Field(default=0, ge=0)
+        rebate_cents: int = Field(default=0, ge=0)
+        offset_invoice_count: int = Field(default=0, ge=0)
+        account: ObjectProperty["CrmAccount"]
+
+    for cls in (
+        ExportSalesOrder,
+        DomesticSampleOrder,
+        ReworkWorkOrder,
+        QualityInspection,
+        RegulatoryCert,
+        CustomsDeclaration,
+        DealerRebateSettlement,
+    ):
+        ov.add_object_type(cls)
+    ov.add_disjoint_types("ExportSalesOrder", "DomesticSampleOrder")
+
+    # 4. Three monotonic global invariants
+    @ov.invariant(
+        "export_discount_cap",
+        code="EXPORT_DISCOUNT_CAP_EXCEEDED",
+        description="出口销售订单允许商业折扣比例不得超过 12%。",
+    )
+    def _inv_export_discount_cap(view: Any) -> bool:
+        for order in view.query(view.spec.get_object_type("ExportSalesOrder")):
+            if int(order.x_discount_pct) > 12:
+                raise InvariantError(
+                    f"ExportSalesOrder:{order.order_id} discount {order.x_discount_pct}% exceeds 12%",
+                    code="EXPORT_DISCOUNT_CAP_EXCEEDED",
+                )
+        return True
+
+    @ov.invariant(
+        "rework_qty_within_planned",
+        code="REWORK_EXCEEDS_PLANNED_QTY",
+        description="返工工单返修数量不得超过母工单计划产量。",
+    )
+    def _inv_rework_qty(view: Any) -> bool:
+        for rwo in view.query(view.spec.get_object_type("ReworkWorkOrder")):
+            if float(rwo.x_rework_qty) > float(rwo.planned_qty):
+                raise InvariantError(
+                    f"ReworkWorkOrder:{rwo.work_order_id} rework_qty {rwo.x_rework_qty} > planned_qty {rwo.planned_qty}",
                     code="REWORK_EXCEEDS_PLANNED_QTY",
-                    target_type="QualityInspection",
-                    id_param="inspection_id",
-                    must_hold={
-                        "op": "le",
-                        "left": {"ref": "param.rework_qty"},
-                        "right": {"ref": "obj.work_order.planned_qty"},
-                    },
-                    description="返工数量不得超过原生产工单计划产量。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="create",
-                    object_type="ReworkWorkOrder",
-                    id_param="rework_work_order_id",
-                    set_fields={
-                        "work_order_id": {"ref": "param.rework_work_order_id"},
-                        "accounting_entity": {"ref": "source_obj.work_order.accounting_entity"},
-                        "bom": {"ref": "source_obj.work_order.bom"},
-                        "output_resource": {"ref": "source_obj.work_order.output_resource"},
-                        "planned_qty": {"ref": "source_obj.work_order.planned_qty"},
-                        "issued_qty": {"lit": 0.0},
-                        "issued_cost_cents": {"lit": 0},
-                        "completed_good_qty": {"lit": 0.0},
-                        "completed_scrap_qty": {"lit": 0.0},
-                        "status": {"lit": "draft"},
-                        "x_lot_code": {"ref": "source_obj.lot_code"},
-                        "x_quarantined": {"lit": False},
-                        "x_rework_qty": {"ref": "param.rework_qty"},
-                        "x_defect_reason": {"ref": "param.defect_reason"},
-                        "parent_work_order": {"ref": "source_obj.work_order"},
-                    },
-                ),
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="QualityInspection",
-                    id_param="inspection_id",
-                    set_fields={"rework_opened": {"lit": True}},
-                ),
-            ],
-            display_label="不合格质检开立返工工单",
+                )
+        return True
+
+    @ov.invariant(
+        "export_high_value_requires_lc",
+        code="EXPORT_HIGH_VALUE_REQUIRES_LC",
+        description="金额超过 500,000 的非草稿出口订单必须完成信用证（L/C）核验。",
+    )
+    def _inv_high_value_lc(view: Any) -> bool:
+        for order in view.query(view.spec.get_object_type("ExportSalesOrder")):
+            if order.status != "draft" and float(order.amount_total) > 500_000.0 and not order.x_lc_verified:
+                raise InvariantError(
+                    f"ExportSalesOrder:{order.order_id} amount {order.amount_total} > 500,000 requires verified L/C",
+                    code="EXPORT_HIGH_VALUE_REQUIRES_LC",
+                )
+        return True
+
+    # 5. Two cross-object action preconditions
+    ov.add_precondition("complete_o2c_delivery", _guard_delivery_requires_passed_fai)
+    ov.add_precondition("confirm_o2c_order", _guard_cert_not_expired_before_confirm)
+
+    # 6. Seven workflow actions + five custom algorithmic EditFunctions
+    workflow_actions: tuple[tuple[str, type[BaseModel], Any, tuple[str, ...], tuple[str, ...], str], ...] = (
+        (
+            "submit_first_article_inspection",
+            SubmitFirstArticleInspectionParams,
+            _submit_first_article_inspection,
+            ("ops", "plant_manager", "steward", "ai_agent", "admin"),
+            ("QualityInspection",),
+            "提交首件质检结论：0 缺陷自动判定 passed，存在缺陷判定 failed。",
         ),
-        # 7. approve_sample_free_shipment
-        ActionBlueprint(
-            name="approve_sample_free_shipment",
-            description="特批数量 <= 5 件的国内试制免费样品单直接确认。",
-            allowed_roles=["sales_manager", "admin"],
+        (
+            "verify_export_letter_of_credit",
+            VerifyExportLetterOfCreditParams,
+            _verify_export_letter_of_credit,
+            ("finance_director", "finance", "admin"),
+            ("ExportSalesOrder",),
+            "核验高额出口订单信用证（L/C）开立与真实性。",
+        ),
+        (
+            "declare_customs_clearance",
+            DeclareCustomsClearanceParams,
+            _declare_customs_clearance,
+            ("ops", "warehouse", "finance", "steward", "admin"),
+            ("CustomsDeclaration", "ExportSalesOrder"),
+            "完成出口报关清关放行，并同步回填关联出口订单的报关单号。",
+        ),
+        (
+            "flag_customer_credit_hold",
+            FlagCustomerCreditHoldParams,
+            _flag_customer_credit_hold,
+            ("finance", "finance_director", "sales_manager", "steward", "admin"),
+            ("CrmAccount", "O2cInvoice", "O2cOrder"),
+            "当客户存在已过账未结清应收发票时，将其信用状态锁定为 HOLD。",
+        ),
+        (
+            "classify_export_risk_tier",
+            ClassifyExportRiskTierParams,
+            _classify_export_risk_tier,
+            ("sales_manager", "finance_director", "ops", "steward", "ai_agent", "admin"),
+            ("ExportSalesOrder",),
+            "按出口订单金额三段自动定级风险等级（HIGH / MEDIUM / LOW）。",
+        ),
+        (
+            "open_rework_work_order",
+            OpenReworkWorkOrderParams,
+            _open_rework_work_order,
+            ("plant_manager", "production_planner", "ops", "steward", "admin"),
+            ("QualityInspection", "ReworkWorkOrder", "WorkOrder"),
+            "根据未通过的首件质检单自动派生返工工单，并标记原质检单已开立返工。",
+        ),
+        (
+            "approve_sample_free_shipment",
+            ApproveSampleFreeShipmentParams,
+            _approve_sample_free_shipment,
+            ("sales_manager", "admin"),
+            ("DomesticSampleOrder",),
+            "特批数量 <= 5 件的国内试制免费样品单直接确认。",
+        ),
+    )
+    for name, params_cls, fn, roles, touched, desc in workflow_actions:
+        ov.add_edit_function(name, params=params_cls, description=desc, touched_object_types=touched)(fn)
+        ov.add_action(
+            name,
+            edit_function=name,
+            allowed_roles=roles,
             affects_source=False,
-            params=[
-                FieldSpec(name="order_id", field_type="str", required=True),
-            ],
-            preconditions=[
-                InvariantRuleSpec(
-                    name="sample_order_must_be_draft",
-                    code="SAMPLE_ORDER_NOT_DRAFT",
-                    target_type="DomesticSampleOrder",
-                    id_param="order_id",
-                    must_hold={"op": "eq", "left": {"ref": "obj.status"}, "right": {"lit": "draft"}},
-                    description="仅草稿国内样品单可执行特批确认。",
-                ),
-                InvariantRuleSpec(
-                    name="sample_qty_within_free_limit",
-                    code="SAMPLE_QTY_EXCEEDS_FREE_LIMIT",
-                    target_type="DomesticSampleOrder",
-                    id_param="order_id",
-                    must_hold={"op": "le", "left": {"ref": "obj.x_sample_qty"}, "right": {"lit": 5}},
-                    description="免费试制样品单数量不得超过 5 件上限。",
-                ),
-            ],
-            mutations=[
-                ActionMutationSpec(
-                    op="modify",
-                    object_type="DomesticSampleOrder",
-                    id_param="order_id",
-                    set_fields={
-                        "x_sample_approved": {"lit": True},
-                        "status": {"lit": "confirmed"},
-                    },
-                ),
-            ],
-            display_label="特批免费样品直发确认",
-        ),
-    ],
-)
+            description=desc,
+            touched_object_types=touched,
+        )
+
+    for ef in MEDAUTO_CUSTOM_EDIT_FUNCTIONS:
+        meta = _MEDAUTO_EF_ACTION_META[ef.name]
+        ov.add_edit_function(
+            ef.name,
+            params=ef.params,
+            description=ef.description,
+            touched_object_types=ef.touched_object_types,
+        )(ef.handler)
+        ov.add_action(
+            ef.name,
+            edit_function=ef.name,
+            allowed_roles=meta["allowed_roles"],
+            affects_source=bool(meta["affects_source"]),
+            description=ef.description,
+            touched_object_types=ef.touched_object_types,
+        )
+
+    return ov.build()
 
 # ---------------------------------------------------------------------------
 # 2. Five Custom Turing-Complete EditFunctions
@@ -1192,24 +973,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         description="基于清关后出口报关单的离岸货值 × 退税率 × 汇率执行非线性浮点精度出口退税核定。",
         touched_object_types=("CustomsDeclaration", "ExportSalesOrder"),
         modifies=("CustomsDeclaration.rebate_amount_cents", "CustomsDeclaration.rebate_claimed"),
-        ensures=(
-            {
-                "name": "rebate_claim_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "CustomsDeclaration",
-                "id_param": "declaration_id",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "eq", "left": {"ref": "before.status"}, "right": {"lit": "cleared"}},
-                        {"op": "eq", "left": {"ref": "before.rebate_claimed"}, "right": {"lit": False}},
-                        {"op": "eq", "left": {"ref": "after.rebate_claimed"}, "right": {"lit": True}},
-                        {"op": "gt", "left": {"ref": "after.rebate_amount_cents"}, "right": {"lit": 0}},
-                    ],
-                },
-                "description": "出口退税核定仅针对未申报清关报关单，且核定后退税额正值并置位已申报。",
-            },
-        ),
     ),
     EditFunctionDef(
         name="batch_recall_defective_lot",
@@ -1219,59 +982,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         touched_object_types=("WorkOrder", "ReworkWorkOrder", "O2cDelivery", "WorkCard"),
         modifies=("WorkOrder.x_quarantined", "O2cDelivery.x_quarantined"),
         creates=("WorkCard",),
-        ensures=(
-            {
-                "name": "batch_recall_card_open",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "WorkCard",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "OPEN"}},
-                        {"op": "eq", "left": {"ref": "after.resolved_by_actor_id"}, "right": {"lit": ""}},
-                        {"op": "eq", "left": {"ref": "after.requester_actor_id"}, "right": {"ref": "actor.actor_id"}},
-                    ],
-                },
-                "description": "批次召回生成的协同追踪工单初态必须为 OPEN 且记录发起人。",
-            },
-            {
-                "name": "batch_recall_card_unique",
-                "code": "DUPLICATE_ACTIVE_WORK_CARD",
-                "target_type": "WorkCard",
-                "must_hold": {
-                    "op": "not_exists",
-                    "object_type": "WorkCard",
-                    "where": {
-                        "op": "and",
-                        "args": [
-                            {"op": "ne", "left": {"ref": "target.card_id"}, "right": {"ref": "after.card_id"}},
-                            {"op": "eq", "left": {"ref": "target.card_kind"}, "right": {"ref": "after.card_kind"}},
-                            {
-                                "op": "eq",
-                                "left": {"ref": "target.target_object_type"},
-                                "right": {"ref": "after.target_object_type"},
-                            },
-                            {
-                                "op": "eq",
-                                "left": {"ref": "target.target_object_id"},
-                                "right": {"ref": "after.target_object_id"},
-                            },
-                            {
-                                "op": "eq",
-                                "left": {"ref": "target.requested_action"},
-                                "right": {"ref": "after.requested_action"},
-                            },
-                            {
-                                "op": "in",
-                                "left": {"ref": "target.status"},
-                                "right": {"lit": ["OPEN", "IN_PROGRESS"]},
-                            },
-                        ],
-                    },
-                },
-                "description": "批次召回协同工单不得与已有在途工单重复意图。",
-            },
-        ),
     ),
     EditFunctionDef(
         name="explode_multilevel_substitute_bom",
@@ -1280,25 +990,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         description="多级 BOM 递归展算与主料短缺自动切换替代料配方（BFS 扣减可用库存并原子创建多级子工单）。",
         touched_object_types=("WorkOrder", "BomSpec", "TradeResource"),
         creates=("WorkOrder",),
-        ensures=(
-            {
-                "name": "explode_bom_child_wo_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "WorkOrder",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "draft"}},
-                        {"op": "gt", "left": {"ref": "after.planned_qty"}, "right": {"lit": 0.0}},
-                        {"op": "eq", "left": {"ref": "after.issued_qty"}, "right": {"lit": 0.0}},
-                        {"op": "eq", "left": {"ref": "after.issued_cost_cents"}, "right": {"lit": 0}},
-                        {"op": "eq", "left": {"ref": "after.completed_good_qty"}, "right": {"lit": 0.0}},
-                        {"op": "eq", "left": {"ref": "after.completed_scrap_qty"}, "right": {"lit": 0.0}},
-                    ],
-                },
-                "description": "多级 BOM 展算产生的子工单初态必须为 draft 且计划数量正值、已领料与产出均为零。",
-            },
-        ),
     ),
     EditFunctionDef(
         name="settle_annual_tiered_dealer_rebate",
@@ -1314,39 +1005,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         ),
         modifies=("O2cInvoice.amount_residual", "O2cInvoice.payment_state"),
         creates=("DealerRebateSettlement",),
-        ensures=(
-            {
-                "name": "settle_rebate_invoice_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "O2cInvoice",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "ge", "left": {"ref": "after.amount_residual"}, "right": {"lit": 0.0}},
-                        {
-                            "op": "le",
-                            "left": {"ref": "after.amount_residual"},
-                            "right": {"ref": "before.amount_residual"},
-                        },
-                    ],
-                },
-                "description": "返利冲抵后受影响应收发票未核销余额非负且单调非增。",
-            },
-            {
-                "name": "settle_rebate_voucher_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "DealerRebateSettlement",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "gt", "left": {"ref": "after.annual_sales_cents"}, "right": {"lit": 0}},
-                        {"op": "ge", "left": {"ref": "after.rebate_cents"}, "right": {"lit": 0}},
-                        {"op": "ge", "left": {"ref": "after.offset_invoice_count"}, "right": {"lit": 0}},
-                    ],
-                },
-                "description": "新建返利结算凭证销售额正值、返利金额与冲抵笔数非负。",
-            },
-        ),
     ),
     EditFunctionDef(
         name="allocate_container_shipping_cost",
@@ -1355,19 +1013,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         description="按集装箱毛重比例跨多张拼箱出口订单精确分摊海运运费（尾差归口，分厘守恒）。",
         touched_object_types=("ExportSalesOrder",),
         modifies=("ExportSalesOrder.x_allocated_freight_cents",),
-        ensures=(
-            {
-                "name": "allocate_freight_non_negative_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "ExportSalesOrder",
-                "must_hold": {
-                    "op": "ge",
-                    "left": {"ref": "after.x_allocated_freight_cents"},
-                    "right": {"lit": 0},
-                },
-                "description": "拼箱出口海运费分摊后每张订单分摊运费非负。",
-            },
-        ),
     ),
 )
 
@@ -1404,7 +1049,7 @@ _MEDAUTO_EF_ACTION_META: dict[str, dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 _MEDAUTO_DISPLAY_PATCH: dict[str, dict[str, str]] = {
     "ontologies": {
-        "std_enterprise_world_model": "华美精密医疗与汽车部件出口制造二开世界模型（15 DOAL + 5 EditFunction）",
+        "std_enterprise_world_model": "华美精密医疗与汽车部件出口制造二开世界模型（Code-First Python Overlay）",
     },
     "objects": {
         "ExportSalesOrder": "出口贸易销售订单",
@@ -1549,24 +1194,9 @@ _MEDAUTO_DISPLAY_PATCH: dict[str, dict[str, str]] = {
 
 
 def build_medauto_spec() -> OntologySpec:
-    """Assemble the monotonic MedAuto secondary-development OntologySpec (43 actions: 29 Rule + 14 EditFn)."""
+    """Assemble the monotonic MedAuto secondary-development OntologySpec (43 actions via OverlayBuilder)."""
     base_spec = build_enterprise_standard_spec()
-    derived = apply_overlay_to_spec(
-        base_spec,
-        MEDAUTO_DOAL_OVERLAY,
-        seed_ontology=BUSINESS_SEED_ONTOLOGY,
-        custom_edit_functions=MEDAUTO_CUSTOM_EDIT_FUNCTIONS,
-    )
-    for ef in MEDAUTO_CUSTOM_EDIT_FUNCTIONS:
-        meta = _MEDAUTO_EF_ACTION_META[ef.name]
-        derived.declare_action(
-            ef.name,
-            edit_function=ef.name,
-            allowed_roles=meta["allowed_roles"],
-            affects_source=bool(meta["affects_source"]),
-            description=ef.description,
-            touched_object_types=ef.touched_object_types,
-        )
+    derived = apply_medauto_overlay(base_spec)
 
     for src in (
         std_core_spec,
@@ -1580,18 +1210,17 @@ def build_medauto_spec() -> OntologySpec:
         if src.display:
             derived.update_display(src.display)
     derived.update_display(_MEDAUTO_DISPLAY_PATCH)
-    enforce_edit_function_contracts(derived)
     return derived
 
 
 def build_medauto_blueprint() -> DeclarativeBlueprint:
-    """Export the full MedAuto derived OntologySpec as a DeclarativeBlueprint for Z3/L1 inspection."""
+    """Export the full MedAuto derived OntologySpec as a read-only Blueprint for L1 inspection."""
     return export_spec_blueprint(
         build_medauto_spec(),
         model_id="medauto_export_mfg_world",
         version="1.0.0",
         seed_ontology_id="business_ontology",
-        description="华美精密医疗与汽车部件出口制造二开包蓝图（31 标准底座 + 15 DOAL + 5 EditFunction = 43 动作）。",
+        description="华美精密医疗与汽车部件出口制造二开包蓝图（31 标准底座 + 12 Code-First Python 扩展动作 = 43 动作）。",
     )
 
 

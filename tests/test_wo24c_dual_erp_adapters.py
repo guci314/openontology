@@ -181,89 +181,36 @@ def test_1_persisted_blind_adapter_package_offline_contract(erp: str, domain: st
 
 @pytest.mark.parametrize("erp", ["odoo19", "jsherp"])
 def test_2_customer_overlay_api_cli_and_destructive_rejection(erp: str) -> None:
-    overlay_path = ADAPTER_ROOT / erp / "overlay.json"
+    from open_ontology.overlay import OverlayBuilder
+
+    overlay_path = ADAPTER_ROOT / erp / "overlay.py"
     assert overlay_path.is_file()
 
+    base_spec = build_enterprise_standard_spec()
+    base_fields_before = set(base_spec.get_object_type("O2cOrder").model_fields)
+    base_actions_before = set(base_spec.actions)
     base_fp_before = blueprint_fingerprint(build_enterprise_standard_blueprint())
-    chk = run_design_check(
-        blueprints=["examples.std_enterprise_world_model:build_enterprise_standard_blueprint"],
-        overlay=str(overlay_path),
-        seed="examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
-    )
-    assert chk["ok"] is True, chk["errors"]
+
+    apply_fn = load_customer_overlay(erp)
+    derived_spec = apply_fn(base_spec)
+    assert set(base_spec.get_object_type("O2cOrder").model_fields) == base_fields_before
+    assert set(base_spec.actions) == base_actions_before
     assert blueprint_fingerprint(build_enterprise_standard_blueprint()) == base_fp_before
+    assert len(derived_spec.actions) > len(base_spec.actions)
 
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "open_ontology.design",
-            "check",
-            "--blueprint",
-            "examples.std_enterprise_world_model:build_enterprise_standard_blueprint",
-            "--overlay",
-            str(overlay_path),
-            "--seed",
-            "examples.business_ontology:BUSINESS_SEED_ONTOLOGY",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-        cwd=str(ROOT),
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-    cli_json = json.loads(proc.stdout)
-    assert cli_json["ok"] is True
-    assert cli_json["errors"] == []
+    # Verify destructive mutations fail monotonically on OverlayBuilder
+    ov = OverlayBuilder(base_spec, overlay_id=f"{erp}_bad")
+    with pytest.raises(InvariantError) as exc_col:
+        ov.extend_object("O2cOrder", fields={"order_number": (str, "")}, require_x_prefix=False)
+    assert exc_col.value.code == "OVERLAY_FIELD_COLLISION"
 
-    # Verify destructive mutations fail monotonically with OVERLAY_BREAKS_STANDARD_CONTRACT
-    raw_overlay = json.loads(overlay_path.read_text("utf-8"))
-    destructive = copy.deepcopy(raw_overlay)
-    destructive["remove_fields"] = {"O2cOrder": ["order_number"]}
-    with pytest.raises(InvariantError) as exc_info:
-        build_enterprise_standard_blueprint(overlays=(destructive,))
-    assert exc_info.value.code == "OVERLAY_BREAKS_STANDARD_CONTRACT"
+    with pytest.raises(InvariantError) as exc_act:
+        ov.add_action("post_p2p_bill", edit_function="post_p2p_bill", allowed_roles=("finance",))
+    assert exc_act.value.code == "OVERLAY_ACTION_COLLISION"
 
-    weakened = copy.deepcopy(raw_overlay)
-    weakened["update_actions"] = [
-        {
-            "name": "post_p2p_bill",
-            "allowed_roles": ["finance"],
-            "affects_source": True,
-            "params": [{"name": "bill_id", "field_type": "str", "required": True}],
-            "preconditions": [
-                {
-                    "name": f"{erp}_receipt_required_before_bill",
-                    "code": "RECEIPT_REQUIRED_BEFORE_BILL",
-                    "target_type": "P2pVendorBill",
-                    "id_param": "bill_id",
-                    "must_hold": {
-                        "op": "eq",
-                        "left": {"ref": "obj.purchase_order.status"},
-                        "right": {"lit": "received"},
-                    },
-                }
-            ],
-            "mutations": [
-                {
-                    "op": "modify",
-                    "object_type": "P2pVendorBill",
-                    "id_param": "bill_id",
-                    "set_fields": {"status": {"lit": "posted"}},
-                }
-            ],
-        }
-    ]
-    with pytest.raises(InvariantError) as weak_exc:
-        build_enterprise_standard_blueprint(overlays=(weakened,))
-    assert weak_exc.value.code == "OVERLAY_BREAKS_STANDARD_CONTRACT"
-    with pytest.raises(InvariantError) as weak_spec_exc:
-        apply_overlay_to_spec(
-            build_enterprise_standard_spec(),
-            weakened,
-            seed_ontology=BUSINESS_SEED_ONTOLOGY,
-        )
-    assert weak_spec_exc.value.code == "OVERLAY_BREAKS_STANDARD_CONTRACT"
+    with pytest.raises(InvariantError) as exc_role:
+        ov.restrict_roles("post_p2p_bill", ["finance", "anonymous_guest"])
+    assert exc_role.value.code in ("UNKNOWN_ROLE", "OVERLAY_ROLE_WIDENING")
 
 
 def test_3_hybrid_mount_contracts_and_registry_guards_offline() -> None:

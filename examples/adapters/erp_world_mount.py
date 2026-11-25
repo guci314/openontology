@@ -11,25 +11,24 @@ live ERP snapshot into the runtime.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from pydantic import create_model
 
-from examples.business_ontology import BUSINESS_SEED_ONTOLOGY
 from examples.std_enterprise_world_model import (
-    build_enterprise_standard_blueprint,
     build_enterprise_standard_spec,
 )
 from open_ontology.design import _load_thin_driver_factory
 from open_ontology.drivers import DeviceDriverRegistry, MountedDevice
 from open_ontology.induction import (
     AdapterMappingSpec,
-    CustomerOverlaySpec,
     DeclarativeBlueprint,
-    apply_overlay_to_spec,
+    export_spec_blueprint,
 )
 from open_ontology.runtime import OntologyRuntime
 from open_ontology.settlement import SourceBridge, call_observe
@@ -92,7 +91,7 @@ class MountedErpWorld:
     spec: OntologySpec
     registry: DeviceDriverRegistry
     runtime: OntologyRuntime
-    overlays: tuple[CustomerOverlaySpec, ...]
+    overlays: tuple[Callable[[OntologySpec], OntologySpec], ...]
     endpoint_config: dict[str, Any]
 
     def close(self) -> None:
@@ -105,10 +104,23 @@ class MountedErpWorld:
         self.close()
 
 
-def load_customer_overlay(erp: str, overlay_path: Path | str | None = None) -> CustomerOverlaySpec:
-    """Load and validate ``examples/adapters/<erp>/overlay.json``."""
-    target = Path(overlay_path) if overlay_path is not None else (ADAPTER_ROOT / erp / "overlay.json")
-    return CustomerOverlaySpec.model_validate(json.loads(target.read_text("utf-8")))
+def load_customer_overlay(
+    erp: str, overlay_path: Path | str | None = None
+) -> Callable[[OntologySpec], OntologySpec]:
+    """Load native Python customer overlay callable from ``examples/adapters/<erp>/overlay.py``."""
+    target = Path(overlay_path) if overlay_path is not None else (ADAPTER_ROOT / erp / "overlay.py")
+    if not target.is_file():
+        raise FileNotFoundError(f"customer overlay module not found: {target}")
+    mod_name = f"open_ontology_customer_overlay_{erp}_{abs(hash(str(target.resolve())))}"
+    mod_spec = importlib.util.spec_from_file_location(mod_name, str(target))
+    if mod_spec is None or mod_spec.loader is None:
+        raise ImportError(f"failed to load overlay module from {target}")
+    module = importlib.util.module_from_spec(mod_spec)
+    mod_spec.loader.exec_module(module)
+    fn = getattr(module, "apply_customer_overlay", None)
+    if not callable(fn):
+        raise AttributeError(f"{target} must expose callable apply_customer_overlay(base_spec)")
+    return fn
 
 
 def load_adapter_package(
@@ -420,13 +432,18 @@ def mount_odoo19_enterprise_world(
 ) -> MountedErpWorld:
     """Mount Odoo 19 coupled domains (O2C, P2P, R2R) alongside standalone CRM/P2M/H2R."""
     ep_copy = copy.deepcopy(dict(endpoint_config))
-    overlays: tuple[CustomerOverlaySpec, ...] = (
+    overlays: tuple[Callable[[OntologySpec], OntologySpec], ...] = (
         (load_customer_overlay("odoo19", overlay_path),) if (include_overlay or overlay_path is not None) else ()
     )
-    blueprint = build_enterprise_standard_blueprint(overlays=overlays)
     spec = build_enterprise_standard_spec()
-    for ov in overlays:
-        spec = apply_overlay_to_spec(spec, ov, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    for ov_fn in overlays:
+        spec = ov_fn(spec)
+    blueprint = export_spec_blueprint(
+        spec,
+        model_id="std_enterprise_world_model",
+        version="1.0.0",
+        seed_ontology_id="business_ontology",
+    )
 
     _mark_hybrid_ownership(
         spec,
@@ -512,13 +529,18 @@ def mount_jsherp_enterprise_world(
 ) -> MountedErpWorld:
     """Mount jshERP coupled domains (P2P, O2C, H2R) alongside standalone CRM/P2M/R2R + AuthorityMandate."""
     ep_copy = copy.deepcopy(dict(endpoint_config))
-    overlays: tuple[CustomerOverlaySpec, ...] = (
+    overlays: tuple[Callable[[OntologySpec], OntologySpec], ...] = (
         (load_customer_overlay("jsherp", overlay_path),) if (include_overlay or overlay_path is not None) else ()
     )
-    blueprint = build_enterprise_standard_blueprint(overlays=overlays)
     spec = build_enterprise_standard_spec()
-    for ov in overlays:
-        spec = apply_overlay_to_spec(spec, ov, seed_ontology=BUSINESS_SEED_ONTOLOGY)
+    for ov_fn in overlays:
+        spec = ov_fn(spec)
+    blueprint = export_spec_blueprint(
+        spec,
+        model_id="std_enterprise_world_model",
+        version="1.0.0",
+        seed_ontology_id="business_ontology",
+    )
 
     _mark_hybrid_ownership(
         spec,

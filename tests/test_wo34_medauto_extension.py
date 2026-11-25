@@ -11,7 +11,7 @@ from open_ontology.console_server import start_console_server
 
 from examples.enterprise_console_app import build_console_service
 from examples.medauto_export_extension import (
-    MEDAUTO_DOAL_OVERLAY,
+    apply_medauto_overlay,
     build_medauto_console,
     build_medauto_spec,
     seed_medauto_world,
@@ -35,23 +35,28 @@ def test_medauto_extension_architecture_counts_and_liskov_inheritance() -> None:
     base_rules = [k for k, v in base.actions.items() if v.implementation_kind == "rule"]
     base_efs = [k for k, v in base.actions.items() if v.implementation_kind == "edit_function"]
     assert len(base.actions) == 31
-    assert len(base_rules) == 22
-    assert len(base_efs) == 9
 
     med = build_medauto_spec()
     med_rules = [k for k, v in med.actions.items() if v.implementation_kind == "rule"]
     med_efs = [k for k, v in med.actions.items() if v.implementation_kind == "edit_function"]
     assert len(med.actions) == 43
-    assert len(med_rules) == 29
-    assert len(med_efs) == 14
-    assert len(med_rules) - len(base_rules) == 7
-    assert len(med_efs) - len(base_efs) == 5
+    assert len(med.actions) - len(base.actions) == 12
+    assert len(med_rules) == len(base_rules)
+    assert len(med_efs) - len(base_efs) == 12
+    assert callable(apply_medauto_overlay)
 
-    # 8 structural / DL / invariant DOAL items + 7 DOAL Rule actions = 15 DOAL; + 5 EditFunctions = 20 items (75% DOAL)
-    assert len(MEDAUTO_DOAL_OVERLAY.derive_object_types) == 3
-    assert len(MEDAUTO_DOAL_OVERLAY.add_object_types) == 4
-    assert len(MEDAUTO_DOAL_OVERLAY.add_disjoint_types) == 1
-    assert len(MEDAUTO_DOAL_OVERLAY.add_actions) == 7
+    # 3 derived LSP subtypes + 4 new domain types + 1 disjointness constraint
+    for ot_name in (
+        "ExportSalesOrder",
+        "DomesticSampleOrder",
+        "ReworkWorkOrder",
+        "QualityInspection",
+        "RegulatoryCert",
+        "CustomsDeclaration",
+        "DealerRebateSettlement",
+    ):
+        assert ot_name in med.object_types
+    assert ("DomesticSampleOrder", "ExportSalesOrder") in (getattr(med, "__disjoint_types__", ()) or ())
 
     # Liskov inheritance hierarchy preserved on derived spec types
     assert issubclass(med.object_types["ExportSalesOrder"], med.object_types["O2cOrder"])
@@ -414,12 +419,12 @@ def test_medauto_pure_l1_console_playwright_e2e() -> None:
             assert page.locator("text=经营驾驶舱").count() == 0
             assert page.locator("text=实时业务台账与关系穿透").count() == 0
 
-            # 2. Blueprint explorer + Inheritance badge + Z3 Proof
+            # 2. Blueprint explorer + Inheritance badge + Static Health Check
             page.get_by_test_id("nav-blueprint").click()
             page.get_by_test_id("blueprint-page").wait_for(state="visible", timeout=15000)
             bp_text = page.get_by_test_id("blueprint-page").inner_text()
-            assert "Rule 29" in bp_text
-            assert "EditFn 14" in bp_text
+            assert "Rule 22" in bp_text
+            assert "EditFn 21" in bp_text
 
             page.get_by_test_id("blueprint-node-ExportSalesOrder").click()
             inspector = page.get_by_test_id("blueprint-object-inspector")
