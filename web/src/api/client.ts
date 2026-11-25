@@ -777,6 +777,88 @@ export interface AppRoiSummaryResponse {
   object_summaries: AppRoiObjectSummary[];
 }
 
+export interface RoleWorkerSummary {
+  worker_id: string;
+  display_name: string;
+  description: string;
+  actor_id: string;
+  role: string;
+  role_label: string;
+  clearance_tags: string[];
+  pending_count: number;
+  total_inbox_count: number;
+  autonomy_mode: AutonomyModeName;
+  max_value: number | null;
+  halted: boolean;
+  emergency_halt: boolean;
+}
+
+export interface WorkerStepReportItem {
+  step_id: string;
+  round_index: number;
+  timestamp: string;
+  worker_id: string;
+  worker_name: string;
+  actor_id: string;
+  actor_role: string;
+  role_label?: string;
+  item_id?: string | null;
+  item_title?: string;
+  action?: string;
+  action_label?: string;
+  outcome:
+    | 'COMPLETED'
+    | 'DELEGATED_SUBTASK'
+    | 'ESCALATED_TO_HUMAN'
+    | 'WAITING_SUBTASK'
+    | 'EMERGENCY_HALTED'
+    | 'SHADOW_RECORDED'
+    | 'BLOCKED'
+    | 'IDLE';
+  committed: boolean;
+  spawned_item_id?: string | null;
+  target_assignee_role?: string | null;
+  target_assignee_label?: string;
+  simulated_error_code?: string | null;
+  summary_zh: string;
+  run_id?: string | null;
+}
+
+export interface QuickOrderPreset {
+  preset_id: string;
+  title: string;
+  subtitle: string;
+  badge?: string;
+  actor_id?: string;
+  action: string;
+  params: Record<string, unknown>;
+}
+
+export interface AppWorkersResponse {
+  ok: boolean;
+  enabled: boolean;
+  work_item_types?: string[];
+  emergency_halt: boolean;
+  halt_reason?: string;
+  can_dispatch: boolean;
+  workers: RoleWorkerSummary[];
+  quick_orders: QuickOrderPreset[];
+  recent_runs: WorkerStepReportItem[];
+}
+
+export interface AppWorkersTickResponse extends AppWorkersResponse {
+  rounds_executed: number;
+  steps: WorkerStepReportItem[];
+}
+
+export interface AppQuickOrderDispatchResponse extends AppWorkersResponse {
+  dispatched: boolean;
+  preset_id?: string | null;
+  order_id?: string | null;
+  run_id?: string | null;
+  message: string;
+}
+
 export interface GradientFeedbackItem {
   entry_id: string;
   created_at: string;
@@ -931,6 +1013,15 @@ export interface FdeAgentsResponse {
   agents: FdeAgentRoleSummary[];
   sample_actors: FdeAgentSampleActor[];
   table_hints: FdeAgentTableHint[];
+  role_workers?: {
+    ok: boolean;
+    enabled: boolean;
+    work_item_types?: string[];
+    emergency_halt: boolean;
+    halt_reason?: string;
+    workers: RoleWorkerSummary[];
+    recent_runs: WorkerStepReportItem[];
+  };
 }
 
 export interface FdeSightlineSqlResponse {
@@ -1360,6 +1451,22 @@ export const consoleApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getAppWorkers: () => apiFetch<AppWorkersResponse>('/api/app/agents/workers'),
+  tickAppWorkers: (payload?: { max_rounds?: number; worker_id?: string | null }) =>
+    apiFetch<AppWorkersTickResponse>('/api/app/agents/workers/tick', {
+      method: 'POST',
+      body: JSON.stringify(payload || { max_rounds: 3 }),
+    }),
+  dispatchQuickOrder: (payload: {
+    preset_id?: string | null;
+    action?: string;
+    params?: Record<string, unknown>;
+    run_id?: string;
+  }) =>
+    apiFetch<AppQuickOrderDispatchResponse>('/api/app/agents/workers/dispatch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   previewWorkQueueItem: (itemId: string) =>
     apiFetch<WorkQueuePreviewResponse>(`/api/app/work-queue/${encodeURIComponent(itemId)}/preview`),
   getWorkQueueCardPayload: (itemId: string) =>
@@ -1389,6 +1496,11 @@ export const consoleApi = {
       body: JSON.stringify(payload),
     }),
   getFdeAgents: () => apiFetch<FdeAgentsResponse>('/api/fde/agents'),
+  tickFdeWorkers: (payload?: { max_rounds?: number; worker_id?: string | null }) =>
+    apiFetch<AppWorkersTickResponse>('/api/fde/agents/workers/tick', {
+      method: 'POST',
+      body: JSON.stringify(payload || { max_rounds: 3 }),
+    }),
   runFdeSightlineSql: (payload: {
     role: string;
     sql: string;

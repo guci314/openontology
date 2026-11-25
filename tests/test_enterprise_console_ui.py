@@ -186,7 +186,13 @@ def test_group_b_starship_blind_m2_console_contract() -> None:
             assert erp_word not in meta["assistant_welcome"]
 
         tbox = client.get("/api/tbox").json()
-        assert {ot["name"] for ot in tbox["object_types"]} == {"WarpCore", "Starship"}
+        assert {ot["name"] for ot in tbox["object_types"]} == {
+            "WarpCore",
+            "Starship",
+            "FuelDepot",
+            "MissionOrder",
+            "TelemetryLog",
+        }
 
         # RLS check between commander (all sectors) and alpha navigator
         all_ships = [it["object_id"] for it in client.get("/api/objects/Starship").json()["items"]]
@@ -235,8 +241,8 @@ def test_group_b_starship_blind_m2_console_contract() -> None:
         assert cmp_fn["sandbox"]["total_value"] > cmp_fn["primary"]["total_value"]
 
         diff = client.get(f"/api/sandboxes/{sid}/diff").json()
-        assert diff["total_changes"] == 1
-        assert diff["updated"][0]["object_id"] == "SS-01"
+        assert diff["total_changes"] == 3
+        assert {u["object_id"] for u in diff["updated"]} == {"SS-01", "WC-1"}
         assert client.get("/api/meta").json()["state_fingerprint"] == fp_before
 
         # Switch autonomy back to AUTO_UNDER_CEILING and promote sandbox

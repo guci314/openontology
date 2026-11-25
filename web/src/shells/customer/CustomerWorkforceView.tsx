@@ -1,10 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, PauseCircle, PlayCircle, ShieldAlert, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Zap,
+} from 'lucide-react';
 import type {
+  AppWorkersResponse,
   AppWorkforceResponse,
   AutonomyModeName,
   ConsoleMeta,
   SchemaCatalog,
+  WorkerStepReportItem,
   WorkforcePolicyUpdatePayload,
 } from '../../api/client';
 import { consoleApi } from '../../api/client';
@@ -16,6 +28,20 @@ const MODE_OPTIONS: Array<{ mode: AutonomyModeName; label: string; hint: string 
   { mode: 'AUTO_UNDER_CEILING', label: '限额自动', hint: '低于授权限额自动办理，超限转审' },
   { mode: 'COPILOT_ESCALATE', label: '人工复核', hint: '全部转为待批协同事项人工拍板' },
 ];
+
+const OUTCOME_BADGE: Record<
+  WorkerStepReportItem['outcome'],
+  { label: string; cls: string }
+> = {
+  COMPLETED: { label: '自动完单', cls: 'bg-emerald-100 text-emerald-800' },
+  DELEGATED_SUBTASK: { label: '跨岗派单', cls: 'bg-indigo-100 text-indigo-800' },
+  ESCALATED_TO_HUMAN: { label: '转人工审批', cls: 'bg-amber-100 text-amber-800' },
+  WAITING_SUBTASK: { label: '等待前置', cls: 'bg-sky-100 text-sky-800' },
+  EMERGENCY_HALTED: { label: '急停熔断', cls: 'bg-rose-100 text-rose-800' },
+  SHADOW_RECORDED: { label: '观望记录', cls: 'bg-slate-100 text-slate-700' },
+  BLOCKED: { label: '护栏拦停', cls: 'bg-rose-100 text-rose-700' },
+  IDLE: { label: '在岗待命', cls: 'bg-slate-100 text-slate-600' },
+};
 
 export interface CustomerWorkforceViewProps {
   meta: ConsoleMeta;
@@ -33,14 +59,21 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
   onInspectObject,
 }) => {
   const [workforce, setWorkforce] = useState<AppWorkforceResponse | null>(null);
+  const [workersData, setWorkersData] = useState<AppWorkersResponse | null>(null);
+  const [latestSteps, setLatestSteps] = useState<WorkerStepReportItem[]>([]);
+  const [dispatchNotice, setDispatchNotice] = useState<string | null>(null);
   const [selectedAction, setSelectedAction] = useState<string>(schema.actions[0]?.name || '');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const loadWorkforce = useCallback(async () => {
     try {
-      const res = await consoleApi.getAppWorkforce();
-      setWorkforce(res);
+      const [wfRes, wkRes] = await Promise.all([
+        consoleApi.getAppWorkforce(),
+        consoleApi.getAppWorkers(),
+      ]);
+      setWorkforce(wfRes);
+      setWorkersData(wkRes);
       setErrMsg(null);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '加载数字员工编队状态失败');
@@ -57,6 +90,8 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
     try {
       const updated = await consoleApi.updateAppWorkforcePolicy(payload);
       setWorkforce(updated);
+      const wkRes = await consoleApi.getAppWorkers();
+      setWorkersData(wkRes);
       onExecuted();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : '策略更新未通过权限校验');
@@ -65,9 +100,46 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
     }
   };
 
+  const handleDispatchQuickOrder = async (presetId: string) => {
+    setBusyKey(`dispatch-${presetId}`);
+    setErrMsg(null);
+    setDispatchNotice(null);
+    try {
+      const res = await consoleApi.dispatchQuickOrder({ preset_id: presetId });
+      setWorkersData(res);
+      setDispatchNotice(res.message);
+      await loadWorkforce();
+      onExecuted();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '下达演示指令失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleTickWorkers = async (maxRounds: number) => {
+    setBusyKey(`tick-${maxRounds}`);
+    setErrMsg(null);
+    try {
+      const res = await consoleApi.tickAppWorkers({ max_rounds: maxRounds });
+      setWorkersData(res);
+      setLatestSteps(res.steps || []);
+      await loadWorkforce();
+      onExecuted();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '唤醒岗位执行失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const roles = workforce?.roles || [];
   const canManage = Boolean(workforce?.can_manage);
   const emergencyHalt = Boolean(workforce?.emergency_halt);
+  const valueUnitPrefix = meta.value_unit_label ?? '¥';
+  const workersEnabled = Boolean(workersData?.enabled && workersData.workers.length > 0);
+  const feedSteps =
+    latestSteps.length > 0 ? latestSteps : workersData?.recent_runs || [];
 
   return (
     <div className="space-y-5" data-testid="app-workforce-page">
@@ -158,6 +230,181 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
         </div>
       )}
 
+      {workersEnabled && workersData && (
+        <div
+          data-testid="role-agent-workbench"
+          className="space-y-4 rounded-xl border border-indigo-200/80 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200">
+                <Bot className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  自主接单岗位 Agent 运行台
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  各岗位按授权视图巡检收件箱、自动安全预演、跨岗派单接力并在超限或急停时立即止步
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="role-agent-tick-once-btn"
+                disabled={busyKey !== null}
+                onClick={() => handleTickWorkers(1)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${busyKey === 'tick-1' ? 'animate-spin' : ''}`} />
+                <span>{busyKey === 'tick-1' ? '巡检中...' : '执行单轮巡检'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="role-agent-tick-relay-btn"
+                disabled={busyKey !== null}
+                onClick={() => handleTickWorkers(3)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <Zap className="h-3.5 w-3.5" />
+                <span>
+                  {busyKey === 'tick-3' ? '接力执行中...' : '唤醒岗位 Agent 自动接力'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {workersData.quick_orders.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-slate-100 bg-slate-50/70 p-3">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                <span className="inline-flex items-center gap-1.5">
+                  <Send className="h-3 w-3 text-indigo-600" />
+                  一键下达协同指令
+                </span>
+                {dispatchNotice && (
+                  <span
+                    data-testid="quick-order-notice"
+                    className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200"
+                  >
+                    {dispatchNotice}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+                {workersData.quick_orders.map((q) => (
+                  <button
+                    key={q.preset_id}
+                    type="button"
+                    data-testid={`quick-order-${q.preset_id}`}
+                    disabled={busyKey !== null}
+                    onClick={() => handleDispatchQuickOrder(q.preset_id)}
+                    className="flex flex-col items-start justify-between rounded-lg border border-slate-200 bg-white p-3 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40 disabled:opacity-50"
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900">{q.title}</span>
+                      {q.badge && (
+                        <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                          {q.badge}
+                        </span>
+                      )}
+                    </div>
+                    <span className="mt-1 text-[11px] leading-snug text-slate-500">
+                      {q.subtitle}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {workersData.workers.map((w) => (
+              <div
+                key={w.worker_id}
+                data-testid={`role-worker-card-${w.worker_id}`}
+                className={`rounded-xl border p-3.5 text-xs ${
+                  w.halted
+                    ? 'border-rose-200 bg-rose-50/40'
+                    : 'border-slate-200/80 bg-slate-50/40'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-slate-900">{w.display_name}</span>
+                    <span className="ml-2 rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                      {w.role_label}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                      待办 {w.pending_count}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        w.halted
+                          ? 'bg-rose-100 text-rose-700'
+                          : 'bg-emerald-100 text-emerald-700'
+                      }`}
+                    >
+                      {w.halted ? '已熔断暂停' : w.autonomy_mode}
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-500">{w.description}</p>
+              </div>
+            ))}
+          </div>
+
+          {feedSteps.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold text-slate-500">
+                协同接单战报（最近 {feedSteps.length} 步）
+              </div>
+              <div
+                data-testid="role-agent-run-feed"
+                className="max-h-64 space-y-1.5 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50/60 p-3"
+              >
+                {feedSteps.map((step) => {
+                  const badge = OUTCOME_BADGE[step.outcome] || {
+                    label: step.outcome,
+                    cls: 'bg-slate-100 text-slate-700',
+                  };
+                  return (
+                    <div
+                      key={step.step_id}
+                      data-testid={`role-step-${step.outcome}`}
+                      className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-slate-200/70 bg-white px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
+                            第 {step.round_index} 轮
+                          </span>
+                          <span className="font-semibold text-slate-900">
+                            {step.worker_name}
+                          </span>
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          {step.item_id && (
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {step.item_id}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-700">{step.summary_zh}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:col-span-7">
           {roles.map((r) => {
@@ -240,7 +487,8 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
                   <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                     {r.max_value != null && (
                       <span className="rounded bg-slate-50 px-1.5 py-0.5 font-mono text-slate-700 ring-1 ring-slate-200">
-                        上限 ¥{r.max_value.toLocaleString('zh-CN')}
+                        上限 {valueUnitPrefix}
+                        {r.max_value.toLocaleString('zh-CN')}
                       </span>
                     )}
                     {r.masked_field_count > 0 && (

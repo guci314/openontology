@@ -21,9 +21,11 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, ClassVar, Literal, Mapping, Sequence
+import uuid
 
 from pydantic import BaseModel
 
@@ -31,7 +33,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from open_ontology import Actor, InvariantError, ObjectProperty, ObjectType, OntologyRuntime, OntologySpec
+from open_ontology import (
+    Actor,
+    AutoID,
+    InvariantError,
+    ObjectProperty,
+    ObjectType,
+    OntologyRuntime,
+    OntologySpec,
+    PermissionDeniedError,
+)
 from open_ontology.autonomy import (
     ActionAutonomyRule,
     AutonomyPolicy,
@@ -45,8 +56,19 @@ from open_ontology.console_server import (
     create_console_app,
     start_console_server,
 )
+from open_ontology.inbox import register_work_item_interface
 from open_ontology.overlay import OverlayBuilder
-from open_ontology.org_authority import OrgDirectory, hash_auth_token
+from open_ontology.org_authority import (
+    OrgDirectory,
+    OrgMember,
+    OrgUnit,
+    hash_auth_token,
+)
+from open_ontology.role_agent import (
+    RemediationPlan,
+    RoleAgentRegistry,
+    RoleAgentWorker,
+)
 
 from examples.adapters.erp_world_mount import (
     mount_jsherp_enterprise_world,
@@ -1642,6 +1664,7 @@ def build_standalone_enterprise_console(
         model_id="std_enterprise_world_model",
     )
     _merge_std_display(spec)
+    register_work_item_interface(spec, bind_object_types=("WorkCard",))
 
     rt = OntologyRuntime(spec, db_path=db_path, world_mode="standalone")
     admin = Actor(actor_id="act-admin", role="admin", clearance_tags={"*"})
@@ -1741,6 +1764,8 @@ def _build_erp_console(
         raise ValueError(f"unsupported erp mode {erp!r}")
 
     _merge_std_display(mounted.spec)
+    if mounted.spec.object_types.get("WorkCard") is not WorkCard:
+        register_work_item_interface(mounted.spec, bind_object_types=("WorkCard",))
     admin = Actor(actor_id="act-admin", role="admin", clearance_tags={"*"})
     profiles = [
         DemoActorProfile(
@@ -1783,37 +1808,164 @@ def _build_erp_console(
     )
 
 
+def _starship_value_extractor(params: Mapping[str, Any], sim: Any) -> float | None:
+    for key in ("added_cells", "cool_pct", "cost_cells", "amount", "value"):
+        val = params.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return 0.0
+
+
+def _starship_escalation_builder(**ctx: Any) -> dict[str, Any]:
+    action_name = str(ctx.get("action") or "")
+    params = dict(ctx.get("params") or {})
+    rule = ctx.get("rule")
+    evaluated = ctx.get("evaluated_value")
+
+    target_type = "Starship"
+    target_id = str(params.get("ship_id") or "")
+    if not target_id and "depot_id" in params:
+        target_type, target_id = "FuelDepot", str(params["depot_id"])
+    elif not target_id and "core_id" in params:
+        target_type, target_id = "WarpCore", str(params["core_id"])
+    elif not target_id:
+        for val in params.values():
+            if isinstance(val, str) and val.strip():
+                target_id = val.strip()
+                break
+
+    action_zh = {
+        "refuel_from_depot": "补给站超限充能",
+        "refuel_ship": "战舰超限充能",
+        "jump_sector": "远距超限跃迁",
+        "cool_warp_core": "核心超限散热",
+    }.get(action_name, action_name)
+    assignee = getattr(rule, "escalation_assignee_role", None) or "commander"
+    extra_hint = f"（数值 {int(evaluated) if isinstance(evaluated, (int, float)) else evaluated}）" if evaluated is not None else ""
+    return {
+        "order_id": f"MO-ESC-{uuid.uuid4().hex[:8].upper()}",
+        "title": f"超限核准：{action_zh} · {target_id or action_name}{extra_hint}",
+        "card_kind": "APPROVAL",
+        "target_object_type": target_type,
+        "target_object_id": target_id or action_name,
+        "requested_action": action_name,
+        "requested_params_json": json.dumps(params, ensure_ascii=False),
+        "assignee_role": assignee,
+        "external_ref": f"超过岗位自动上限{extra_hint}",
+        "sector": "",
+    }
+
+
 def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
-    """Pure fictional M2 blind-test ontology proving zero enterprise assumptions in L1 UI."""
+    """Pure fictional M2 blind-test ontology with WorkItem, RoleInbox, and two Role Agents."""
 
     class WarpCore(ObjectType):
-        __primary_key__ = "core_id"
-        __title__ = "label"
-        __non_negative_fields__ = ("output_gw",)
+        __primary_key__: ClassVar[str] = "core_id"
+        __title__: ClassVar[str] = "label"
+        __owned__: ClassVar[bool] = True
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = ("output_gw", "thermal_load_pct")
+        __masked_fields__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "calibration_code": ("chief_engineer", "commander", "admin")
+        }
+
         core_id: str
         label: str
         output_gw: int = 120
+        thermal_load_pct: int = 35
+        calibration_code: str = "CAL-MK4-991"
         status: str = "active"
 
     class Starship(ObjectType):
-        __primary_key__ = "ship_id"
-        __title__ = "callsign"
-        __aggregate_root__ = True
-        __non_negative_fields__ = ("fuel_cells",)
-        __security_tag_fields__ = ("sector",)
-        __status_field__ = "status"
-        __initial_statuses__ = ("active", "docked")
-        __transitions__ = {
+        __primary_key__: ClassVar[str] = "ship_id"
+        __title__: ClassVar[str] = "callsign"
+        __aggregate_root__: ClassVar[bool] = True
+        __owned__: ClassVar[bool] = True
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = ("fuel_cells", "hull_integrity_pct")
+        __security_tag_fields__: ClassVar[tuple[str, ...]] = ("sector",)
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("active", "docked")
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
             "docked": ("active", "retired"),
             "active": ("docked", "retired"),
             "retired": (),
         }
+
         ship_id: str
         callsign: str
         sector: str = "alpha"
         fuel_cells: int = 8
+        hull_integrity_pct: int = 100
         status: str = "active"
         core: ObjectProperty[WarpCore]
+
+    class FuelDepot(ObjectType):
+        __primary_key__: ClassVar[str] = "depot_id"
+        __title__: ClassVar[str] = "name"
+        __owned__: ClassVar[bool] = True
+        __non_negative_fields__: ClassVar[tuple[str, ...]] = ("reserve_cells",)
+        __security_tag_fields__: ClassVar[tuple[str, ...]] = ("sector",)
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("online", "maintenance")
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "online": ("maintenance",),
+            "maintenance": ("online",),
+        }
+
+        depot_id: str
+        name: str
+        sector: str = "alpha"
+        reserve_cells: int = 30
+        status: str = "online"
+
+    class MissionOrder(ObjectType):
+        __interfaces__: ClassVar[tuple[str, ...]] = ("WorkItem",)
+        __primary_key__: ClassVar[str] = "order_id"
+        __title__: ClassVar[str] = "title"
+        __aggregate_root__: ClassVar[bool] = True
+        __owned__: ClassVar[bool] = True
+        __security_tag_fields__: ClassVar[tuple[str, ...]] = ("sector",)
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("OPEN",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "OPEN": ("CLAIMED", "COMPLETED", "REJECTED", "ESCALATED"),
+            "CLAIMED": ("COMPLETED", "REJECTED", "ESCALATED"),
+            "ESCALATED": ("COMPLETED", "REJECTED"),
+            "COMPLETED": (),
+            "REJECTED": (),
+        }
+
+        order_id: AutoID
+        title: str = ""
+        card_kind: Literal["EXECUTION", "APPROVAL"] = "EXECUTION"
+        status: Literal["OPEN", "CLAIMED", "COMPLETED", "REJECTED", "ESCALATED"] = "OPEN"
+        requester_actor_id: str = ""
+        assignee_role: Literal["navigator", "chief_engineer", "commander", "admin"] = "navigator"
+        claimed_by_actor_id: str = ""
+        resolved_by_actor_id: str = ""
+        target_object_type: str = "Starship"
+        target_object_id: str = ""
+        requested_action: str = ""
+        requested_params_json: str = "{}"
+        parent_order_id: str = ""
+        resolution_note: str = ""
+        settled_run_id: str = ""
+        external_ref: str = ""
+        sector: str = "alpha"
+
+    class TelemetryLog(ObjectType):
+        __primary_key__: ClassVar[str] = "log_id"
+        __title__: ClassVar[str] = "summary"
+        __owned__: ClassVar[bool] = True
+        __append_only__: ClassVar[bool] = True
+        __security_tag_fields__: ClassVar[tuple[str, ...]] = ("sector",)
+
+        log_id: str
+        ship_id: str
+        actor_id: str
+        actor_role: str
+        event_kind: str
+        summary: str
+        sector: str = "alpha"
 
     class JumpSectorParams(BaseModel):
         ship_id: str
@@ -1824,50 +1976,402 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
         ship_id: str
         added_cells: int = 2
 
+    class RefuelFromDepotParams(BaseModel):
+        ship_id: str
+        depot_id: str
+        added_cells: int = 4
+
+    class CoolWarpCoreParams(BaseModel):
+        core_id: str
+        cool_pct: int = 30
+
+    class IssueMissionOrderParams(BaseModel):
+        order_id: str = ""
+        title: str = ""
+        card_kind: Literal["EXECUTION", "APPROVAL"] = "EXECUTION"
+        assignee_role: Literal["navigator", "chief_engineer", "commander", "admin"] = "navigator"
+        target_object_type: str = "Starship"
+        target_object_id: str = ""
+        requested_action: str = "jump_sector"
+        requested_params_json: str = "{}"
+        parent_order_id: str = ""
+        external_ref: str = ""
+        sector: str = ""
+
+    class ClaimMissionOrderParams(BaseModel):
+        order_id: str
+        external_ref: str = ""
+
+    class CompleteMissionOrderParams(BaseModel):
+        order_id: str
+        resolution_note: str = ""
+        settled_run_id: str = ""
+
+    class RejectMissionOrderParams(BaseModel):
+        order_id: str
+        resolution_note: str = ""
+
+    class EscalateMissionOrderParams(BaseModel):
+        order_id: str
+        resolution_note: str = ""
+
     class FleetFuelParams(BaseModel):
         label: str = "score"
 
     blind_spec = OntologySpec()
-    blind_spec.role("navigator", "星舰领航员")
-    blind_spec.role("commander", "舰队指挥官")
-    blind_spec.role("admin", "舰载系统管理员")
-    blind_spec.object_type(WarpCore)
-    blind_spec.object_type(Starship)
+    register_work_item_interface(blind_spec)
+    blind_spec.role("commander", "舰队指挥官：负责下达航行指令与超限审批核准")
+    blind_spec.role("navigator", "星舰领航员：负责接单执行星域跃迁与协同请求")
+    blind_spec.role("chief_engineer", "星舰轮机长：负责补给站充能与曲速核心散热")
+    blind_spec.role("admin", "舰载系统管理员：负责全舰队配置与权限管理")
+    for cls_item in (WarpCore, Starship, FuelDepot, MissionOrder, TelemetryLog):
+        blind_spec.object_type(cls_item)
+
+    def _emit_telemetry(
+        ctx: Any,
+        *,
+        ship_id: str,
+        event_kind: str,
+        summary: str,
+        sector: str,
+    ) -> None:
+        ctx.create(
+            TelemetryLog(
+                log_id=f"TEL-{uuid.uuid4().hex[:8].upper()}",
+                ship_id=ship_id,
+                actor_id=ctx.actor.actor_id,
+                actor_role=ctx.actor.role,
+                event_kind=event_kind,
+                summary=summary,
+                sector=sector,
+            )
+        )
 
     @blind_spec.edit_function(
         "jump_sector",
         JumpSectorParams,
-        description="跃迁至目标星域并消耗燃料电池。",
-        touched_object_types=("Starship",),
+        description="跃迁至目标星域、消耗燃料电池并写入航行审计日志。",
+        touched_object_types=("Starship", "WarpCore", "TelemetryLog"),
     )
     def _jump_sector(ctx: Any, params: JumpSectorParams) -> None:
         ship = ctx.require(Starship, params.ship_id)
         if int(ship.fuel_cells) < int(params.cost_cells):
-            raise InvariantError("Starship fuel_cells must cover jump cost_cells", code="INSUFFICIENT_FUEL")
-        ctx.modify(ship, sector=params.target_sector, fuel_cells=int(ship.fuel_cells) - int(params.cost_cells))
+            raise InvariantError(
+                "Starship fuel_cells must cover jump cost_cells",
+                code="INSUFFICIENT_FUEL",
+            )
+        core = ctx.require(WarpCore, ship.core)
+        if int(core.thermal_load_pct) > 85:
+            raise InvariantError(
+                f"WarpCore:{core.core_id} thermal_load_pct={core.thermal_load_pct}% exceeds 85% ceiling",
+                code="WARP_CORE_OVERHEAT",
+            )
+        new_fuel = int(ship.fuel_cells) - int(params.cost_cells)
+        new_load = min(100, int(core.thermal_load_pct) + 20)
+        ctx.modify(ship, sector=params.target_sector, fuel_cells=new_fuel)
+        ctx.modify(core, thermal_load_pct=new_load)
+        _emit_telemetry(
+            ctx,
+            ship_id=ship.ship_id,
+            event_kind="JUMP",
+            summary=(
+                f"{ship.callsign} 跃迁至 {params.target_sector} 星域"
+                f"（耗能 {params.cost_cells} 格，核心热负荷 {new_load}%）"
+            ),
+            sector=params.target_sector,
+        )
 
     blind_spec.declare_action(
         "jump_sector",
         edit_function="jump_sector",
         allowed_roles=("navigator", "commander", "admin"),
+        affects_source=False,
     )
 
     @blind_spec.edit_function(
         "refuel_ship",
         RefuelCoreParams,
-        description="为星际战舰燃料舱补充燃料电池。",
-        touched_object_types=("Starship",),
+        description="为星际战舰直接补充燃料电池并记录航行日志。",
+        touched_object_types=("Starship", "TelemetryLog"),
     )
     def _refuel_ship(ctx: Any, params: RefuelCoreParams) -> None:
         ship = ctx.require(Starship, params.ship_id)
         if int(params.added_cells) <= 0:
             raise InvariantError("added_cells must be positive", code="INVALID_FUEL_AMOUNT")
         ctx.modify(ship, fuel_cells=int(ship.fuel_cells) + int(params.added_cells))
+        _emit_telemetry(
+            ctx,
+            ship_id=ship.ship_id,
+            event_kind="REFUEL",
+            summary=f"为 {ship.callsign} 直接充能 {params.added_cells} 格燃料",
+            sector=ship.sector,
+        )
 
     blind_spec.declare_action(
         "refuel_ship",
         edit_function="refuel_ship",
-        allowed_roles=("commander", "admin"),
+        allowed_roles=("chief_engineer", "commander", "admin"),
+        affects_source=False,
+    )
+
+    @blind_spec.edit_function(
+        "refuel_from_depot",
+        RefuelFromDepotParams,
+        description="从在线星域燃料补给站向战舰输注燃料并写入审计日志。",
+        touched_object_types=("Starship", "FuelDepot", "TelemetryLog"),
+    )
+    def _refuel_from_depot(ctx: Any, params: RefuelFromDepotParams) -> None:
+        if int(params.added_cells) <= 0:
+            raise InvariantError("added_cells must be positive", code="INVALID_FUEL_AMOUNT")
+        ship = ctx.require(Starship, params.ship_id)
+        depot = ctx.require(FuelDepot, params.depot_id)
+        if depot.status != "online":
+            raise InvariantError(
+                f"FuelDepot:{depot.depot_id} status={depot.status!r} is offline",
+                code="DEPOT_OFFLINE",
+            )
+        if int(depot.reserve_cells) < int(params.added_cells):
+            raise InvariantError(
+                f"FuelDepot:{depot.depot_id} reserve_cells={depot.reserve_cells} < {params.added_cells}",
+                code="INSUFFICIENT_DEPOT_RESERVE",
+            )
+        ctx.modify(depot, reserve_cells=int(depot.reserve_cells) - int(params.added_cells))
+        ctx.modify(ship, fuel_cells=int(ship.fuel_cells) + int(params.added_cells))
+        _emit_telemetry(
+            ctx,
+            ship_id=ship.ship_id,
+            event_kind="DEPOT_REFUEL",
+            summary=f"由 {depot.name} 向 {ship.callsign} 补给 {params.added_cells} 格燃料",
+            sector=ship.sector,
+        )
+
+    blind_spec.declare_action(
+        "refuel_from_depot",
+        edit_function="refuel_from_depot",
+        allowed_roles=("chief_engineer", "commander", "admin"),
+        affects_source=False,
+    )
+
+    @blind_spec.edit_function(
+        "cool_warp_core",
+        CoolWarpCoreParams,
+        description="降低曲速核心热负荷（最低 10%）并写入工程审计日志。",
+        touched_object_types=("WarpCore", "TelemetryLog"),
+    )
+    def _cool_warp_core(ctx: Any, params: CoolWarpCoreParams) -> None:
+        if int(params.cool_pct) <= 0:
+            raise InvariantError("cool_pct must be positive", code="INVALID_COOL_AMOUNT")
+        core = ctx.require(WarpCore, params.core_id)
+        new_load = max(10, int(core.thermal_load_pct) - int(params.cool_pct))
+        ctx.modify(core, thermal_load_pct=new_load)
+        attached = next((s for s in ctx.query(Starship) if s.core == core.core_id), None)
+        _emit_telemetry(
+            ctx,
+            ship_id=attached.ship_id if attached is not None else core.core_id,
+            event_kind="CORE_COOLING",
+            summary=f"对 {core.label} 执行冷却维护，热负荷降至 {new_load}%",
+            sector=attached.sector if attached is not None else "alpha",
+        )
+
+    blind_spec.declare_action(
+        "cool_warp_core",
+        edit_function="cool_warp_core",
+        allowed_roles=("chief_engineer", "commander", "admin"),
+        affects_source=False,
+    )
+
+    @blind_spec.edit_function(
+        "issue_mission_order",
+        IssueMissionOrderParams,
+        description="向目标岗位收件箱下达航行或轮机协同指令单（支持跨岗接力父子溯源）。",
+        touched_object_types=("MissionOrder",),
+    )
+    def _issue_mission_order(ctx: Any, params: IssueMissionOrderParams) -> None:
+        oid = params.order_id.strip() or f"MO-{uuid.uuid4().hex[:8].upper()}"
+        if ctx.get(MissionOrder, oid) is not None:
+            raise InvariantError(f"MissionOrder:{oid} already exists", code="MISSION_ORDER_EXISTS")
+        try:
+            act_def = ctx.spec.get_action(params.requested_action)
+            act_def.params.model_validate_json(params.requested_params_json or "{}")
+        except Exception as exc:
+            raise InvariantError(
+                f"invalid requested_action/params for {params.requested_action!r}: {exc}",
+                code="INVALID_MISSION_INTENT",
+            ) from exc
+
+        eff_sector = params.sector.strip()
+        if not eff_sector:
+            if params.target_object_type == "Starship" and params.target_object_id:
+                tgt_ship = ctx.get(Starship, params.target_object_id)
+                eff_sector = tgt_ship.sector if tgt_ship is not None else "alpha"
+            elif params.target_object_type == "FuelDepot" and params.target_object_id:
+                tgt_depot = ctx.get(FuelDepot, params.target_object_id)
+                eff_sector = tgt_depot.sector if tgt_depot is not None else "alpha"
+            else:
+                eff_sector = "alpha"
+
+        auto_title = params.title.strip() or f"{params.requested_action} · {params.target_object_id or oid}"
+        ctx.create(
+            MissionOrder(
+                order_id=oid,
+                title=auto_title,
+                card_kind=params.card_kind,
+                status="OPEN",
+                requester_actor_id=ctx.actor.actor_id,
+                assignee_role=params.assignee_role,
+                target_object_type=params.target_object_type,
+                target_object_id=params.target_object_id,
+                requested_action=params.requested_action,
+                requested_params_json=params.requested_params_json or "{}",
+                parent_order_id=params.parent_order_id,
+                external_ref=params.external_ref,
+                sector=eff_sector,
+            )
+        )
+
+    blind_spec.declare_action(
+        "issue_mission_order",
+        edit_function="issue_mission_order",
+        allowed_roles=("commander", "admin", "navigator", "chief_engineer"),
+        affects_source=False,
+    )
+
+    def _assert_order_assignee(ctx: Any, order: MissionOrder) -> None:
+        if order.assignee_role and ctx.actor.role not in (order.assignee_role, "admin"):
+            raise InvariantError(
+                f"MissionOrder:{order.order_id} assigned to {order.assignee_role!r}, "
+                f"cannot be resolved by role {ctx.actor.role!r}",
+                code="WORK_CARD_ASSIGNEE_MISMATCH",
+            )
+
+    @blind_spec.edit_function(
+        "claim_mission_order",
+        ClaimMissionOrderParams,
+        description="认领推进舰队指令单（OPEN -> CLAIMED）。",
+        touched_object_types=("MissionOrder",),
+    )
+    def _claim_mission_order(ctx: Any, params: ClaimMissionOrderParams) -> None:
+        order = ctx.require(MissionOrder, params.order_id)
+        _assert_order_assignee(ctx, order)
+        if order.status not in ("OPEN", "CLAIMED"):
+            raise InvariantError(
+                f"MissionOrder:{order.order_id} status={order.status!r} cannot be claimed",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        ctx.modify(
+            order,
+            status="CLAIMED",
+            claimed_by_actor_id=ctx.actor.actor_id,
+            external_ref=params.external_ref or order.external_ref,
+        )
+
+    blind_spec.declare_action(
+        "claim_mission_order",
+        edit_function="claim_mission_order",
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        affects_source=False,
+    )
+
+    @blind_spec.edit_function(
+        "complete_mission_order",
+        CompleteMissionOrderParams,
+        description="办结指令单；若为 APPROVAL 审批单则在同一事务核验 SoD 并落地目标动作。",
+        touched_object_types=("MissionOrder",),
+    )
+    def _complete_mission_order(ctx: Any, params: CompleteMissionOrderParams) -> None:
+        order = ctx.require(MissionOrder, params.order_id)
+        if order.card_kind == "APPROVAL" and ctx.actor.actor_id == order.requester_actor_id:
+            raise InvariantError(
+                f"SoD violation: requester {ctx.actor.actor_id!r} cannot self-resolve APPROVAL MissionOrder:{order.order_id}",
+                code="SOD_SELF_APPROVAL_FORBIDDEN",
+            )
+        _assert_order_assignee(ctx, order)
+        if order.status not in ("OPEN", "CLAIMED", "ESCALATED"):
+            raise InvariantError(
+                f"MissionOrder:{order.order_id} status={order.status!r} cannot transition to COMPLETED",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        if order.card_kind == "APPROVAL" and not params.settled_run_id.strip():
+            target_act = ctx.spec.get_action(order.requested_action)
+            if target_act.allowed_roles and ctx.actor.role not in target_act.allowed_roles:
+                raise PermissionDeniedError(
+                    f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} cannot execute {target_act.name!r}"
+                )
+            target_params = target_act.params.model_validate_json(order.requested_params_json or "{}")
+            target_act.handler(ctx, target_params)
+        ctx.modify(
+            order,
+            status="COMPLETED",
+            resolved_by_actor_id=ctx.actor.actor_id,
+            resolution_note=params.resolution_note or order.resolution_note,
+            settled_run_id=params.settled_run_id or order.settled_run_id,
+        )
+
+    blind_spec.declare_action(
+        "complete_mission_order",
+        edit_function="complete_mission_order",
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        affects_source=False,
+    )
+
+    @blind_spec.edit_function(
+        "reject_mission_order",
+        RejectMissionOrderParams,
+        description="驳回舰队指令单（校验职责分离后转为 REJECTED）。",
+        touched_object_types=("MissionOrder",),
+    )
+    def _reject_mission_order(ctx: Any, params: RejectMissionOrderParams) -> None:
+        order = ctx.require(MissionOrder, params.order_id)
+        if order.card_kind == "APPROVAL" and ctx.actor.actor_id == order.requester_actor_id:
+            raise InvariantError(
+                f"SoD violation: requester {ctx.actor.actor_id!r} cannot reject own APPROVAL MissionOrder:{order.order_id}",
+                code="SOD_SELF_APPROVAL_FORBIDDEN",
+            )
+        _assert_order_assignee(ctx, order)
+        if order.status not in ("OPEN", "CLAIMED", "ESCALATED"):
+            raise InvariantError(
+                f"MissionOrder:{order.order_id} status={order.status!r} cannot be rejected",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        ctx.modify(
+            order,
+            status="REJECTED",
+            resolved_by_actor_id=ctx.actor.actor_id,
+            resolution_note=params.resolution_note or order.resolution_note,
+        )
+
+    blind_spec.declare_action(
+        "reject_mission_order",
+        edit_function="reject_mission_order",
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        affects_source=False,
+    )
+
+    @blind_spec.edit_function(
+        "escalate_mission_order",
+        EscalateMissionOrderParams,
+        description="将超限指令单标记为 ESCALATED 等待人工指挥官批复。",
+        touched_object_types=("MissionOrder",),
+    )
+    def _escalate_mission_order(ctx: Any, params: EscalateMissionOrderParams) -> None:
+        order = ctx.require(MissionOrder, params.order_id)
+        _assert_order_assignee(ctx, order)
+        if order.status not in ("OPEN", "CLAIMED"):
+            raise InvariantError(
+                f"MissionOrder:{order.order_id} status={order.status!r} cannot be escalated",
+                code="ILLEGAL_DOCUMENT_TRANSITION",
+            )
+        ctx.modify(
+            order,
+            status="ESCALATED",
+            resolution_note=params.resolution_note or order.resolution_note,
+        )
+
+    blind_spec.declare_action(
+        "escalate_mission_order",
+        edit_function="escalate_mission_order",
+        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
+        affects_source=False,
     )
 
     @blind_spec.function("fleet_fuel_total", FleetFuelParams, description="计算当前可见舰队燃料总量与跃迁能量值")
@@ -1899,15 +2403,80 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
                 )
         return True
 
+    @blind_spec.invariant(
+        "fuel_depot_non_negative",
+        code="INSUFFICIENT_DEPOT_RESERVE",
+        description="星域燃料补给站储备电量严禁为负。",
+    )
+    def fuel_depot_non_negative(view: Any) -> bool:
+        for depot in view.query(FuelDepot):
+            if int(depot.reserve_cells) < 0:
+                raise InvariantError(
+                    f"FuelDepot:{depot.depot_id} reserve_cells={depot.reserve_cells} < 0",
+                    code="INSUFFICIENT_DEPOT_RESERVE",
+                )
+        return True
+
+    @blind_spec.invariant(
+        "warp_core_thermal_bounds",
+        code="WARP_CORE_OVERHEAT",
+        description="曲速核心热负荷百分比必须保持在 0% 至 100% 安全区间内。",
+    )
+    def warp_core_thermal_bounds(view: Any) -> bool:
+        for core in view.query(WarpCore):
+            if int(core.thermal_load_pct) < 0 or int(core.thermal_load_pct) > 100:
+                raise InvariantError(
+                    f"WarpCore:{core.core_id} thermal_load_pct={core.thermal_load_pct} out of [0, 100]",
+                    code="WARP_CORE_OVERHEAT",
+                )
+        return True
+
+    @blind_spec.invariant(
+        "work_item_sod_guard",
+        code="SOD_SELF_APPROVAL_FORBIDDEN",
+        description="职责分离安全约束：APPROVAL 类别舰队指令单严禁由发起人自批自结。",
+    )
+    def work_item_sod_guard(view: Any) -> bool:
+        for order in view.query(MissionOrder):
+            if (
+                order.card_kind == "APPROVAL"
+                and order.status in ("COMPLETED", "REJECTED")
+                and order.resolved_by_actor_id
+                and order.resolved_by_actor_id == order.requester_actor_id
+            ):
+                raise InvariantError(
+                    f"SoD violation on MissionOrder:{order.order_id}: requester {order.requester_actor_id!r} self-resolved",
+                    code="SOD_SELF_APPROVAL_FORBIDDEN",
+                )
+        return True
+
     blind_spec.update_display(
         {
-            "ontologies": {"starship_blind": "星舰舰队跃迁本体"},
-            "objects": {"Starship": "星际战舰", "WarpCore": "曲速核心"},
-            "actions": {"jump_sector": "跃迁至目标星域", "refuel_ship": "燃料舱充能"},
+            "ontologies": {"starship_blind": "星舰舰队协同跃迁模型"},
+            "interfaces": {"WorkItem": "通用角色收件箱工单契约"},
+            "objects": {
+                "Starship": "星际战舰",
+                "WarpCore": "曲速核心",
+                "FuelDepot": "星域补给站",
+                "MissionOrder": "舰队指令单",
+                "TelemetryLog": "航行审计日志",
+            },
+            "actions": {
+                "jump_sector": "跃迁至目标星域",
+                "refuel_ship": "燃料舱直接充能",
+                "refuel_from_depot": "从补给站输注燃料",
+                "cool_warp_core": "曲速核心散热维护",
+                "issue_mission_order": "下达舰队指令单",
+                "claim_mission_order": "认领舰队指令单",
+                "complete_mission_order": "办结舰队指令单",
+                "reject_mission_order": "驳回舰队指令单",
+                "escalate_mission_order": "升级指令至指挥官核准",
+            },
             "functions": {"fleet_fuel_total": "舰队燃料汇总"},
             "roles": {
-                "navigator": "星舰领航员",
                 "commander": "舰队指挥官",
+                "navigator": "领航员",
+                "chief_engineer": "轮机长",
                 "admin": "舰载系统管理员",
             },
             "fields": {
@@ -1916,13 +2485,40 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
                 "sector": "所在星域",
                 "target_sector": "目标星域",
                 "fuel_cells": "燃料电池",
+                "hull_integrity_pct": "舰体完整度 (%)",
                 "cost_cells": "消耗燃料电池数",
                 "added_cells": "充能燃料格数",
+                "cool_pct": "降温幅度 (%)",
                 "core": "关联曲速核心",
                 "core_id": "核心编号",
                 "label": "型号标签",
                 "output_gw": "功率 (GW)",
-                "status": "舰船状态",
+                "thermal_load_pct": "热负荷 (%)",
+                "calibration_code": "校准密钥",
+                "depot_id": "补给站编号",
+                "name": "名称",
+                "reserve_cells": "储备燃料电池",
+                "order_id": "指令单编号",
+                "title": "指令标题",
+                "card_kind": "指令类别",
+                "assignee_role": "指派岗位",
+                "requester_actor_id": "发起人标识",
+                "claimed_by_actor_id": "认领人标识",
+                "resolved_by_actor_id": "办结人标识",
+                "target_object_type": "目标对象类别",
+                "target_object_id": "目标对象编号",
+                "requested_action": "指令执行操作",
+                "requested_params_json": "指令参数载荷",
+                "parent_order_id": "上游父指令单",
+                "resolution_note": "处理说明",
+                "settled_run_id": "结算流水号",
+                "external_ref": "协作摘要",
+                "log_id": "日志编号",
+                "actor_id": "执行者标识",
+                "actor_role": "执行岗位",
+                "event_kind": "事件类型",
+                "summary": "日志摘要",
+                "status": "当前状态",
             },
             "statuses": {
                 "alpha": "Alpha 星域",
@@ -1930,37 +2526,345 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
                 "omega": "Omega 星域",
                 "gamma": "Gamma 星域",
                 "docked": "停泊待命",
+                "active": "现役运行",
                 "retired": "已退役",
+                "online": "在线供能",
+                "maintenance": "停机检修",
+                "OPEN": "待接单",
+                "CLAIMED": "已认领推进",
+                "ESCALATED": "已升级核准",
+                "COMPLETED": "已办结",
+                "REJECTED": "已驳回",
+                "EXECUTION": "执行指令",
+                "APPROVAL": "人工审批",
+            },
+            "errors": {
+                "INSUFFICIENT_FUEL": "当前战舰燃料不足，无法直接完成本次跃迁，需先由轮机岗从补给站充能。",
+                "WARP_CORE_OVERHEAT": "曲速核心热负荷已超 85% 安全阈值，需先由轮机岗降温维护。",
+                "DEPOT_OFFLINE": "目标星域补给站当前处于停机检修状态，无法供能。",
+                "INSUFFICIENT_DEPOT_RESERVE": "补给站剩余燃料储备不足，请减少单次充能格数或更换补给站。",
+                "SOD_SELF_APPROVAL_FORBIDDEN": "遵循职责分离原则，审批指令单不能由原发起者本人自批通过。",
+            },
+            "invariants": {
+                "starship_non_negative_fuel": "星舰燃料与曲速核心功率严禁出现负值",
+                "fuel_depot_non_negative": "星域补给站燃料储备严禁出现负值",
+                "warp_core_thermal_bounds": "曲速核心热负荷须保持在 0% 至 100% 区间",
+                "work_item_sod_guard": "人工审批类舰队指令单严禁由原发起人自批通过",
             },
         }
     )
 
     rt = OntologyRuntime(blind_spec, db_path=":memory:", world_mode="standalone")
     adm = Actor(actor_id="cmd-kirk", role="admin", clearance_tags={"*"})
-    rt.put_object(WarpCore(core_id="WC-1", label="Mark-IV 曲速核", output_gw=180), actor=adm)
-    rt.put_object(WarpCore(core_id="WC-2", label="Mark-V 脉冲核", output_gw=240), actor=adm)
-    rt.put_object(Starship(ship_id="SS-01", callsign="Enterprise", sector="alpha", fuel_cells=8, core="WC-1"), actor=adm)
-    rt.put_object(Starship(ship_id="SS-02", callsign="Voyager", sector="beta", fuel_cells=6, core="WC-2"), actor=adm)
+    picard = Actor(actor_id="cmd-picard", role="commander", clearance_tags={"*"})
+    nav_fleet = Actor(actor_id="agent-nav-fleet", role="navigator", clearance_tags={"*"})
+    eng_scotty = Actor(actor_id="agent-eng-scotty", role="chief_engineer", clearance_tags={"*"})
+
+    star_dir = OrgDirectory(
+        units=[
+            OrgUnit(unit_id="HQ-FLEET", name="星际舰队司令部", parent_id=None, unit_kind="company", scope_tag=""),
+            OrgUnit(unit_id="UNIT-BRIDGE", name="舰桥指挥部", parent_id="HQ-FLEET", unit_kind="department", scope_tag=""),
+            OrgUnit(unit_id="UNIT-NAV", name="领航飞行分部", parent_id="HQ-FLEET", unit_kind="department", scope_tag=""),
+            OrgUnit(unit_id="UNIT-ENG", name="轮机工程部", parent_id="HQ-FLEET", unit_kind="department", scope_tag=""),
+        ],
+        participants=[
+            OrgMember(
+                user_id="cmd-kirk",
+                display_name="舰队管理员 Kirk",
+                role="admin",
+                unit_id="UNIT-BRIDGE",
+                title="舰载系统总管",
+                extra_clearance_tags=["*"],
+                auth_token_hash=hash_auth_token("tok-starship-cmd"),
+            ),
+            OrgMember(
+                user_id="cmd-picard",
+                display_name="舰队指挥官 Picard",
+                role="commander",
+                unit_id="UNIT-BRIDGE",
+                title="人类舰队指挥官",
+                extra_clearance_tags=["*"],
+                auth_token_hash=hash_auth_token("tok-starship-picard"),
+            ),
+            OrgMember(
+                user_id="nav-alpha",
+                display_name="Alpha 领航员",
+                role="navigator",
+                unit_id="UNIT-NAV",
+                title="Alpha 星域领航员",
+                extra_clearance_tags=["sector:alpha"],
+                auth_token_hash=hash_auth_token("tok-starship-alpha"),
+            ),
+            OrgMember(
+                user_id="agent-nav-fleet",
+                display_name="领航岗位智能体 Astra",
+                role="navigator",
+                unit_id="UNIT-NAV",
+                title="全星域自主领航岗位 Agent",
+                extra_clearance_tags=["*"],
+                auth_token_hash=hash_auth_token("tok-starship-nav-agent"),
+            ),
+            OrgMember(
+                user_id="agent-eng-scotty",
+                display_name="轮机岗位智能体 Scotty",
+                role="chief_engineer",
+                unit_id="UNIT-ENG",
+                title="全星域自主轮机岗位 Agent",
+                extra_clearance_tags=["*"],
+                auth_token_hash=hash_auth_token("tok-starship-eng-agent"),
+            ),
+        ],
+    )
+
+    rt.put_object(
+        WarpCore(core_id="WC-1", label="Mark-IV 曲速核", output_gw=180, thermal_load_pct=35, calibration_code="CAL-MK4-991"),
+        actor=adm,
+    )
+    rt.put_object(
+        WarpCore(core_id="WC-2", label="Mark-V 脉冲核", output_gw=240, thermal_load_pct=25, calibration_code="CAL-MK5-774"),
+        actor=adm,
+    )
+    rt.put_object(
+        Starship(ship_id="SS-01", callsign="Enterprise", sector="alpha", fuel_cells=8, hull_integrity_pct=100, core="WC-1"),
+        actor=adm,
+    )
+    rt.put_object(
+        Starship(ship_id="SS-02", callsign="Voyager", sector="beta", fuel_cells=6, hull_integrity_pct=100, core="WC-2"),
+        actor=adm,
+    )
+    rt.put_object(
+        FuelDepot(depot_id="DEPOT-ALPHA", name="Alpha 轨道补给站", sector="alpha", reserve_cells=30, status="online"),
+        actor=adm,
+    )
+    rt.put_object(
+        FuelDepot(depot_id="DEPOT-BETA", name="Beta 前哨补给站", sector="beta", reserve_cells=20, status="online"),
+        actor=adm,
+    )
+    rt.put_object(
+        TelemetryLog(
+            log_id="TEL-SEED-01",
+            ship_id="SS-01",
+            actor_id="cmd-picard",
+            actor_role="commander",
+            event_kind="COMMISSION",
+            summary="Enterprise 在 Alpha 星域完成出港自检，燃料 8 格",
+            sector="alpha",
+        ),
+        actor=adm,
+    )
+    rt.put_object(
+        MissionOrder(
+            order_id="MO-BOOT-01",
+            title="核准 Voyager 远征预备跃迁（Beta -> Omega）",
+            card_kind="APPROVAL",
+            status="OPEN",
+            requester_actor_id="agent-nav-fleet",
+            assignee_role="commander",
+            target_object_type="Starship",
+            target_object_id="SS-02",
+            requested_action="jump_sector",
+            requested_params_json='{"ship_id": "SS-02", "target_sector": "omega", "cost_cells": 2}',
+            external_ref="Beta 巡航探测任务等待指挥官签批放行",
+            sector="beta",
+        ),
+        actor=adm,
+    )
+
+    starship_policy = AutonomyPolicy(
+        default_mode="AUTO_UNDER_CEILING",
+        default_escalation_action="issue_mission_order",
+        default_escalation_assignee_role="commander",
+        rules=(
+            ActionAutonomyRule(
+                action="refuel_from_depot",
+                actor_role="chief_engineer",
+                mode="AUTO_UNDER_CEILING",
+                ceiling_field="added_cells",
+                max_value=8.0,
+                escalation_action="issue_mission_order",
+                escalation_assignee_role="commander",
+            ),
+            ActionAutonomyRule(
+                action="cool_warp_core",
+                actor_role="chief_engineer",
+                mode="AUTO_UNDER_CEILING",
+                ceiling_field="cool_pct",
+                max_value=50.0,
+                escalation_action="issue_mission_order",
+                escalation_assignee_role="commander",
+            ),
+            ActionAutonomyRule(
+                action="*",
+                actor_role="chief_engineer",
+                mode="AUTO_UNDER_CEILING",
+                ceiling_field="added_cells",
+                max_value=8.0,
+                escalation_action="issue_mission_order",
+                escalation_assignee_role="commander",
+            ),
+            ActionAutonomyRule(
+                action="*",
+                actor_role="navigator",
+                mode="AUTO_UNDER_CEILING",
+                ceiling_field="cost_cells",
+                max_value=25.0,
+                escalation_action="issue_mission_order",
+                escalation_assignee_role="commander",
+            ),
+            ActionAutonomyRule(
+                action="*",
+                mode="AUTO_UNDER_CEILING",
+                max_value=100.0,
+                escalation_action="issue_mission_order",
+                escalation_assignee_role="commander",
+            ),
+        ),
+    )
+    autonomy = AutonomyRampController(
+        starship_policy,
+        escalation_payload_builder=_starship_escalation_builder,
+        value_extractor=_starship_value_extractor,
+    )
+
+    def _navigator_remediation_planner(
+        runtime: OntologyRuntime,
+        actor: Actor,
+        item: Mapping[str, Any],
+        sim: Any,
+    ) -> RemediationPlan | None:
+        params = dict(item.get("intent_params") or {})
+        ship_id = str(params.get("ship_id") or item.get("target_object_id") or "").strip()
+        if not ship_id:
+            return None
+        try:
+            ship = runtime.get_object(Starship, ship_id, actor)
+        except Exception:
+            return None
+
+        if sim.error_code == "INSUFFICIENT_FUEL":
+            cost_cells = int(params.get("cost_cells") or 2)
+            needed = max(2, (cost_cells - int(ship.fuel_cells)) + 2)
+            depots = list(runtime.query_objects(FuelDepot, actor))
+            online_depots = [d for d in depots if d.status == "online"]
+            chosen_depot = next(
+                (d for d in online_depots if d.sector == ship.sector and int(d.reserve_cells) >= needed),
+                None,
+            ) or next(
+                (d for d in online_depots if int(d.reserve_cells) >= needed),
+                None,
+            ) or (online_depots[0] if online_depots else None)
+            if chosen_depot is None:
+                return None
+            return RemediationPlan(
+                assignee_role="chief_engineer",
+                action="refuel_from_depot",
+                params={
+                    "ship_id": ship.ship_id,
+                    "depot_id": chosen_depot.depot_id,
+                    "added_cells": needed,
+                },
+                target_object_type="Starship",
+                target_object_id=ship.ship_id,
+                title=f"前置补能协同：为 {ship.callsign} 补给 {needed} 格燃料",
+                summary_zh=(
+                    f"领航岗安全预演发现 {ship.callsign} 燃料不足（当前 {ship.fuel_cells} 格 / 需 {cost_cells} 格），"
+                    f"已向「轮机长」收件箱派发前置工单（由 {chosen_depot.name} 输注 {needed} 格燃料）。"
+                ),
+                extra_order_fields={"sector": ship.sector},
+            )
+
+        if sim.error_code == "WARP_CORE_OVERHEAT":
+            return RemediationPlan(
+                assignee_role="chief_engineer",
+                action="cool_warp_core",
+                params={"core_id": ship.core, "cool_pct": 30},
+                target_object_type="WarpCore",
+                target_object_id=ship.core,
+                title=f"前置冷却协同：对 {ship.core} 执行降温维护",
+                summary_zh=(
+                    f"领航岗安全预演发现 {ship.callsign} 关联核心 {ship.core} 过热，"
+                    "已向「轮机长」收件箱派发散热冷却前置工单。"
+                ),
+                extra_order_fields={"sector": ship.sector},
+            )
+
+        return None
+
+    worker_registry = RoleAgentRegistry(
+        [
+            RoleAgentWorker(
+                worker_id="worker-navigator",
+                display_name="领航岗位智能体 Astra",
+                actor=nav_fleet,
+                description="巡检领航员收件箱；预演遇阻时自动向轮机长派发前置协同工单并在前置完成后继续跃迁。",
+                remediation_planner=_navigator_remediation_planner,
+            ),
+            RoleAgentWorker(
+                worker_id="worker-engineer",
+                display_name="轮机岗位智能体 Scotty",
+                actor=eng_scotty,
+                description="巡检轮机长收件箱；在自动上限（<= 8 格）内完成补给与散热，超限时自动升级至人类指挥官审批。",
+            ),
+        ]
+    )
 
     profiles = [
         DemoActorProfile(
             actor_id="cmd-kirk",
-            display_name="舰队指挥官",
+            display_name="舰队管理员 Kirk",
             role="admin",
-            title="全星域指挥官",
-            clearance_tags=("*",),
+            unit_id="UNIT-BRIDGE",
+            unit_name="舰桥指挥部",
+            title="全星域指挥总管",
+            badge="全星域洞察 + 权限调节与一键急停",
             token="tok-starship-cmd",
             actor=adm,
+        ),
+        DemoActorProfile(
+            actor_id="cmd-picard",
+            display_name="指挥官 Picard",
+            role="commander",
+            unit_id="UNIT-BRIDGE",
+            unit_name="舰桥指挥部",
+            title="舰队指挥官（人类批复岗）",
+            badge="负责下达航行指令与超限审批拍板",
+            token="tok-starship-picard",
+            actor=picard,
         ),
         DemoActorProfile(
             actor_id="nav-alpha",
             display_name="Alpha 领航员",
             role="navigator",
+            unit_id="UNIT-NAV",
+            unit_name="领航飞行分部",
             title="Alpha 星域领航员",
-            clearance_tags=("sector:alpha",),
+            badge="仅限 Alpha 星域（严密隔离 Beta 星域战舰与密文）",
             token="tok-starship-alpha",
         ),
+        DemoActorProfile(
+            actor_id="agent-nav-fleet",
+            display_name="领航智能体 Astra",
+            role="navigator",
+            unit_id="UNIT-NAV",
+            unit_name="领航飞行分部",
+            title="自主领航岗位 Agent",
+            badge="接单预演跃迁并自动派发轮机协同前置工单",
+            token="tok-starship-nav-agent",
+            actor=nav_fleet,
+        ),
+        DemoActorProfile(
+            actor_id="agent-eng-scotty",
+            display_name="轮机智能体 Scotty",
+            role="chief_engineer",
+            unit_id="UNIT-ENG",
+            unit_name="轮机工程部",
+            title="自主轮机岗位 Agent",
+            badge="自动上限 8 格燃料，超限转交人类指挥官",
+            token="tok-starship-eng-agent",
+            actor=eng_scotty,
+        ),
     ]
+
     presets = [
         {
             "preset_id": "starship_jump_omega",
@@ -1975,25 +2879,90 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
             ],
         }
     ]
+    starship_quick_orders = [
+        {
+            "preset_id": "starship_short_jump",
+            "title": "常规跃迁至 Beta（2 格燃料）",
+            "subtitle": "由领航岗位 Agent 直接安全预演并单轮自动完成",
+            "badge": "单岗自动完单",
+            "actor_id": "cmd-picard",
+            "action": "issue_mission_order",
+            "params": {
+                "title": "指令 Enterprise 跃迁至 Beta 星域（2 格）",
+                "card_kind": "EXECUTION",
+                "assignee_role": "navigator",
+                "target_object_type": "Starship",
+                "target_object_id": "SS-01",
+                "requested_action": "jump_sector",
+                "requested_params_json": '{"ship_id": "SS-01", "target_sector": "beta", "cost_cells": 2}',
+                "sector": "alpha",
+            },
+        },
+        {
+            "preset_id": "starship_relay_omega",
+            "title": "跨岗接力长距跃迁至 Omega（10 格燃料）",
+            "subtitle": "燃料不足时领航 Agent 自动派单轮机 Agent 补能后继续跃迁",
+            "badge": "双 Agent 接力",
+            "actor_id": "cmd-picard",
+            "action": "issue_mission_order",
+            "params": {
+                "title": "指令 Enterprise 长距跃迁至 Omega 星域（10 格）",
+                "card_kind": "EXECUTION",
+                "assignee_role": "navigator",
+                "target_object_type": "Starship",
+                "target_object_id": "SS-01",
+                "requested_action": "jump_sector",
+                "requested_params_json": '{"ship_id": "SS-01", "target_sector": "omega", "cost_cells": 10}',
+                "sector": "alpha",
+            },
+        },
+        {
+            "preset_id": "starship_deep_space_escalate",
+            "title": "深空极限跃迁至 Gamma（18 格超限转审）",
+            "subtitle": "缺口超过轮机长 8 格自动上限，自动退回指挥官待办批复",
+            "badge": "超限人工审批",
+            "actor_id": "cmd-picard",
+            "action": "issue_mission_order",
+            "params": {
+                "title": "指令 Enterprise 深空跃迁至 Gamma 星域（18 格）",
+                "card_kind": "EXECUTION",
+                "assignee_role": "navigator",
+                "target_object_type": "Starship",
+                "target_object_id": "SS-01",
+                "requested_action": "jump_sector",
+                "requested_params_json": '{"ship_id": "SS-01", "target_sector": "gamma", "cost_cells": 18}',
+                "sector": "alpha",
+            },
+        },
+    ]
     starship_prompts = [
         "在沙盘中让 Voyager 跃迁到 Alpha 星域",
-        "当前可见星舰与曲速核心状态如何？",
+        "当前可见星舰、补给站与曲速核心状态如何？",
         "我当前的星域权限范围是什么？",
         "最近有哪些跃迁拦截或审计记录？",
-        "查看 Enterprise 号战舰详情",
+        "查看 Enterprise 号战舰与待办指令详情",
     ]
     return ConsoleService(
         rt,
         default_actor=adm,
+        org_directory=star_dir,
+        autonomy_controller=autonomy,
         demo_actors=profiles,
         demo_actor_switch=demo_actor_switch,
         app_title="OpenOntology 通用 M2 盲测控制台",
         app_subtitle="Starship / WarpCore 领域无关验证模式",
         pack_hint="blind",
+        admin_roles=("admin", "commander"),
         sandbox_presets=presets,
         quick_prompts=starship_prompts,
-        assistant_welcome="您好 {display_name}！我是运行在「{title}」权限视角内的星舰指挥终端智能助手，可为您检索可见战舰、燃料指标与星域跃迁沙盘推演。",
+        assistant_welcome="您好 {display_name}！我是运行在「{title}」权限视角内的星舰指挥终端智能助手，可为您检索可见战舰、燃料指标、舰队指令与星域跃迁沙盘推演。",
         value_unit_label="",
+        escalation_action="issue_mission_order",
+        escalation_assignee_role="commander",
+        escalation_payload_builder=_starship_escalation_builder,
+        value_extractor=_starship_value_extractor,
+        role_agent_registry=worker_registry,
+        quick_orders=starship_quick_orders,
     )
 
 

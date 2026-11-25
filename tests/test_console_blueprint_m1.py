@@ -160,15 +160,15 @@ def test_blueprint_starship_blind_and_coupled_ownership() -> None:
         bp = client.get("/api/blueprint").json()
         assert bp["ok"] is True
         assert bp["summary"] == {
-            "object_type_count": 2,
+            "object_type_count": 5,
             "link_count": 1,
-            "action_count": 2,
+            "action_count": 9,
             "rule_action_count": 0,
-            "edit_function_action_count": 2,
-            "edit_function_count": 2,
+            "edit_function_action_count": 9,
+            "edit_function_count": 9,
             "function_count": 1,
-            "invariant_count": 1,
-            "fsm_object_count": 1,
+            "invariant_count": 4,
+            "fsm_object_count": 3,
         }
         assert "SS-01" not in json.dumps(bp, ensure_ascii=False)
         by_type = {o["name"]: o for o in bp["object_types"]}
@@ -533,7 +533,17 @@ def test_code_first_edit_function_kinetics_and_static_health_checks() -> None:
         star_svc = build_starship_console(demo_actor_switch=False)
         try:
             star_spec = star_svc.runtime.spec
-            assert sorted(star_spec.actions.keys()) == ["jump_sector", "refuel_ship"]
+            assert sorted(star_spec.actions.keys()) == [
+                "claim_mission_order",
+                "complete_mission_order",
+                "cool_warp_core",
+                "escalate_mission_order",
+                "issue_mission_order",
+                "jump_sector",
+                "refuel_from_depot",
+                "refuel_ship",
+                "reject_mission_order",
+            ]
             assert all(a.implementation_kind == "edit_function" for a in star_spec.actions.values())
 
             rep_ent = ent_svc.run_static_check(ent_svc.default_actor)
@@ -544,7 +554,7 @@ def test_code_first_edit_function_kinetics_and_static_health_checks() -> None:
             rep_star = star_svc.run_static_check(star_svc.default_actor)
             assert rep_star["verdict"] == "HEALTHY"
             assert rep_star["summary"]["failed_checks"] == 0
-            assert rep_star["summary"]["total_actions"] == 2
+            assert rep_star["summary"]["total_actions"] == 9
         finally:
             star_svc.runtime.close()
     finally:

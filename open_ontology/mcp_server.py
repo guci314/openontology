@@ -32,6 +32,7 @@ from typing import Any, Callable, Mapping, Sequence, TextIO
 
 from .autonomy import AutonomyRampController
 from .drivers import DeviceDriverRegistry
+from .inbox import RoleInbox
 from .osdk import AIPAgentExecutor
 from .runtime import OntologyRuntime
 from .spec import (
@@ -255,6 +256,41 @@ _BUILTIN_MCP_TOOLS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "status": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "poll_inbox",
+        "description": (
+            "Poll WorkItem records visible to the caller's Role Inbox, strictly enforcing "
+            "Actor RLS clearance tags and role assignment."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_completed": {"type": "boolean"},
+                "assigned_only": {"type": "boolean"},
+                "object_type": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "resolve_inbox_item",
+        "description": (
+            "Claim, complete, decline, or escalate a WorkItem assigned to the caller's role "
+            "via governed M2 RBAC, SoD, simulation, and autonomy controls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "item_id": {"type": "string"},
+                "decision": {
+                    "type": "string",
+                    "enum": ["claim", "complete", "approve", "accept", "reject", "decline", "escalate"],
+                },
+                "note": {"type": "string"},
+                "item_type": {"type": "string"},
+            },
+            "required": ["item_id", "decision"],
         },
     },
     {
@@ -516,6 +552,37 @@ class OntologyMCPServer:
                         max_rows=int(max_rows_arg) if max_rows_arg is not None else None,
                     )
                     result = sql_res.to_dict()
+                elif tool_name == "poll_inbox":
+                    raw_ot = args.get("object_type")
+                    items = RoleInbox.poll_inbox(
+                        self.runtime,
+                        actor,
+                        include_completed=bool(args.get("include_completed", False)),
+                        assigned_only=bool(args.get("assigned_only", True)),
+                        object_type=str(raw_ot).strip() if raw_ot else None,
+                    )
+                    result = {
+                        "ok": True,
+                        "actor_id": actor.actor_id,
+                        "actor_role": actor.role,
+                        "count": len(items),
+                        "items": items,
+                    }
+                elif tool_name == "resolve_inbox_item":
+                    item_id = str(args.get("item_id") or "").strip()
+                    decision_arg = str(args.get("decision") or "").strip()
+                    if not item_id or not decision_arg:
+                        raise ValueError("resolve_inbox_item requires 'item_id' and 'decision'")
+                    raw_it = args.get("item_type")
+                    result = RoleInbox.resolve_item(
+                        self.runtime,
+                        item_id,
+                        decision=decision_arg,
+                        note=str(args.get("note") or ""),
+                        actor=actor,
+                        autonomy_controller=self.autonomy_controller,
+                        item_type=str(raw_it).strip() if raw_it else None,
+                    )
                 elif tool_name == "submit_action" and self.autonomy_controller is not None:
                     executor._require_public_action(args["action"])
                     decision = self.autonomy_controller.execute(

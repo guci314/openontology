@@ -52,6 +52,7 @@ export const CockpitPage: React.FC<CockpitPageProps> = ({
         const ra = prefRank.has(a.name) ? prefRank.get(a.name)! : 999;
         const rb = prefRank.has(b.name) ? prefRank.get(b.name)! : 999;
         if (ra !== rb) return ra - rb;
+        if (a.aggregate_root !== b.aggregate_root) return a.aggregate_root ? -1 : 1;
         if (b.visible_count !== a.visible_count) return b.visible_count - a.visible_count;
         return a.name.localeCompare(b.name);
       });

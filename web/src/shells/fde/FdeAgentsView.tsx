@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bot, Cpu, Database, Eye, Play, ShieldAlert, Wrench } from 'lucide-react';
+import { Bot, Cpu, Database, Eye, Play, ShieldAlert, Wrench, Zap } from 'lucide-react';
 import type {
   ConsoleMeta,
   FdeAgentsResponse,
@@ -85,6 +85,18 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
     }
   };
 
+  const tickRoleWorkers = async () => {
+    setBusy(true);
+    try {
+      await consoleApi.tickFdeWorkers({ max_rounds: 3 });
+      await loadAgents();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const roleWorkers = agentsData?.role_workers;
+
   return (
     <div className="space-y-5" data-testid="fde-agents-page">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -105,6 +117,55 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({ meta, refreshTick 
           已配置 {agentsData?.agents.length ?? 0} 个岗位 Agent
         </span>
       </div>
+
+      {roleWorkers?.enabled && roleWorkers.workers.length > 0 && (
+        <div
+          data-testid="fde-role-workers-panel"
+          className="space-y-3 rounded-xl border border-indigo-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <Zap className="h-4 w-4 text-indigo-600" />
+              <span className="font-bold text-slate-900">
+                在线接单岗位 Worker 运行态
+              </span>
+              {roleWorkers.work_item_types && roleWorkers.work_item_types.length > 0 && (
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                  WorkItem: {roleWorkers.work_item_types.join(', ')}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="fde-role-workers-tick-btn"
+              disabled={busy}
+              onClick={tickRoleWorkers}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>触发岗位 Agent 自动接力</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            {roleWorkers.workers.map((w) => (
+              <div
+                key={w.worker_id}
+                className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs"
+              >
+                <div>
+                  <span className="font-semibold text-slate-900">{w.display_name}</span>
+                  <span className="ml-2 font-mono text-[10px] text-slate-500">
+                    {w.actor_id} ({w.role})
+                  </span>
+                </div>
+                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                  待办 {w.pending_count} · {w.halted ? '暂停' : w.autonomy_mode}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: Role Agent List & MCP Tooling */}

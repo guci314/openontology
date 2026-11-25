@@ -16,6 +16,7 @@ from typing import Any, Literal, Sequence
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .inbox import discover_work_item_types
 from .org_authority import OrgMember, OrgUnit
 from .spec import Actor, ObjectNotFoundError, OpenOntologyError
 from .sql_shell import OntologySqlShell
@@ -88,6 +89,13 @@ class _SoftwareStatusPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["MOUNTED", "DRAINING", "DETACHED", "DEGRADED", "UNPLUGGED"]
+
+
+class _FdeWorkersTickPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_rounds: int = 3
+    worker_id: str | None = None
 
 
 def _extract_device_registry(service: Any) -> Any | None:
@@ -320,6 +328,13 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
             {"name": "get_object", "mode": "read_only", "summary": "单据明细与关联读取"},
             {"name": "simulate_action", "mode": "counterfactual", "summary": "零副作用动作预演"},
         ]
+        if discover_work_item_types(service.runtime.spec):
+            mcp_tools.extend(
+                [
+                    {"name": "poll_inbox", "mode": "read_only", "summary": "按当前岗位与 RLS 视图拉取待办工单"},
+                    {"name": "resolve_inbox_item", "mode": "governed_write", "summary": "按 RBAC/SoD 与自主限额接单完单"},
+                ]
+            )
         if allowed_actions:
             mcp_tools.append(
                 {
@@ -416,12 +431,32 @@ def _build_fde_agents_snapshot(service: Any) -> dict[str, Any]:
         )
     table_hints.sort(key=lambda t: (0 if t["masked_columns"] else 1, -t["row_count"], t["table"]))
 
+    reg = getattr(service, "role_agent_registry", None)
+    role_workers = (
+        reg.snapshot(
+            service.runtime,
+            service.autonomy_controller,
+            display=display,
+        )
+        if reg is not None
+        else {
+            "ok": True,
+            "enabled": False,
+            "work_item_types": [c.__name__ for c in discover_work_item_types(service.runtime.spec)],
+            "emergency_halt": bool(policy.emergency_halt),
+            "halt_reason": str(policy.halt_reason or ""),
+            "workers": [],
+            "recent_runs": [],
+        }
+    )
+
     return {
         "ok": True,
         "emergency_halt": bool(policy.emergency_halt),
         "agents": agents_out,
         "sample_actors": sample_actors,
         "table_hints": table_hints,
+        "role_workers": role_workers,
     }
 
 
@@ -708,6 +743,31 @@ def create_fde_router(service: Any) -> APIRouter:
         with service._lock:
             _admin_actor(req)
             return _build_fde_agents_snapshot(service)
+
+    @router.post("/api/fde/agents/workers/tick")
+    def api_fde_tick_workers(
+        payload: _FdeWorkersTickPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        with service._lock:
+            _admin_actor(req)
+            reg = getattr(service, "role_agent_registry", None)
+            if reg is None:
+                return {
+                    "ok": True,
+                    "enabled": False,
+                    "rounds_executed": 0,
+                    "steps": [],
+                    "workers": [],
+                    "recent_runs": [],
+                }
+            return reg.tick(
+                service.runtime,
+                service.autonomy_controller,
+                max_rounds=payload.max_rounds,
+                worker_id=payload.worker_id,
+                display=service._merged_display(),
+            )
 
     @router.post("/api/fde/agents/sightline-sql")
     def api_fde_sightline_sql(

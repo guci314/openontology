@@ -53,6 +53,7 @@ from .console_surfaces import (
     translate_customer_error,
 )
 from .drivers import DeviceDriverRegistry
+from .inbox import infer_work_item_descriptor
 from .model_views import describe_behavior, describe_tbox
 from .org_authority import ORG_MEMBER_INACTIVE, ORG_MEMBER_NOT_FOUND, OrgAuthorityError, OrgDirectory
 from .runtime import OntologyRuntime, SimulationResult
@@ -85,6 +86,8 @@ _MAX_SANDBOXES = 32
 
 _STATUS_ZH: dict[str, str] = {
     "OPEN": "待处理",
+    "CLAIMED": "已认领",
+    "ESCALATED": "待人工核准",
     "IN_PROGRESS": "处理中",
     "COMPLETED": "已完成",
     "REJECTED": "已驳回",
@@ -842,6 +845,8 @@ class ConsoleService:
         card_renderer: Callable[[Mapping[str, Any], list[dict[str, Any]]], dict[str, Any]]
         | None = None,
         allow_live_builder_edit: bool = True,
+        role_agent_registry: Any | None = None,
+        quick_orders: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         self.runtime = runtime
         self.org_directory = org_directory
@@ -852,6 +857,8 @@ class ConsoleService:
         self.enabled_surfaces = normalize_enabled_surfaces(enabled_surfaces)
         self.default_surface = resolve_default_surface(self.enabled_surfaces)
         self.allow_live_builder_edit = bool(allow_live_builder_edit)
+        self.role_agent_registry = role_agent_registry
+        self.quick_orders = [dict(item) for item in quick_orders]
         self.gradient_ledger = GradientLedger(path=gradient_ledger_path)
         self.card_renderer = card_renderer
         self.sandbox_presets = [dict(item) for item in sandbox_presets]
@@ -954,43 +961,29 @@ class ConsoleService:
             self._preview_cache.clear()
 
     def _infer_work_queue_binding(self) -> WorkQueueBinding | None:
-        """Purely structural M2 detection of an active queue object schema."""
-        required_cols = {
-            "target_object_type",
-            "target_object_id",
-            "requested_action",
-            "requested_params_json",
-            "assignee_role",
-            "status",
-        }
-        for ot_name, cls in self.runtime.spec.object_types.items():
-            fnames = set(cls.model_fields.keys())
-            if required_cols <= fnames:
-                pk_name = cls.primary_key_name()
-                accept_op = ""
-                decline_op = ""
-                claim_op = None
-                for act_name, act_def in self.runtime.spec.actions.items():
-                    if ot_name not in act_def.touched_object_types:
-                        continue
-                    param_keys = set(act_def.params.model_fields.keys())
-                    if "settled_run_id" in param_keys and pk_name in param_keys:
-                        accept_op = act_name
-                    elif pk_name in param_keys and "resolution_note" in param_keys and "settled_run_id" not in param_keys:
-                        if "sla" not in act_name and "cancel" not in act_name:
-                            decline_op = act_name
-                    elif "external_ref" in param_keys and "resolution_note" not in param_keys and pk_name in param_keys:
-                        claim_op = act_name
-                if accept_op and decline_op:
-                    return WorkQueueBinding(
-                        object_type=ot_name,
-                        id_field=pk_name,
-                        accept_op=accept_op,
-                        decline_op=decline_op,
-                        claim_op=claim_op,
-                        id_param=pk_name,
-                    )
-        return None
+        """Purely structural M2 detection delegating to ``infer_work_item_descriptor``."""
+        desc = infer_work_item_descriptor(self.runtime.spec)
+        if desc is None:
+            return None
+        return WorkQueueBinding(
+            object_type=desc.object_type,
+            id_field=desc.id_field,
+            kind_field=desc.kind_field,
+            status_field=desc.status_field,
+            active_statuses=desc.active_statuses,
+            target_type_field=desc.target_type_field,
+            target_id_field=desc.target_id_field,
+            intent_action_field=desc.intent_action_field,
+            intent_params_field=desc.intent_params_field,
+            requester_field=desc.requester_field,
+            assignee_role_field=desc.assignee_role_field,
+            accept_op=desc.accept_op,
+            decline_op=desc.decline_op,
+            claim_op=desc.claim_op,
+            id_param=desc.id_param,
+            note_param=desc.note_param,
+            settled_run_param=desc.settled_run_param,
+        )
 
     def _actor_profile(self, actor: Actor) -> dict[str, Any]:
         prof = self._demo_profiles.get(actor.actor_id)

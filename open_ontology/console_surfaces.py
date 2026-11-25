@@ -376,6 +376,54 @@ class _FeedbackTriagePayload(BaseModel):
     note: str = ""
 
 
+class _WorkersTickPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_rounds: int = 3
+    worker_id: str | None = None
+
+
+class _QuickOrderDispatchPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preset_id: str | None = None
+    action: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    run_id: str | None = None
+
+
+def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
+    reg = getattr(service, "role_agent_registry", None)
+    display = service._merged_display()
+    quick_orders = [dict(q) for q in (getattr(service, "quick_orders", None) or ())]
+    if reg is None:
+        return {
+            "ok": True,
+            "enabled": False,
+            "work_item_types": [],
+            "emergency_halt": bool(service.autonomy_controller.policy.emergency_halt),
+            "halt_reason": str(service.autonomy_controller.policy.halt_reason or ""),
+            "can_dispatch": bool(
+                service.work_queue_binding is not None
+                and actor.role in service.admin_roles
+            ),
+            "workers": [],
+            "quick_orders": quick_orders,
+            "recent_runs": [],
+        }
+
+    snap = reg.snapshot(
+        service.runtime,
+        service.autonomy_controller,
+        display=display,
+    )
+    return {
+        **snap,
+        "can_dispatch": True,
+        "quick_orders": quick_orders,
+    }
+
+
 def _build_workforce_snapshot(service: Any, actor: Any) -> dict[str, Any]:
     display = service._merged_display()
     role_labels = display.get("roles") or {}
@@ -656,6 +704,99 @@ def create_surfaces_router(service: Any) -> APIRouter:
             return _build_workforce_snapshot(service, actor)
 
     # -- Phase 2 Customer Work-Queue Preview & Generic Interactive Card ----
+    @router.get("/api/app/agents/workers")
+    def api_app_list_workers(req: Request) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            return _build_role_workers_snapshot(service, actor)
+
+    @router.post("/api/app/agents/workers/tick")
+    def api_app_tick_workers(
+        payload: _WorkersTickPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            reg = getattr(service, "role_agent_registry", None)
+            if reg is None:
+                return {
+                    **_build_role_workers_snapshot(service, actor),
+                    "rounds_executed": 0,
+                    "steps": [],
+                }
+            res = reg.tick(
+                service.runtime,
+                service.autonomy_controller,
+                max_rounds=payload.max_rounds,
+                worker_id=payload.worker_id,
+                display=service._merged_display(),
+            )
+            return {
+                **res,
+                "can_dispatch": True,
+                "quick_orders": [dict(q) for q in (getattr(service, "quick_orders", None) or ())],
+            }
+
+    @router.post("/api/app/agents/workers/dispatch")
+    def api_app_dispatch_quick_order(
+        payload: _QuickOrderDispatchPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            preset_match: dict[str, Any] | None = None
+            if payload.preset_id:
+                for q in getattr(service, "quick_orders", None) or ():
+                    if str(q.get("preset_id") or "") == payload.preset_id:
+                        preset_match = dict(q)
+                        break
+                if preset_match is None:
+                    raise ObjectNotFoundError(
+                        f"quick_order preset {payload.preset_id!r} not found"
+                    )
+
+            act_name = str(
+                (preset_match or {}).get("action") or payload.action or ""
+            ).strip()
+            if not act_name:
+                raise ValueError("action or valid preset_id is required")
+            act_params = dict((preset_match or {}).get("params") or payload.params or {})
+            preset_title = str((preset_match or {}).get("title") or act_name)
+
+            dispatch_actor = actor
+            desired_aid = str((preset_match or {}).get("actor_id") or "").strip()
+            if desired_aid and actor.role in service.admin_roles:
+                prof = service._demo_profiles.get(desired_aid)
+                if prof is not None:
+                    dispatch_actor = prof.to_actor(service.org_directory)
+                elif service.org_directory is not None:
+                    try:
+                        dispatch_actor = service.org_directory.resolve_actor(desired_aid)
+                    except OpenOntologyError:
+                        dispatch_actor = actor
+
+            rid = (payload.run_id or "").strip() or f"ORD-{uuid.uuid4().hex[:10].upper()}"
+            run = service.runtime.submit_action(rid, act_name, act_params, dispatch_actor)
+            order_id: str | None = None
+            for ch in (run.get("object_diff") or {}).get("object_changes") or ():
+                if ch.get("kind") == "create" and ch.get("object_id"):
+                    order_id = str(ch["object_id"])
+                    break
+
+            snap = _build_role_workers_snapshot(service, actor)
+            return {
+                **snap,
+                "dispatched": True,
+                "preset_id": payload.preset_id,
+                "order_id": order_id,
+                "run_id": run.get("run_id") or rid,
+                "message": (
+                    f"已下达「{preset_title}」（指令单 {order_id}）"
+                    if order_id
+                    else f"已下达「{preset_title}」"
+                ),
+            }
+
     @router.get("/api/app/work-queue/{item_id}/preview")
     def api_app_work_queue_preview(item_id: str, req: Request) -> dict[str, Any]:
         return service.preview_work_queue_item(item_id, _actor(req))
