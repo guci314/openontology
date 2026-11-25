@@ -253,6 +253,7 @@ const AppShell: React.FC = () => {
               meta={meta}
               pack={activePack}
               refreshTick={refreshTick}
+              onModelMutated={handleRefresh}
             />
           }
         />
@@ -346,6 +347,7 @@ const AppShell: React.FC = () => {
                 onConsumePendingPreset={consumePendingPreset}
                 onConsumePendingSandbox={consumePendingSandbox}
                 onPromotedToPrimary={handleRefresh}
+                onModelMutated={handleRefresh}
                 onSwitchActor={handleSwitchActor}
                 onOpenOntologyExpert={() => setExpertOpen(true)}
                 onOpenAssistant={() => setAssistantOpen(true)}
@@ -454,6 +456,7 @@ const AppShell: React.FC = () => {
           open={expertOpen}
           meta={meta}
           onClose={() => setExpertOpen(false)}
+          onModelMutated={handleRefresh}
         />
       )}
     </>

@@ -628,6 +628,51 @@ export interface BlueprintStaticCheckResponse {
   fsm_details: StaticCheckFsmDetail[];
 }
 
+export interface BuilderOverlayAppliedOp {
+  op_id?: string;
+  op: string;
+  summary?: string;
+  object_type?: string;
+  field_name?: string;
+  label_zh?: string;
+  generated_action?: string | null;
+  generated_action_label_zh?: string | null;
+  [k: string]: unknown;
+}
+
+export interface BuilderOverlayState {
+  ok: boolean;
+  allow_live_edit: boolean;
+  op_count: number;
+  can_undo: boolean;
+  ops: BuilderOverlayAppliedOp[];
+}
+
+export interface BuilderOverlayOpPayload {
+  op:
+    | 'add_field'
+    | 'add_object_type'
+    | 'add_link'
+    | 'add_role'
+    | 'set_field_masking'
+    | 'set_display_label';
+  [k: string]: unknown;
+}
+
+export interface BuilderOverlayMutateResponse extends BuilderOverlayState {
+  blueprint_fingerprint: string;
+  applied?: BuilderOverlayAppliedOp;
+  undone?: BuilderOverlayAppliedOp | null;
+  cleared_count?: number;
+}
+
+export interface BuilderExportPythonResponse {
+  ok: boolean;
+  filename: string;
+  op_count: number;
+  code: string;
+}
+
 export interface M1ExpertChatResponse {
   ok: boolean;
   reply: string;
@@ -635,7 +680,16 @@ export interface M1ExpertChatResponse {
   assistant_model?: string | null;
   tool_trace: AssistantToolTraceItem[];
   static_report: BlueprintStaticCheckResponse | null;
+  applied_changes?: BuilderOverlayAppliedOp[];
+  model_mutated?: boolean;
   cards: Array<Record<string, unknown>>;
+}
+
+export interface SseStreamCallbacks<TDone> {
+  onTool?: (trace: AssistantToolTraceItem) => void;
+  onDelta?: (text: string) => void;
+  onDone?: (payload: TDone) => void;
+  onError?: (message: string) => void;
 }
 
 export type AutonomyModeName = 'SHADOW' | 'AUTO_UNDER_CEILING' | 'COPILOT_ESCALATE';
@@ -998,9 +1052,9 @@ export function getActiveActorId(): string | null {
   return activeActorHeader;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers || {});
-  if (!headers.has('Content-Type') && init?.body) {
+function buildApiHeaders(initHeaders?: HeadersInit, hasBody = false): Headers {
+  const headers = new Headers(initHeaders || {});
+  if (!headers.has('Content-Type') && hasBody) {
     headers.set('Content-Type', 'application/json');
   }
   if (activeActorHeader) {
@@ -1013,6 +1067,11 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   ) {
     headers.set('X-Surface', 'app');
   }
+  return headers;
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = buildApiHeaders(init?.headers, Boolean(init?.body));
   const resp = await fetch(path, { ...init, headers });
   const text = await resp.text();
   let data: unknown = {};
@@ -1026,6 +1085,96 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(errObj.message || errObj.hint_zh || errObj.error || `请求失败 (${resp.status})`);
   }
   return data as T;
+}
+
+async function apiStreamSse<TDone>(
+  path: string,
+  body: unknown,
+  callbacks: SseStreamCallbacks<TDone>
+): Promise<TDone | null> {
+  const headers = buildApiHeaders({ Accept: 'text/event-stream' }, true);
+  const resp = await fetch(path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const raw = await resp.text();
+    let msg = `请求失败 (${resp.status})`;
+    try {
+      const parsed = raw ? JSON.parse(raw) : {};
+      msg = parsed.message || parsed.hint_zh || parsed.error || msg;
+    } catch {
+      if (raw) msg = raw;
+    }
+    throw new Error(msg);
+  }
+  if (!resp.body) {
+    throw new Error('当前浏览器不支持流式响应');
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let donePayload: TDone | null = null;
+
+  const dispatchFrame = (rawFrame: string) => {
+    const lines = rawFrame.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (eventName === 'tool') {
+      callbacks.onTool?.(parsed as unknown as AssistantToolTraceItem);
+    } else if (eventName === 'delta') {
+      if (typeof parsed.text === 'string' && parsed.text.length > 0) {
+        callbacks.onDelta?.(parsed.text);
+      }
+    } else if (eventName === 'done') {
+      donePayload = parsed as unknown as TDone;
+      callbacks.onDone?.(donePayload);
+    } else if (eventName === 'error') {
+      const errMsg =
+        (typeof parsed.message === 'string' && parsed.message) || '流式对话发生异常';
+      callbacks.onError?.(errMsg);
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) {
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let splitIdx = buffer.indexOf('\n\n');
+      while (splitIdx !== -1) {
+        const frame = buffer.slice(0, splitIdx);
+        buffer = buffer.slice(splitIdx + 2);
+        if (frame.trim()) {
+          dispatchFrame(frame);
+        }
+        splitIdx = buffer.indexOf('\n\n');
+      }
+    }
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, '\n');
+      if (buffer.trim()) {
+        dispatchFrame(buffer);
+      }
+      break;
+    }
+  }
+  return donePayload;
 }
 
 export const consoleApi = {
@@ -1050,6 +1199,39 @@ export const consoleApi = {
         ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
       }),
     }),
+  streamBlueprintExpertChat: (
+    message: string,
+    opts: {
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    },
+    callbacks: SseStreamCallbacks<M1ExpertChatResponse>
+  ) =>
+    apiStreamSse<M1ExpertChatResponse>(
+      '/api/builder/expert/stream',
+      {
+        message,
+        ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
+      },
+      callbacks
+    ),
+  getBuilderOverlay: () => apiFetch<BuilderOverlayState>('/api/builder/overlay'),
+  applyBuilderOverlayOp: (payload: BuilderOverlayOpPayload) =>
+    apiFetch<BuilderOverlayMutateResponse>('/api/builder/overlay/ops', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  undoBuilderOverlay: () =>
+    apiFetch<BuilderOverlayMutateResponse>('/api/builder/overlay/undo', {
+      method: 'POST',
+      body: '{}',
+    }),
+  resetBuilderOverlay: () =>
+    apiFetch<BuilderOverlayMutateResponse>('/api/builder/overlay/reset', {
+      method: 'POST',
+      body: '{}',
+    }),
+  exportBuilderOverlayPython: () =>
+    apiFetch<BuilderExportPythonResponse>('/api/builder/overlay/export-python'),
   listObjects: (typeName: string, opts?: { status?: string; q?: string }) => {
     const params = new URLSearchParams();
     if (opts?.status) params.set('status', opts.status);
@@ -1143,6 +1325,23 @@ export const consoleApi = {
         ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
       }),
     }),
+  streamAssistantChat: (
+    message: string,
+    opts: {
+      sandbox_id?: string | null;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    },
+    callbacks: SseStreamCallbacks<AssistantChatResponse>
+  ) =>
+    apiStreamSse<AssistantChatResponse>(
+      '/api/assistant/chat/stream',
+      {
+        message,
+        ...(opts?.sandbox_id ? { sandbox_id: opts.sandbox_id } : {}),
+        ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
+      },
+      callbacks
+    ),
   getAdminDevices: () => apiFetch<AdminDevicesResponse>('/api/admin/devices'),
   getAdminAutonomy: () => apiFetch<AdminAutonomyResponse>('/api/admin/autonomy'),
   updateAdminAutonomy: (payload: {

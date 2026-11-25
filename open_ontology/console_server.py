@@ -27,19 +27,20 @@ import re
 import socket
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 import urllib.error
 import urllib.request
 import uuid
 
 from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import uvicorn
 
 from .aspects import SecurityAndAuthorityAspect
 from .autonomy import ActionAutonomyRule, AutonomyMode, AutonomyPolicy, AutonomyRampController
+from .builder_workspace import BUILDER_LIVE_EDIT_DISABLED, BuilderWorkspace
 from .console_surfaces import (
     VALID_SURFACES,
     GradientLedger,
@@ -663,6 +664,122 @@ def _default_openai_compatible_chat(
     return parsed
 
 
+def _format_sse_event(event_name: str, payload: Mapping[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(dict(payload), ensure_ascii=False)}\n\n"
+
+
+def _iter_text_chunks(text: str, *, chunk_size: int = 12) -> Iterator[str]:
+    cleaned = str(text or "")
+    if not cleaned:
+        return
+    step = max(1, int(chunk_size))
+    for i in range(0, len(cleaned), step):
+        yield cleaned[i : i + step]
+
+
+def _default_openai_compatible_chat_stream(
+    cfg: _LlmEndpointConfig,
+    request_body: Mapping[str, Any],
+    *,
+    timeout_s: float = 45.0,
+) -> Iterator[dict[str, Any]]:
+    """Perform stdlib SSE streaming POST to an OpenAI-compatible chat/completions endpoint."""
+    endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
+    stream_body = {**dict(request_body), "stream": True}
+    payload_bytes = json.dumps(stream_body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload_bytes,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {cfg.api_key}",
+        },
+        method="POST",
+    )
+    text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tc_accum: dict[int, dict[str, Any]] = {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, Mapping):
+                    continue
+                choices = chunk.get("choices") or []
+                if not isinstance(choices, list) or not choices:
+                    continue
+                first = choices[0]
+                if not isinstance(first, Mapping):
+                    continue
+                delta = first.get("delta")
+                if not isinstance(delta, Mapping):
+                    delta = first.get("message") or {}
+                if not isinstance(delta, Mapping):
+                    continue
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(str(delta["reasoning_content"]))
+                content_piece = delta.get("content")
+                if content_piece:
+                    piece = str(content_piece)
+                    text_parts.append(piece)
+                    yield {"type": "delta", "text": piece}
+                raw_tcs = delta.get("tool_calls") or []
+                if isinstance(raw_tcs, list):
+                    for tc in raw_tcs:
+                        if not isinstance(tc, Mapping):
+                            continue
+                        idx = int(tc.get("index", 0))
+                        entry = tc_accum.setdefault(
+                            idx,
+                            {
+                                "id": f"tc-{idx}",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if tc.get("id"):
+                            entry["id"] = str(tc["id"])
+                        if tc.get("type"):
+                            entry["type"] = str(tc["type"])
+                        fn_part = tc.get("function")
+                        if isinstance(fn_part, Mapping):
+                            if fn_part.get("name"):
+                                entry["function"]["name"] += str(fn_part["name"])
+                            if fn_part.get("arguments"):
+                                entry["function"]["arguments"] += str(fn_part["arguments"])
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            detail = str(exc.reason or "")
+        raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"LLM network error: {exc.reason}") from None
+
+    msg_out: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(text_parts),
+    }
+    if reasoning_parts:
+        msg_out["reasoning_content"] = "".join(reasoning_parts)
+    if tc_accum:
+        msg_out["tool_calls"] = [tc_accum[k] for k in sorted(tc_accum)]
+    yield {"type": "message", "message": msg_out}
+
+
 class _AssistantPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -724,6 +841,7 @@ class ConsoleService:
         gradient_ledger_path: Path | str | None = None,
         card_renderer: Callable[[Mapping[str, Any], list[dict[str, Any]]], dict[str, Any]]
         | None = None,
+        allow_live_builder_edit: bool = True,
     ) -> None:
         self.runtime = runtime
         self.org_directory = org_directory
@@ -733,6 +851,7 @@ class ConsoleService:
         self.pack_hint = str(pack_hint)
         self.enabled_surfaces = normalize_enabled_surfaces(enabled_surfaces)
         self.default_surface = resolve_default_surface(self.enabled_surfaces)
+        self.allow_live_builder_edit = bool(allow_live_builder_edit)
         self.gradient_ledger = GradientLedger(path=gradient_ledger_path)
         self.card_renderer = card_renderer
         self.sandbox_presets = [dict(item) for item in sandbox_presets]
@@ -796,6 +915,32 @@ class ConsoleService:
                 escalation_payload_builder=escalation_payload_builder,
                 value_extractor=value_extractor or _default_numeric_extractor,
             )
+
+        self.builder_workspace = BuilderWorkspace(
+            self.runtime.spec,
+            runtime=self.runtime,
+            on_spec_activated=self._on_builder_spec_activated,
+            static_checker=self._check_candidate_spec_health,
+        )
+
+    def _check_candidate_spec_health(self, candidate_spec: Any) -> dict[str, Any]:
+        merged_disp = _merge_display(_load_base_display(), candidate_spec.display or {})
+        _, _, _, fp = self._export_runtime_blueprint(
+            merged_disp, spec_override=candidate_spec
+        )
+        return self._compute_static_health_unlocked(candidate_spec, fp, merged_disp)
+
+    def _on_builder_spec_activated(self, new_spec: Any) -> None:
+        self._static_check_cache.clear()
+        self._preview_cache.clear()
+        if self.work_queue_binding is None:
+            self.work_queue_binding = self._infer_work_queue_binding()
+        for sbx in self._sandboxes.values():
+            prev_sbx_spec = sbx.fork_runtime.spec
+            sbx.fork_runtime.spec = new_spec
+            sbx.fork_runtime._store.ensure_spec_storage(new_spec)
+            sbx.fork_runtime._sync_registry()
+            BuilderWorkspace.prune_dropped_fields(sbx.fork_runtime, prev_sbx_spec, new_spec)
 
     def close(self) -> None:
         with self._lock:
@@ -4187,7 +4332,7 @@ class ConsoleService:
                 "error": f"unsupported tool {tool_name!r}",
             }
 
-    def _run_llm_sandbox_assistant(
+    def _iter_llm_sandbox_assistant_events(
         self,
         question: str,
         payload: _AssistantPayload,
@@ -4196,8 +4341,10 @@ class ConsoleService:
         initial_sid: str | None,
         cfg: _LlmEndpointConfig | None,
         model_label: str,
-    ) -> dict[str, Any]:
-        """Run multi-round OpenAI tool-calling loop with lock released during HTTP I/O."""
+        emit_delta: bool = True,
+        customer_surface: bool = False,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Run multi-round OpenAI tool-calling loop yielding real-time SSE events."""
         with self._lock:
             if initial_sid:
                 self._require_sandbox(initial_sid, actor)
@@ -4211,29 +4358,16 @@ class ConsoleService:
             {"role": "user", "content": question},
         ]
 
-        def _invoke(body: Mapping[str, Any]) -> Mapping[str, Any]:
-            if self.assistant_llm_client is not None:
-                return self.assistant_llm_client(dict(body))
-            assert cfg is not None
-            return _default_openai_compatible_chat(cfg, body, timeout_s=25.0)
-
         sandbox_holder: dict[str, Any] = {"sid": initial_sid, "last_diff": None}
         tool_trace: list[dict[str, Any]] = []
         discovered_objects: list[dict[str, Any]] = []
         final_reply = ""
         llm_error_note = ""
+        streamed_text = False
 
-        try:
-            for _ in range(5):
-                resp = _invoke(
-                    {
-                        "model": model_label,
-                        "messages": messages,
-                        "tools": tools,
-                        "tool_choice": "auto",
-                        "temperature": 0.1,
-                    }
-                )
+        def _invoke_once(body: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+            if self.assistant_llm_client is not None:
+                resp = self.assistant_llm_client(dict(body))
                 choices = resp.get("choices") if isinstance(resp, Mapping) else None
                 if not isinstance(choices, list) or not choices:
                     raise RuntimeError("LLM returned empty choices")
@@ -4241,6 +4375,39 @@ class ConsoleService:
                 msg = first.get("message") if isinstance(first, Mapping) else None
                 if not isinstance(msg, Mapping):
                     raise RuntimeError("LLM returned invalid choice message")
+                raw_tcs = msg.get("tool_calls") or []
+                content_str = str(msg.get("content") or "")
+                if not raw_tcs and content_str.strip() and emit_delta:
+                    for ch in _iter_text_chunks(content_str.strip()):
+                        yield ("delta", ch)
+                yield ("message", msg)
+                return
+
+            assert cfg is not None
+            for ev in _default_openai_compatible_chat_stream(cfg, body, timeout_s=45.0):
+                if ev["type"] == "delta":
+                    if emit_delta and ev.get("text"):
+                        yield ("delta", str(ev["text"]))
+                elif ev["type"] == "message":
+                    yield ("message", ev["message"])
+
+        try:
+            for _ in range(5):
+                msg: Mapping[str, Any] = {}
+                for kind, item in _invoke_once(
+                    {
+                        "model": model_label,
+                        "messages": messages,
+                        "tools": tools,
+                        "tool_choice": "auto",
+                        "temperature": 0.1,
+                    }
+                ):
+                    if kind == "delta":
+                        streamed_text = True
+                        yield ("tool_or_delta_marker" if False else "delta", {"text": item})
+                    elif kind == "message":
+                        msg = item
                 raw_tool_calls = msg.get("tool_calls") or []
                 if not raw_tool_calls:
                     final_reply = str(msg.get("content") or "").strip()
@@ -4281,6 +4448,8 @@ class ConsoleService:
                         tool_trace,
                         discovered_objects,
                     )
+                    if tool_trace:
+                        yield ("tool", dict(tool_trace[-1]))
                     messages.append(
                         {
                             "role": "tool",
@@ -4291,21 +4460,31 @@ class ConsoleService:
 
             if not final_reply and tool_trace:
                 try:
-                    synth = _invoke(
+                    s_msg: Mapping[str, Any] = {}
+                    for kind, item in _invoke_once(
                         {
                             "model": model_label,
                             "messages": messages,
                             "temperature": 0.1,
                         }
-                    )
-                    s_choices = synth.get("choices") if isinstance(synth, Mapping) else None
-                    if isinstance(s_choices, list) and s_choices:
-                        s_msg = s_choices[0].get("message") or {}
-                        final_reply = str(s_msg.get("content") or "").strip()
+                    ):
+                        if kind == "delta":
+                            streamed_text = True
+                            yield ("delta", {"text": item})
+                        elif kind == "message":
+                            s_msg = item
+                    final_reply = str(s_msg.get("content") or "").strip()
                 except Exception:
                     final_reply = ""
         except Exception as exc:
-            llm_error_note = f"大模型推演调用暂时不可用（{str(exc)[:160]}）。"
+            raw_err = f"大模型推演调用暂时不可用（{str(exc)[:160]}）。"
+            llm_error_note = (
+                translate_customer_error(
+                    "ASSISTANT_UNAVAILABLE", raw_err, display=self._merged_display()
+                )
+                if customer_surface
+                else raw_err
+            )
 
         final_sid: str | None = sandbox_holder.get("sid")
         final_diff: dict[str, Any] | None = None
@@ -4371,7 +4550,11 @@ class ConsoleService:
         else:
             reply_text = "已完成当前权限作用域内的检索分析。"
 
-        return {
+        if emit_delta and not streamed_text and reply_text:
+            for ch in _iter_text_chunks(reply_text):
+                yield ("delta", {"text": ch})
+
+        done_payload = {
             "ok": True,
             "reply": reply_text,
             "highlights": highlights,
@@ -4382,6 +4565,79 @@ class ConsoleService:
             "tool_trace": tool_trace,
             "rls_scope": sorted(actor.clearance_tags),
         }
+        yield ("done", done_payload)
+
+    def _run_llm_sandbox_assistant(
+        self,
+        question: str,
+        payload: _AssistantPayload,
+        actor: Actor,
+        *,
+        initial_sid: str | None,
+        cfg: _LlmEndpointConfig | None,
+        model_label: str,
+    ) -> dict[str, Any]:
+        """Run synchronous OpenAI tool-calling loop by draining the shared SSE event stream."""
+        done_result: dict[str, Any] = {}
+        for ev_name, ev_data in self._iter_llm_sandbox_assistant_events(
+            question,
+            payload,
+            actor,
+            initial_sid=initial_sid,
+            cfg=cfg,
+            model_label=model_label,
+            emit_delta=False,
+        ):
+            if ev_name == "done":
+                done_result = ev_data
+        return done_result
+
+    def stream_assistant_chat(
+        self,
+        payload: _AssistantPayload,
+        actor: Actor,
+        *,
+        customer_surface: bool = False,
+    ) -> Iterator[str]:
+        """Stream ``/api/assistant/chat/stream`` Server-Sent Events cleanly."""
+        try:
+            with self._lock:
+                question = (payload.message or payload.question or "").strip()
+                raw_sid = (payload.sandbox_id or "").strip() if payload.sandbox_id else ""
+                if raw_sid:
+                    self._require_sandbox(raw_sid, actor)
+                llm_ready, cfg, model_label = self._resolve_llm_mode_and_cfg()
+
+            if not question or not llm_ready:
+                res = self.assistant_chat(payload, actor)
+                for trace in res.get("tool_trace") or ():
+                    yield _format_sse_event("tool", dict(trace))
+                for ch in _iter_text_chunks(str(res.get("reply") or "")):
+                    yield _format_sse_event("delta", {"text": ch})
+                yield _format_sse_event("done", res)
+                return
+
+            for ev_name, ev_data in self._iter_llm_sandbox_assistant_events(
+                question,
+                payload,
+                actor,
+                initial_sid=raw_sid or None,
+                cfg=cfg,
+                model_label=model_label or "deepseek-flash",
+                emit_delta=True,
+                customer_surface=customer_surface,
+            ):
+                yield _format_sse_event(ev_name, ev_data)
+        except Exception as exc:
+            err_code = getattr(exc, "code", None) or "ASSISTANT_ERROR"
+            msg = (
+                translate_customer_error(
+                    err_code, str(exc), display=self._merged_display()
+                )
+                if customer_surface
+                else str(exc)
+            )
+            yield _format_sse_event("error", {"ok": False, "error_code": err_code, "message": msg})
 
     def assistant_chat(
         self,
@@ -4564,21 +4820,21 @@ class ConsoleService:
             "rls_scope": sorted(actor.clearance_tags),
         }
 
-    # -- M1 Read-Only Code-First Ontology Advisor --------------------------
+    # -- Business-Expert Live Modeling Assistant ---------------------------
     @staticmethod
-    def _build_m1_expert_tools() -> list[dict[str, Any]]:
-        return [
+    def _build_m1_expert_tools(*, allow_live_edit: bool = True) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = [
             {
                 "type": "function",
                 "function": {
                     "name": "inspect_m1_blueprint",
-                    "description": "只读检查当前 M1 本体模型的实体类型、字段、关系外键、状态机、治理动作与硬红线不变量。",
+                    "description": "查看当前业务模型的实体、字段、关联关系、状态流转与业务规则。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "object_type": {
                                 "type": "string",
-                                "description": "可选：仅查看指定实体类型的详细字段、关系与状态机。",
+                                "description": "可选：仅查看指定实体的详细字段、关联与流转规则。",
                             }
                         },
                     },
@@ -4588,7 +4844,7 @@ class ConsoleService:
                 "type": "function",
                 "function": {
                     "name": "run_static_check",
-                    "description": "执行确定性静态健康体检（继承无环、子类 LSP 单调性、外键完整性、状态机 BFS 终态可达性、动作与角色绑定）。",
+                    "description": "对当前业务模型执行完整健康体检，核对结构完整性与状态流转闭环。",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -4598,6 +4854,120 @@ class ConsoleService:
                 },
             },
         ]
+        if allow_live_edit:
+            tools.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "add_entity_field",
+                            "description": "在线给指定业务实体新增属性字段并立即生效（自动赋默认值并生成字段设置动作，随时可撤销）。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "object_type": {"type": "string", "description": "实体名称"},
+                                    "label_zh": {"type": "string", "description": "业务中文名称（必填）"},
+                                    "field_name": {"type": "string", "description": "可选英文标识；留空将自动生成"},
+                                    "field_type": {
+                                        "type": "string",
+                                        "enum": ["str", "int", "float", "bool"],
+                                        "description": "字段数据类型，默认 str",
+                                    },
+                                    "default": {"description": "历史记录兼容默认值"},
+                                    "non_negative": {"type": "boolean", "description": "数值字段是否禁止为负"},
+                                    "masked_allowed_roles": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": "可选：仅允许查看明文的岗位角色列表",
+                                    },
+                                },
+                                "required": ["object_type", "label_zh"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "add_entity_type",
+                            "description": "在线新增一种业务实体（支持字段列表与可选状态流转配置）。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string", "description": "实体类名（大驼峰，如 DispatchNote）"},
+                                    "label_zh": {"type": "string", "description": "实体业务中文名"},
+                                    "primary_key": {"type": "string", "description": "主键字段名，默认 id"},
+                                    "extends": {"type": "string", "description": "可选：继承自已有实体类名"},
+                                    "fields": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "name": {"type": "string"},
+                                                "label_zh": {"type": "string"},
+                                                "field_type": {"type": "string", "enum": ["str", "int", "float", "bool"]},
+                                                "default": {},
+                                            },
+                                            "required": ["name", "label_zh"],
+                                        },
+                                    },
+                                    "initial_statuses": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "transitions": {"type": "object"},
+                                },
+                                "required": ["name", "label_zh"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "add_entity_link",
+                            "description": "在线为实体新增指向另一类实体的关联关系字段并立即生效。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "object_type": {"type": "string", "description": "源实体类名"},
+                                    "target_object_type": {"type": "string", "description": "目标实体类名"},
+                                    "label_zh": {"type": "string", "description": "关联关系的中文名称"},
+                                    "field_name": {"type": "string", "description": "可选英文字段标识"},
+                                    "multiple": {"type": "boolean", "description": "是否允许一对多引用"},
+                                },
+                                "required": ["object_type", "target_object_type", "label_zh"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "set_field_masking",
+                            "description": "为指定实体的敏感字段设置脱敏查看白名单角色。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "object_type": {"type": "string"},
+                                    "field_name": {"type": "string"},
+                                    "allowed_roles": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "required": ["object_type", "field_name", "allowed_roles"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "undo_last_model_change",
+                            "description": "撤销最近一次在线模型扩展变更并恢复先前结构。",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    },
+                ]
+            )
+        return tools
 
     def _build_m1_expert_system_prompt(self, actor: Actor) -> str:
         spec = self.runtime.spec
@@ -4624,23 +4994,33 @@ class ConsoleService:
                     {
                         "name": a["name"],
                         "display_label": act_labels.get(a["name"]) or a["name"],
-                        "implementation_kind": spec.actions[a["name"]].implementation_kind,
                     }
                     for a in behavior["actions"]
                 ],
-                "invariants": sorted(
+                "rules": sorted(
                     set(spec.invariants.keys()) | set(spec.transition_invariants.keys())
                 ),
             },
             ensure_ascii=False,
         )
+        live_cap = (
+            "当前已开启在线建模写权限：当用户要求添加字段、新建业务实体、建立关联、"
+            "设置脱敏可见范围或撤销上一步修改时，请直接调用对应建模工具使其立即生效，"
+            "随后用通俗业务中文向用户汇报结果（新增了什么、已有记录默认如何兼容、可直接去业务端填写，以及随时可撤销）。"
+            if self.allow_live_builder_edit
+            else "当前为只读咨询模式：请仅调用模型查看与健康体检工具，基于真实模型内容回答业务专家的问题。"
+        )
         return (
-            "你是 OpenOntology M1 本体架构顾问（Code-First 原生 Python 建模与扩展副驾）。\n"
+            "你是面向业务专家的 AI 业务建模助手，全程使用简洁、自然、接地气的中文业务语言交流。\n"
             "严格遵循以下原则：\n"
-            "1. **代码优先与 Git PR 治理**：你只读取当前 M1 蓝图并执行确定性静态体检，绝不在运行态热改模型；所有客户扩展均以原生 Python 代码提交 Git PR + CI 验证。\n"
-            "2. **单调只增不破扩展规范**：为客户起草扩展代码时，优先展示基于 `OverlayBuilder` / `@spec.edit_function` + `declare_action` / `@spec.invariant` 的简洁 Python 代码片段，新增客户字段统一使用 `x_` 前缀，禁止删除或弱化标准基座字段、不变量与状态机约束。\n"
-            "3. **基于事实回答**：回答实体、关系、动作、红线与状态机问题前，可调用 `inspect_m1_blueprint` 或 `run_static_check` 获取精确模型事实。\n\n"
-            f"当前 M1 模型摘要：\n{summary_json}"
+            "1. **直接说人话**：正常答复控制在 2～4 句（需要罗列时使用精简要点），先给结论。"
+            "除非用户明确追问实现代码，严禁使用研发术语或输出大段代码和校验编码。\n"
+            f"2. **行动导向建模**：{live_cap}\n"
+            "3. **复杂规则坦诚协作**：遇到需要复杂跨对象公式（如阶梯返利、多级分摊、定制审批计算）的诉求时，"
+            "温和说明该类规则需交由研发同学实现，并主动协助业务专家梳理清晰的需求描述（涉及哪类业务对象、触发时机、计算口径），"
+            "严禁杜撰不存在的代码写法。\n"
+            "4. **以模型事实为准**：解释实体、字段、关联、业务动作和校验规则前，可调用查看或体检工具核对最新状态。\n\n"
+            f"当前模型概要：\n{summary_json}"
         )
 
     def _execute_m1_expert_tool(
@@ -4650,6 +5030,7 @@ class ConsoleService:
         actor: Actor,
         tool_trace: list[dict[str, Any]],
         static_report_holder: list[dict[str, Any] | None],
+        applied_changes: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if tool_name == "run_static_check":
             report = self.run_static_check(
@@ -4661,9 +5042,9 @@ class ConsoleService:
                 {
                     "tool": "run_static_check",
                     "summary": (
-                        f"静态体检通过（{report['summary']['passed_checks']}/{report['summary']['total_checks']} 项）"
+                        f"模型健康体检通过（{report['summary']['passed_checks']}/{report['summary']['total_checks']} 项）"
                         if verdict == "HEALTHY"
-                        else f"静态体检发现异常（{report['summary']['failed_checks']} 项）"
+                        else f"体检发现 {report['summary']['failed_checks']} 项结构异常"
                     ),
                     "ok": True,
                 }
@@ -4681,9 +5062,9 @@ class ConsoleService:
                 {
                     "tool": "inspect_m1_blueprint",
                     "summary": (
-                        f"检查实体 {ot_filter}"
+                        f"查看「{ots[0]['display_label'] if ots else ot_filter}」结构"
                         if ot_filter
-                        else f"检查模型契约（{bp_dict['summary']['object_type_count']} 类 · {bp_dict['summary']['action_count']} 动作）"
+                        else f"核对模型结构（{bp_dict['summary']['object_type_count']} 类实体 · {bp_dict['summary']['action_count']} 项动作）"
                     ),
                     "ok": True,
                 }
@@ -4718,10 +5099,80 @@ class ConsoleService:
                 ],
             }
 
-        tool_trace.append({"tool": tool_name, "summary": f"未知只读工具 {tool_name}", "ok": False})
+        write_op_map = {
+            "add_entity_field": "add_field",
+            "add_entity_type": "add_object_type",
+            "add_entity_link": "add_link",
+            "set_field_masking": "set_field_masking",
+        }
+        if tool_name in write_op_map or tool_name == "undo_last_model_change":
+            if not self.allow_live_builder_edit:
+                tool_trace.append(
+                    {
+                        "tool": tool_name,
+                        "summary": "当前已关闭在线建模写权限",
+                        "ok": False,
+                    }
+                )
+                return {
+                    "ok": False,
+                    "error_code": BUILDER_LIVE_EDIT_DISABLED,
+                    "error": "当前环境已关闭在线建模写权限（只读模式）。",
+                }
+            try:
+                if tool_name == "undo_last_model_change":
+                    undone = self.builder_workspace.undo()
+                    if undone is None:
+                        tool_trace.append(
+                            {"tool": tool_name, "summary": "暂无可撤销的扩展记录", "ok": True}
+                        )
+                        return {"ok": True, "undone": None, "op_count": 0}
+                    if applied_changes is not None:
+                        applied_changes.append({"op": "undo", "summary": f"已撤销：{undone.get('summary')}", **undone})
+                    tool_trace.append(
+                        {
+                            "tool": tool_name,
+                            "summary": f"已撤销：{undone.get('summary') or '上一步修改'}",
+                            "ok": True,
+                        }
+                    )
+                    return {
+                        "ok": True,
+                        "undone": undone,
+                        **self.builder_workspace.get_state(),
+                    }
+
+                op_payload = {"op": write_op_map[tool_name], **dict(raw_args)}
+                record = self.builder_workspace.apply_op(op_payload)
+                if applied_changes is not None:
+                    applied_changes.append(record)
+                tool_trace.append(
+                    {
+                        "tool": tool_name,
+                        "summary": str(record.get("summary") or f"已生效 {tool_name}"),
+                        "ok": True,
+                    }
+                )
+                return {
+                    "ok": True,
+                    "applied": record,
+                    **self.builder_workspace.get_state(),
+                }
+            except OpenOntologyError as exc:
+                err_code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+                tool_trace.append(
+                    {
+                        "tool": tool_name,
+                        "summary": f"校验未通过：{str(exc)[:60]}",
+                        "ok": False,
+                    }
+                )
+                return {"ok": False, "error_code": err_code, "error": str(exc)}
+
+        tool_trace.append({"tool": tool_name, "summary": f"未识别工具 {tool_name}", "ok": False})
         return {"ok": False, "error_code": "UNKNOWN_TOOL", "error": f"unsupported tool {tool_name!r}"}
 
-    def _run_m1_ontology_expert(
+    def _iter_m1_ontology_expert_events(
         self,
         question: str,
         payload: _M1ExpertChatPayload,
@@ -4729,12 +5180,13 @@ class ConsoleService:
         *,
         cfg: _LlmEndpointConfig | None,
         model_label: str,
-    ) -> dict[str, Any]:
-        """Run bounded read-only OpenAI tool-calling loop for Code-First M1 architecture advice."""
+        emit_delta: bool = True,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Run bounded OpenAI tool-calling loop for business-friendly modeling & streaming."""
         with self._lock:
             sys_prompt = self._build_m1_expert_system_prompt(actor)
+            tools = self._build_m1_expert_tools(allow_live_edit=self.allow_live_builder_edit)
 
-        tools = self._build_m1_expert_tools()
         history = self._sanitize_llm_history(payload.history)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
@@ -4742,20 +5194,42 @@ class ConsoleService:
             {"role": "user", "content": question},
         ]
 
-        def _invoke(body: Mapping[str, Any]) -> Mapping[str, Any]:
-            if self.assistant_llm_client is not None:
-                return self.assistant_llm_client(dict(body))
-            assert cfg is not None
-            return _default_openai_compatible_chat(cfg, body, timeout_s=25.0)
-
         tool_trace: list[dict[str, Any]] = []
+        applied_changes: list[dict[str, Any]] = []
         static_report_holder: list[dict[str, Any] | None] = [None]
         final_reply = ""
         llm_error_note = ""
+        streamed_text = False
+
+        def _invoke_once(body: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+            if self.assistant_llm_client is not None:
+                resp = self.assistant_llm_client(dict(body))
+                choices = resp.get("choices") if isinstance(resp, Mapping) else None
+                if not isinstance(choices, list) or not choices:
+                    raise RuntimeError("LLM returned empty choices")
+                msg = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+                if not isinstance(msg, Mapping):
+                    raise RuntimeError("LLM returned invalid message")
+                raw_tcs = msg.get("tool_calls") or []
+                content_str = str(msg.get("content") or "")
+                if not raw_tcs and content_str.strip() and emit_delta:
+                    for ch in _iter_text_chunks(content_str.strip()):
+                        yield ("delta", ch)
+                yield ("message", msg)
+                return
+
+            assert cfg is not None
+            for ev in _default_openai_compatible_chat_stream(cfg, body, timeout_s=45.0):
+                if ev["type"] == "delta":
+                    if emit_delta and ev.get("text"):
+                        yield ("delta", str(ev["text"]))
+                elif ev["type"] == "message":
+                    yield ("message", ev["message"])
 
         try:
             for _ in range(4):
-                resp = _invoke(
+                msg: Mapping[str, Any] = {}
+                for kind, item in _invoke_once(
                     {
                         "model": model_label,
                         "messages": messages,
@@ -4763,13 +5237,12 @@ class ConsoleService:
                         "tool_choice": "auto",
                         "temperature": 0.1,
                     }
-                )
-                choices = resp.get("choices") if isinstance(resp, Mapping) else None
-                if not isinstance(choices, list) or not choices:
-                    raise RuntimeError("LLM returned empty choices")
-                msg = choices[0].get("message") if isinstance(choices[0], Mapping) else None
-                if not isinstance(msg, Mapping):
-                    raise RuntimeError("LLM returned invalid message")
+                ):
+                    if kind == "delta":
+                        streamed_text = True
+                        yield ("delta", {"text": item})
+                    elif kind == "message":
+                        msg = item
                 raw_tool_calls = msg.get("tool_calls") or []
                 if not raw_tool_calls:
                     final_reply = str(msg.get("content") or "").strip()
@@ -4802,7 +5275,10 @@ class ConsoleService:
                         actor,
                         tool_trace,
                         static_report_holder,
+                        applied_changes,
                     )
+                    if tool_trace:
+                        yield ("tool", dict(tool_trace[-1]))
                     messages.append(
                         {
                             "role": "tool",
@@ -4811,17 +5287,48 @@ class ConsoleService:
                         }
                     )
         except Exception as exc:
-            llm_error_note = f"M1 模型顾问调用异常：{exc}"
+            llm_error_note = f"业务建模助手调用异常：{exc}"
 
-        return {
+        reply_out = llm_error_note or final_reply or "已完成当前业务模型的检查与处理。"
+        if emit_delta and not streamed_text and reply_out:
+            for ch in _iter_text_chunks(reply_out):
+                yield ("delta", {"text": ch})
+
+        done_payload = {
             "ok": True,
-            "reply": llm_error_note or final_reply or "已完成当前 M1 本体蓝图只读检查。",
+            "reply": reply_out,
             "assistant_mode": "llm_sandbox",
             "assistant_model": model_label,
             "tool_trace": tool_trace,
             "static_report": static_report_holder[0],
+            "applied_changes": applied_changes,
+            "model_mutated": bool(applied_changes),
             "cards": [],
         }
+        yield ("done", done_payload)
+
+    def _run_m1_ontology_expert(
+        self,
+        question: str,
+        payload: _M1ExpertChatPayload,
+        actor: Actor,
+        *,
+        cfg: _LlmEndpointConfig | None,
+        model_label: str,
+    ) -> dict[str, Any]:
+        """Run bounded OpenAI tool-calling loop by draining the shared SSE event stream."""
+        done_result: dict[str, Any] = {}
+        for ev_name, ev_data in self._iter_m1_ontology_expert_events(
+            question,
+            payload,
+            actor,
+            cfg=cfg,
+            model_label=model_label,
+            emit_delta=False,
+        ):
+            if ev_name == "done":
+                done_result = ev_data
+        return done_result
 
     def m1_expert_chat(
         self,
@@ -4834,11 +5341,13 @@ class ConsoleService:
             if not question:
                 return {
                     "ok": True,
-                    "reply": "请提问当前模型的实体关系、状态机、红线不变量，或描述您希望编写的原生 Python 扩展代码需求。",
+                    "reply": "您好！直接告诉我您想增加的业务字段、关联关系、新建业务对象或规则疑问即可，我来帮您安排妥当。",
                     "assistant_mode": "llm_sandbox" if llm_ready else "offline_fallback",
                     "assistant_model": model_label,
                     "tool_trace": [],
                     "static_report": None,
+                    "applied_changes": [],
+                    "model_mutated": False,
                     "cards": [],
                 }
             if not llm_ready:
@@ -4847,21 +5356,23 @@ class ConsoleService:
                 return {
                     "ok": True,
                     "reply": (
-                        f"当前处于离线模式（未配置 DEEPSEEK_API_KEY）。已为您完成只读静态体检："
-                        f"{summary['passed_checks']}/{summary['total_checks']} 项通过，"
-                        f"共 {summary['total_classes']} 类实体、{summary['total_actions']} 项动作、{summary['total_invariants']} 条红线不变量。"
-                        "如需扩展本体，请在仓库中编写原生 Python OverlayBuilder / @spec.edit_function 并提交 Git PR。"
+                        f"当前处于离线协助模式。已完成模型健康检查："
+                        f"{summary['passed_checks']}/{summary['total_checks']} 项全部正常，"
+                        f"共包含 {summary['total_classes']} 类业务对象、{summary['total_actions']} 项动作与 {summary['total_invariants']} 条核心规则。"
+                        "您也可以直接在页面右侧实体详情中点击「+ 添加字段」完成在线扩展。"
                     ),
                     "assistant_mode": "offline_fallback",
                     "assistant_model": None,
                     "tool_trace": [
                         {
                             "tool": "run_static_check",
-                            "summary": f"离线静态体检（{summary['passed_checks']}/{summary['total_checks']} 项通过）",
+                            "summary": f"离线模型体检（{summary['passed_checks']}/{summary['total_checks']} 项通过）",
                             "ok": True,
                         }
                     ],
                     "static_report": report,
+                    "applied_changes": [],
+                    "model_mutated": False,
                     "cards": [],
                 }
 
@@ -4872,6 +5383,39 @@ class ConsoleService:
             cfg=cfg,
             model_label=model_label or "deepseek-flash",
         )
+
+    def stream_m1_expert_chat(
+        self,
+        payload: _M1ExpertChatPayload,
+        actor: Actor,
+    ) -> Iterator[str]:
+        """Stream ``/api/builder/expert/stream`` Server-Sent Events cleanly."""
+        try:
+            with self._lock:
+                question = (payload.message or "").strip()
+                llm_ready, cfg, model_label = self._resolve_llm_mode_and_cfg()
+
+            if not question or not llm_ready:
+                res = self.m1_expert_chat(payload, actor)
+                for trace in res.get("tool_trace") or ():
+                    yield _format_sse_event("tool", dict(trace))
+                for ch in _iter_text_chunks(str(res.get("reply") or "")):
+                    yield _format_sse_event("delta", {"text": ch})
+                yield _format_sse_event("done", res)
+                return
+
+            for ev_name, ev_data in self._iter_m1_ontology_expert_events(
+                question,
+                payload,
+                actor,
+                cfg=cfg,
+                model_label=model_label or "deepseek-flash",
+                emit_delta=True,
+            ):
+                yield _format_sse_event(ev_name, ev_data)
+        except Exception as exc:
+            err_code = getattr(exc, "code", None) or "EXPERT_ERROR"
+            yield _format_sse_event("error", {"ok": False, "error_code": err_code, "message": str(exc)})
 
 
 def _status_for_error(exc: Exception) -> int:
@@ -5217,9 +5761,43 @@ def create_console_app(
     ) -> dict[str, Any]:
         return service.m1_expert_chat(payload, _actor_from_request(req))
 
+    @app.post("/api/builder/expert/stream")
+    @app.post("/api/blueprint/expert/stream")
+    def api_builder_expert_stream(
+        payload: _M1ExpertChatPayload,
+        req: Request,
+    ) -> StreamingResponse:
+        actor = _actor_from_request(req)
+        return StreamingResponse(
+            service.stream_m1_expert_chat(payload, actor),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.post("/api/assistant/chat")
     def api_assistant_chat(payload: _AssistantPayload, req: Request) -> dict[str, Any]:
         return service.assistant_chat(payload, _actor_from_request(req))
+
+    @app.post("/api/assistant/chat/stream")
+    def api_assistant_chat_stream(
+        payload: _AssistantPayload,
+        req: Request,
+    ) -> StreamingResponse:
+        actor = _actor_from_request(req)
+        customer_surface = is_customer_app_request(
+            req.url.path,
+            req.headers,
+            enabled_surfaces=service.enabled_surfaces,
+        )
+        return StreamingResponse(
+            service.stream_assistant_chat(
+                payload,
+                actor,
+                customer_surface=customer_surface,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/{full_path:path}")
     def spa_fallback(full_path: str) -> Any:

@@ -697,6 +697,7 @@ _FORBIDDEN_IN_RUNTIME_MODULES: frozenset[str] = frozenset(
         "sql_shell",
         "overlay",
         "blueprint",
+        "builder_workspace",
         "psycopg",
         "psycopg2",
     }
@@ -868,6 +869,7 @@ def test_gate6_runtime_oblivious_to_design_time() -> None:
             "sql_shell",
             "overlay",
             "blueprint",
+            "builder_workspace",
         ]
     )
     probe_code = (

@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Cpu,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -11,6 +12,7 @@ import {
 import type {
   AssistantToolTraceItem,
   BlueprintStaticCheckResponse,
+  BuilderOverlayAppliedOp,
   ConsoleMeta,
 } from '../../../api/client';
 import { consoleApi } from '../../../api/client';
@@ -19,34 +21,39 @@ interface ExpertChatMessage {
   id: string;
   sender: 'user' | 'assistant';
   text: string;
+  streaming?: boolean;
   toolTrace?: AssistantToolTraceItem[];
   staticReport?: BlueprintStaticCheckResponse | null;
+  appliedChanges?: BuilderOverlayAppliedOp[];
 }
 
 interface OntologyExpertDrawerProps {
   open: boolean;
   meta: ConsoleMeta;
   onClose: () => void;
+  onModelMutated?: () => void;
 }
 
 const EXPERT_QUICK_PROMPTS = [
-  '执行静态健康体检并汇报全部状态机与外键绑定情况',
-  '如何用原生 Python OverlayBuilder 为现有实体增加 x_tier 字段与自定义不变量？',
-  '列出当前模型的受控治理动作与硬红线不变量',
+  '为当前模型做一次全面健康体检并通俗说明结果',
+  '总结当前有哪些业务实体以及它们之间的关联',
+  '列出当前模型的重要操作与核心业务规则',
 ];
 
 export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
   open,
   meta,
   onClose,
+  onModelMutated,
 }) => {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [undoBusy, setUndoBusy] = useState(false);
   const [messages, setMessages] = useState<ExpertChatMessage[]>([
     {
       id: 'welcome-m1',
       sender: 'assistant',
-      text: '您好，我是 M1 本体架构顾问（Code-First 副驾）。我可以只读解读当前模型实体、关系外键、状态机与红线不变量，执行确定性静态健康体检，并为您起草符合单调扩展规范的原生 Python 扩展代码片段供 Git PR 审核。',
+      text: '您好！直接告诉我您想在业务模型中补充哪些内容（例如给某类对象增加字段、建立业务关联或设置敏感字段脱敏），或者询问某条业务规则的含义，我可以直接帮您在线安排并实时生效。',
     },
   ]);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
@@ -71,8 +78,45 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
 
   const isLlmMode = meta.assistant_mode === 'llm_sandbox';
   const modeBadgeLabel = isLlmMode
-    ? `Code-First 顾问 · ${meta.assistant_model || 'deepseek-flash'}`
-    : '离线只读模式';
+    ? `智能建模助手 · ${meta.assistant_model || 'deepseek-flash'}`
+    : '离线体检模式';
+
+  const patchAssistantMsg = (
+    targetId: string,
+    updater: (cur: ExpertChatMessage) => ExpertChatMessage
+  ) => {
+    setMessages((prev) => prev.map((m) => (m.id === targetId ? updater(m) : m)));
+  };
+
+  const handleInlineUndo = async () => {
+    if (undoBusy) return;
+    setUndoBusy(true);
+    try {
+      const res = await consoleApi.undoBuilderOverlay();
+      onModelMutated?.();
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m1undo-${Date.now()}`,
+          sender: 'assistant',
+          text: res.undone?.summary
+            ? `已撤销上一步修改：${res.undone.summary}。模型已恢复先前状态。`
+            : '已撤销最近一次在线扩展修改。',
+        },
+      ]);
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m1undoerr-${Date.now()}`,
+          sender: 'assistant',
+          text: err instanceof Error ? err.message : '撤销失败，请稍后重试',
+        },
+      ]);
+    } finally {
+      setUndoBusy(false);
+    }
+  };
 
   const sendPrompt = async (textToSend: string) => {
     const trimmed = textToSend.trim();
@@ -81,37 +125,79 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
       .filter((m) => m.id !== 'welcome-m1' && m.text.trim().length > 0)
       .slice(-8)
       .map((m) => ({ role: m.sender, content: m.text }));
+    const now = Date.now();
     const userMsg: ExpertChatMessage = {
-      id: `m1u-${Date.now()}`,
+      id: `m1u-${now}`,
       sender: 'user',
       text: trimmed,
     };
-    setMessages((prev) => [...prev, userMsg]);
+    const assistantMsgId = `m1a-${now}`;
+    const placeholderMsg: ExpertChatMessage = {
+      id: assistantMsgId,
+      sender: 'assistant',
+      text: '',
+      streaming: true,
+      toolTrace: [],
+      appliedChanges: [],
+    };
+    setMessages((prev) => [...prev, userMsg, placeholderMsg]);
     setInput('');
     setBusy(true);
+
     try {
-      const res = await consoleApi.blueprintExpertChat(trimmed, {
-        history: historyTurns,
-      });
-      setMessages((prev) => [
-        ...prev,
+      let receivedDone = false;
+      await consoleApi.streamBlueprintExpertChat(
+        trimmed,
+        { history: historyTurns },
         {
-          id: `m1a-${Date.now()}`,
-          sender: 'assistant',
-          text: res.reply,
-          toolTrace: res.tool_trace,
-          staticReport: res.static_report,
-        },
-      ]);
+          onTool: (trace) => {
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              toolTrace: [...(cur.toolTrace || []), trace],
+            }));
+          },
+          onDelta: (chunk) => {
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              text: `${cur.text}${chunk}`,
+            }));
+          },
+          onDone: (res) => {
+            receivedDone = true;
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              text: res.reply || cur.text,
+              streaming: false,
+              toolTrace: res.tool_trace?.length ? res.tool_trace : cur.toolTrace,
+              staticReport: res.static_report,
+              appliedChanges: res.applied_changes || [],
+            }));
+            if (res.model_mutated) {
+              onModelMutated?.();
+            }
+          },
+          onError: (errMsg) => {
+            receivedDone = true;
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              text: cur.text || errMsg,
+              streaming: false,
+            }));
+          },
+        }
+      );
+      if (!receivedDone) {
+        patchAssistantMsg(assistantMsgId, (cur) => ({
+          ...cur,
+          streaming: false,
+        }));
+      }
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `m1err-${Date.now()}`,
-          sender: 'assistant',
-          text: err instanceof Error ? err.message : 'M1 本体顾问服务暂时不可用',
-        },
-      ]);
+      patchAssistantMsg(assistantMsgId, (cur) => ({
+        ...cur,
+        text: err instanceof Error ? err.message : '业务建模助手服务暂时不可用',
+        streaming: false,
+      }));
     } finally {
       setBusy(false);
     }
@@ -131,7 +217,7 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">AI 本体架构顾问</h3>
+                <h3 className="text-sm font-semibold text-slate-900">AI 业务建模助手</h3>
                 <span
                   data-testid="expert-mode-badge"
                   className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
@@ -144,7 +230,7 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
                 </span>
               </div>
               <p className="mt-0.5 text-[11px] text-slate-500">
-                原生 Python 建模副驾 · 只读静态体检 · Git PR / CI 治理
+                自然语言添加字段与业务关联 · 实时生效可随时撤销
               </p>
             </div>
           </div>
@@ -162,7 +248,7 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
         <div className="border-b border-slate-100 bg-slate-50/70 px-5 py-3">
           <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-slate-500">
             <Cpu className="h-3 w-3 text-violet-600" />
-            <span>常用 M1 咨询指令</span>
+            <span>常用建模与业务询问</span>
           </div>
           <div className="flex flex-wrap gap-1.5">
             {EXPERT_QUICK_PROMPTS.map((q) => (
@@ -217,7 +303,44 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
                   </div>
                 )}
 
-                <p className="whitespace-pre-wrap">{m.text}</p>
+                <p className="whitespace-pre-wrap">
+                  {m.text || (m.streaming ? '正在思考并核对模型...' : '')}
+                  {m.streaming && (
+                    <span
+                      data-testid="expert-streaming-cursor"
+                      className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-sm bg-violet-600 align-middle"
+                    />
+                  )}
+                </p>
+
+                {m.appliedChanges && m.appliedChanges.length > 0 && (
+                  <div
+                    data-testid="expert-applied-changes"
+                    className="mt-2.5 rounded-xl border border-emerald-200 bg-emerald-50/90 p-2.5 text-[11px] text-emerald-950"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span className="inline-flex items-center gap-1 text-emerald-800">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                        已在线生效 {m.appliedChanges.length} 项变更
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="expert-inline-undo-btn"
+                        disabled={undoBusy}
+                        onClick={handleInlineUndo}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        <span>{undoBusy ? '撤销中' : '撤销'}</span>
+                      </button>
+                    </div>
+                    <ul className="mt-1.5 space-y-1 text-[11px] text-emerald-900">
+                      {m.appliedChanges.map((chg, idx) => (
+                        <li key={`${m.id}-chg-${idx}`}>+ {chg.summary || chg.op}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {/* Inline Static Health Badge */}
                 {m.staticReport && (
@@ -237,14 +360,14 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
                           <ShieldAlert className="h-3.5 w-3.5 text-rose-700" />
                         )}
                         {m.staticReport.verdict === 'HEALTHY'
-                          ? '静态体检通过 · HEALTHY'
-                          : '静态体检发现异常 · ISSUES_FOUND'}
+                          ? '模型体检全部通过 · HEALTHY'
+                          : '模型体检发现异常 · ISSUES_FOUND'}
                       </span>
                       <span className="font-mono text-[10px]">
                         {m.staticReport.summary.passed_checks}/
                         {m.staticReport.summary.total_checks} 项 ·{' '}
                         {m.staticReport.summary.fsm_live_count}/
-                        {m.staticReport.summary.fsm_checked_count} FSM
+                        {m.staticReport.summary.fsm_checked_count} 流转闭环
                       </span>
                     </div>
                   </div>
@@ -269,7 +392,7 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
               data-testid="expert-input"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="咨询本体契约、状态机，或生成原生 Python 扩展建议..."
+              placeholder="例如：帮我在某类业务对象下新增一个「备注说明」字段..."
               className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-violet-400 focus:bg-white focus:outline-none"
             />
             <button
@@ -279,7 +402,7 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
               className="inline-flex items-center gap-1 rounded-xl bg-violet-700 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-violet-800 disabled:opacity-45"
             >
               <Send className="h-3.5 w-3.5" />
-              <span>{busy ? '分析中' : '发送'}</span>
+              <span>{busy ? '处理中' : '发送'}</span>
             </button>
           </div>
         </form>

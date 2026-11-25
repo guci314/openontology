@@ -394,6 +394,7 @@ def test_playwright_three_interfaces_smoke_and_app_only_fallback() -> None:
 
             page.click('[data-testid="portal-enter-app"]')
             page.wait_for_selector('[data-testid="customer-shell"]')
+            page.wait_for_load_state("networkidle")
             assert "/app/inbox" in page.url
             assert page.locator('[data-testid="customer-shell"] a[href="/"]').count() == 0
 
@@ -401,12 +402,14 @@ def test_playwright_three_interfaces_smoke_and_app_only_fallback() -> None:
             page.wait_for_selector('[data-testid="surface-portal-page"]')
             page.click('[data-testid="portal-enter-builder"]')
             page.wait_for_selector('[data-testid="builder-shell"]')
+            page.wait_for_load_state("networkidle")
             assert "/builder/model" in page.url
             page.click('[data-testid="builder-portal-home-link"]')
             page.wait_for_selector('[data-testid="surface-portal-page"]')
 
             page.click('[data-testid="portal-enter-fde"]')
             page.wait_for_selector('[data-testid="fde-shell"]')
+            page.wait_for_load_state("networkidle")
             assert "/fde/org" in page.url
             page.click('[data-testid="fde-portal-home-link"]')
             page.wait_for_selector('[data-testid="surface-portal-page"]')
@@ -414,6 +417,7 @@ def test_playwright_three_interfaces_smoke_and_app_only_fallback() -> None:
             page.goto(f"{handle.base_url}/legacy", wait_until="networkidle")
             page.wait_for_selector('[data-testid="enterprise-kpi-bar"]')
             page.wait_for_selector('[data-testid="nav-blueprint"]')
+            page.wait_for_load_state("networkidle")
 
             assert console_errors == []
             assert page_errors == []

@@ -8,6 +8,7 @@ interface AssistantMessage {
   id: string;
   sender: 'user' | 'assistant';
   text: string;
+  streaming?: boolean;
   highlights?: Array<{ label: string; value: string }>;
   cards?: AssistantCard[];
   toolTrace?: AssistantToolTraceItem[];
@@ -85,6 +86,13 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
     ? `DeepSeek 沙盘代理 · ${meta.assistant_model || 'deepseek-flash'}`
     : '离线检索模式';
 
+  const patchAssistantMsg = (
+    targetId: string,
+    updater: (cur: AssistantMessage) => AssistantMessage
+  ) => {
+    setMessages((prev) => prev.map((m) => (m.id === targetId ? updater(m) : m)));
+  };
+
   const sendQuestion = async (textToSend: string) => {
     const trimmed = textToSend.trim();
     if (!trimmed || busy) return;
@@ -92,43 +100,81 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       .filter((m) => m.id !== 'welcome' && m.text.trim().length > 0)
       .slice(-8)
       .map((m) => ({ role: m.sender, content: m.text }));
+    const now = Date.now();
     const userMsg: AssistantMessage = {
-      id: `u-${Date.now()}`,
+      id: `u-${now}`,
       sender: 'user',
       text: trimmed,
     };
-    setMessages((prev) => [...prev, userMsg]);
+    const assistantMsgId = `a-${now}`;
+    const placeholderMsg: AssistantMessage = {
+      id: assistantMsgId,
+      sender: 'assistant',
+      text: '',
+      streaming: true,
+      toolTrace: [],
+    };
+    setMessages((prev) => [...prev, userMsg, placeholderMsg]);
     setInput('');
     setBusy(true);
     try {
-      const res = await consoleApi.assistantChat(trimmed, {
-        sandbox_id: activeSandboxId,
-        history: historyTurns,
-      });
-      if (res.sandbox_id) {
-        onSandboxUpdated?.(res.sandbox_id);
+      let receivedDone = false;
+      await consoleApi.streamAssistantChat(
+        trimmed,
+        {
+          sandbox_id: activeSandboxId,
+          history: historyTurns,
+        },
+        {
+          onTool: (trace) => {
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              toolTrace: [...(cur.toolTrace || []), trace],
+            }));
+          },
+          onDelta: (chunk) => {
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              text: `${cur.text}${chunk}`,
+            }));
+          },
+          onDone: (res) => {
+            receivedDone = true;
+            if (res.sandbox_id) {
+              onSandboxUpdated?.(res.sandbox_id);
+            }
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              text: res.reply || cur.text,
+              streaming: false,
+              highlights: res.highlights,
+              cards: res.cards,
+              toolTrace: res.tool_trace?.length ? res.tool_trace : cur.toolTrace,
+              sandboxId: res.sandbox_id ?? null,
+            }));
+          },
+          onError: (errMsg) => {
+            receivedDone = true;
+            patchAssistantMsg(assistantMsgId, (cur) => ({
+              ...cur,
+              text: cur.text || errMsg,
+              streaming: false,
+            }));
+          },
+        }
+      );
+      if (!receivedDone) {
+        patchAssistantMsg(assistantMsgId, (cur) => ({
+          ...cur,
+          streaming: false,
+        }));
       }
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          sender: 'assistant',
-          text: res.reply,
-          highlights: res.highlights,
-          cards: res.cards,
-          toolTrace: res.tool_trace,
-          sandboxId: res.sandbox_id ?? null,
-        },
-      ]);
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          sender: 'assistant',
-          text: err instanceof Error ? err.message : '问答服务暂时不可用',
-        },
-      ]);
+      patchAssistantMsg(assistantMsgId, (cur) => ({
+        ...cur,
+        text: err instanceof Error ? err.message : '问答服务暂时不可用',
+        streaming: false,
+      }));
     } finally {
       setBusy(false);
     }
@@ -243,7 +289,15 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                     ))}
                   </div>
                 )}
-                <p className="whitespace-pre-wrap">{m.text}</p>
+                <p className="whitespace-pre-wrap">
+                  {m.text || (m.streaming ? '正在检索并推演...' : '')}
+                  {m.streaming && (
+                    <span
+                      data-testid="assistant-streaming-cursor"
+                      className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-sm bg-blue-600 align-middle"
+                    />
+                  )}
+                </p>
                 {m.highlights && m.highlights.length > 0 && (
                   <div className="mt-2.5 grid grid-cols-2 gap-1.5 border-t border-slate-200/80 pt-2">
                     {m.highlights.map((h) => (

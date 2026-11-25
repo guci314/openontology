@@ -2,18 +2,23 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
   Code2,
+  Copy,
   Cpu,
   Eye,
   GitFork,
   Layers,
   Lock,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
+  Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
   BlueprintResponse,
   BlueprintStaticCheckResponse,
+  BuilderOverlayState,
   ConsoleMeta,
 } from '../../api/client';
 import { consoleApi } from '../../api/client';
@@ -27,6 +32,7 @@ interface BlueprintPageProps {
   meta: ConsoleMeta;
   pack?: DomainViewPack | null;
   refreshTick?: number;
+  onModelMutated?: () => void;
 }
 
 type BottomTab = 'actions' | 'primitives' | 'invariants';
@@ -51,11 +57,22 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
   meta,
   pack,
   refreshTick = 0,
+  onModelMutated,
 }) => {
   const [blueprint, setBlueprint] = useState<BlueprintResponse | null>(null);
+  const [overlayState, setOverlayState] = useState<BuilderOverlayState | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedType, setSelectedType] = useState<string>('');
+
+  const [overlayBusy, setOverlayBusy] = useState(false);
+  const [overlayBanner, setOverlayBanner] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportedCode, setExportedCode] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const [checkResult, setCheckResult] = useState<BlueprintStaticCheckResponse | null>(null);
   const [checkLoading, setCheckLoading] = useState(false);
@@ -70,8 +87,14 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await consoleApi.getBlueprint();
+      const [res, ovRes] = await Promise.all([
+        consoleApi.getBlueprint(),
+        consoleApi.getBuilderOverlay().catch(() => null),
+      ]);
       setBlueprint(res);
+      if (ovRes) {
+        setOverlayState(ovRes);
+      }
       setSelectedType((prev) => {
         if (prev && res.object_types.some((o) => o.name === prev)) return prev;
         const preferred = pack?.preferredTypes || [];
@@ -113,6 +136,94 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
       setCheckError(err instanceof Error ? err.message : '执行静态健康体检失败');
     } finally {
       setCheckLoading(false);
+    }
+  }, []);
+
+  const handleApplyAddField = useCallback(
+    async (payload: {
+      object_type: string;
+      label_zh: string;
+      field_name?: string;
+      field_type: 'str' | 'int' | 'float' | 'bool';
+      default?: string;
+    }) => {
+      setOverlayBusy(true);
+      try {
+        const res = await consoleApi.applyBuilderOverlayOp({
+          op: 'add_field',
+          ...payload,
+        });
+        setOverlayBanner({
+          ok: true,
+          message: res.applied?.summary
+            ? `已在线生效：${res.applied.summary}`
+            : '已添加字段并实时生效',
+        });
+        await loadBlueprint();
+        onModelMutated?.();
+      } finally {
+        setOverlayBusy(false);
+      }
+    },
+    [loadBlueprint, onModelMutated]
+  );
+
+  const handleUndoOverlay = useCallback(async () => {
+    setOverlayBusy(true);
+    try {
+      const res = await consoleApi.undoBuilderOverlay();
+      setOverlayBanner({
+        ok: true,
+        message: res.undone?.summary
+          ? `已撤销：${res.undone.summary}`
+          : '当前暂无可撤销的在线扩展',
+      });
+      await loadBlueprint();
+      onModelMutated?.();
+    } catch (err) {
+      setOverlayBanner({
+        ok: false,
+        message: err instanceof Error ? err.message : '撤销失败',
+      });
+    } finally {
+      setOverlayBusy(false);
+    }
+  }, [loadBlueprint, onModelMutated]);
+
+  const handleResetOverlay = useCallback(async () => {
+    setOverlayBusy(true);
+    try {
+      await consoleApi.resetBuilderOverlay();
+      setOverlayBanner({
+        ok: true,
+        message: '已重置回模型初始基线。',
+      });
+      await loadBlueprint();
+      onModelMutated?.();
+    } catch (err) {
+      setOverlayBanner({
+        ok: false,
+        message: err instanceof Error ? err.message : '重置失败',
+      });
+    } finally {
+      setOverlayBusy(false);
+    }
+  }, [loadBlueprint, onModelMutated]);
+
+  const handleExportPython = useCallback(async () => {
+    setOverlayBusy(true);
+    setCopiedCode(false);
+    try {
+      const res = await consoleApi.exportBuilderOverlayPython();
+      setExportedCode(res.code);
+      setExportModalOpen(true);
+    } catch (err) {
+      setOverlayBanner({
+        ok: false,
+        message: err instanceof Error ? err.message : '导出 Python 代码失败',
+      });
+    } finally {
+      setOverlayBusy(false);
     }
   }, []);
 
@@ -169,9 +280,21 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
             <h1 className="text-base font-bold text-slate-900">
               M1 模型蓝图与静态契约
             </h1>
-            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
-              <Lock className="h-3 w-3 text-slate-500" />
-              只读蓝图 · 变更经由原生 Python 代码与 Git PR / CI
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ring-1 ${
+                overlayState?.allow_live_edit
+                  ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                  : 'bg-slate-100 text-slate-700 ring-slate-200'
+              }`}
+            >
+              {overlayState?.allow_live_edit ? (
+                <Sparkles className="h-3 w-3 text-emerald-600" />
+              ) : (
+                <Lock className="h-3 w-3 text-slate-500" />
+              )}
+              {overlayState?.allow_live_edit
+                ? '在线可建模 · 单调只增不破扩展'
+                : '只读蓝图 · 变更经由原生 Python 代码'}
             </span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
@@ -187,17 +310,75 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          data-testid="run-static-check-btn"
-          disabled={checkLoading}
-          onClick={() => handleRunStaticCheck(false)}
-          className="inline-flex items-center gap-2 rounded-xl bg-[#0F172A] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-60"
-        >
-          <Cpu className="h-4 w-4 text-emerald-400" />
-          <span>{checkLoading ? '静态体检运行中...' : '一键静态健康体检'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2" data-testid="builder-live-overlay-bar">
+          <span
+            data-testid="builder-overlay-op-count"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-700"
+          >
+            已扩展 {overlayState?.op_count ?? 0} 项
+          </span>
+          <button
+            type="button"
+            data-testid="builder-overlay-undo-btn"
+            disabled={overlayBusy || !overlayState?.can_undo || !overlayState?.allow_live_edit}
+            onClick={handleUndoOverlay}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-45"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>撤销上一步</span>
+          </button>
+          <button
+            type="button"
+            data-testid="builder-overlay-reset-btn"
+            disabled={overlayBusy || !overlayState?.can_undo || !overlayState?.allow_live_edit}
+            onClick={handleResetOverlay}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-45"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>重置基线</span>
+          </button>
+          <button
+            type="button"
+            data-testid="builder-export-python-btn"
+            disabled={overlayBusy}
+            onClick={handleExportPython}
+            className="inline-flex items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-800 transition hover:bg-violet-100 disabled:opacity-45"
+          >
+            <Code2 className="h-3.5 w-3.5" />
+            <span>导出 Python 代码</span>
+          </button>
+          <button
+            type="button"
+            data-testid="run-static-check-btn"
+            disabled={checkLoading}
+            onClick={() => handleRunStaticCheck(false)}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-60"
+          >
+            <Cpu className="h-4 w-4 text-emerald-400" />
+            <span>{checkLoading ? '静态体检运行中...' : '一键静态健康体检'}</span>
+          </button>
+        </div>
       </div>
+
+      {overlayBanner && (
+        <div
+          data-testid="builder-overlay-banner"
+          className={`flex items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+            overlayBanner.ok
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
+          }`}
+        >
+          <span>{overlayBanner.message}</span>
+          <button
+            type="button"
+            onClick={() => setOverlayBanner(null)}
+            className="rounded p-0.5 opacity-70 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Top 5 M1 KPI Cards */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
@@ -275,6 +456,8 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
             entity={selectedEntity}
             actions={activeBlueprint.actions}
             display={meta.display}
+            canLiveEdit={Boolean(overlayState?.allow_live_edit)}
+            onAddField={handleApplyAddField}
             onSelectActionFilter={(typeName) => {
               setSelectedType(typeName);
               setBottomTab('actions');
@@ -647,6 +830,58 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
           )}
         </div>
       </div>
+
+      {exportModalOpen && (
+        <div
+          data-testid="builder-export-python-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+        >
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  导出确定性原生 Python 扩展模块
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  可直接在仓库测试与 CI 中编译运行（builder_live_overlay.py）
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="builder-copy-python-btn"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(exportedCode);
+                      setCopiedCode(true);
+                    } catch {
+                      setCopiedCode(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>{copiedCode ? '已复制' : '复制代码'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="builder-close-python-modal"
+                  onClick={() => setExportModalOpen(false)}
+                  className="rounded-lg border border-slate-200 p-1 text-slate-500 hover:bg-slate-50"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <pre
+              data-testid="builder-export-python-code"
+              className="flex-1 overflow-auto bg-slate-900 p-4 font-mono text-[11px] leading-relaxed text-slate-100"
+            >
+              {exportedCode}
+            </pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

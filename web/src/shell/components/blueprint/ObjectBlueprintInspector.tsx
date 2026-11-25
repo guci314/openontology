@@ -1,5 +1,15 @@
-import React from 'react';
-import { Cpu, Database, KeyRound, Layers, Lock, ShieldCheck, Sparkles, Zap } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  Cpu,
+  Database,
+  KeyRound,
+  Layers,
+  Lock,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
 import type {
   BlueprintActionMeta,
   BlueprintEntityMeta,
@@ -8,10 +18,20 @@ import type {
 } from '../../../api/client';
 import { FsmDiagram } from './FsmDiagram';
 
+interface AddFieldFormPayload {
+  object_type: string;
+  label_zh: string;
+  field_name?: string;
+  field_type: 'str' | 'int' | 'float' | 'bool';
+  default?: string;
+}
+
 interface ObjectBlueprintInspectorProps {
   entity: BlueprintEntityMeta | null;
   actions: BlueprintActionMeta[];
   display?: DisplayDictionary;
+  canLiveEdit?: boolean;
+  onAddField?: (payload: AddFieldFormPayload) => Promise<void>;
   onSelectActionFilter: (entityTypeName: string) => void;
 }
 
@@ -34,8 +54,23 @@ export const ObjectBlueprintInspector: React.FC<ObjectBlueprintInspectorProps> =
   entity,
   actions,
   display,
+  canLiveEdit = false,
+  onAddField,
   onSelectActionFilter,
 }) => {
+  const [addOpen, setAddOpen] = useState(false);
+  const [labelZh, setLabelZh] = useState('');
+  const [fieldName, setFieldName] = useState('');
+  const [fieldType, setFieldType] = useState<'str' | 'int' | 'float' | 'bool'>('str');
+  const [defaultVal, setDefaultVal] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAddOpen(false);
+    setFormError(null);
+  }, [entity?.name]);
+
   if (!entity) {
     return (
       <div className="flex h-full items-center justify-center rounded-xl border border-slate-200/80 bg-white p-8 text-xs text-slate-400">
@@ -43,6 +78,36 @@ export const ObjectBlueprintInspector: React.FC<ObjectBlueprintInspectorProps> =
       </div>
     );
   }
+
+  const submitAddField = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddField || submitting) return;
+    const cleanLabel = labelZh.trim();
+    if (!cleanLabel) {
+      setFormError('请输入字段中文名称');
+      return;
+    }
+    setSubmitting(true);
+    setFormError(null);
+    try {
+      await onAddField({
+        object_type: entity.name,
+        label_zh: cleanLabel,
+        ...(fieldName.trim() ? { field_name: fieldName.trim() } : {}),
+        field_type: fieldType,
+        ...(defaultVal !== '' ? { default: defaultVal } : {}),
+      });
+      setLabelZh('');
+      setFieldName('');
+      setFieldType('str');
+      setDefaultVal('');
+      setAddOpen(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : '新增字段失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const actionByName = new Map(actions.map((a) => [a.name, a]));
 
@@ -129,20 +194,108 @@ export const ObjectBlueprintInspector: React.FC<ObjectBlueprintInspectorProps> =
 
         {/* Field Ownership Contract Table */}
         <div>
-          <div className="mb-2 flex items-center justify-between">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
               <Layers className="h-3.5 w-3.5 text-slate-600" />
               <span>字段契约清单 ({entity.fields.length})</span>
             </div>
-            <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+            <div className="flex items-center gap-2 text-[10px] text-slate-500">
               <span className="inline-flex items-center gap-0.5">
                 <Database className="h-2.5 w-2.5 text-sky-600" /> 外设同步
               </span>
               <span className="inline-flex items-center gap-0.5">
                 <Sparkles className="h-2.5 w-2.5 text-violet-600" /> 扩展字段
               </span>
+              {canLiveEdit && onAddField && (
+                <button
+                  type="button"
+                  data-testid="inspector-add-field-btn"
+                  onClick={() => {
+                    setFormError(null);
+                    setAddOpen((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-violet-300 bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-800 transition hover:bg-violet-100"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>{addOpen ? '收起表单' : '+ 添加字段'}</span>
+                </button>
+              )}
             </div>
           </div>
+
+          {addOpen && canLiveEdit && (
+            <form
+              onSubmit={submitAddField}
+              data-testid="inspector-add-field-form"
+              className="mb-3 space-y-2.5 rounded-xl border border-violet-200 bg-violet-50/50 p-3 text-xs"
+            >
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  data-testid="inspector-field-label-input"
+                  value={labelZh}
+                  onChange={(e) => setLabelZh(e.target.value)}
+                  placeholder="中文名称（例如：供应商）"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-violet-400 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  data-testid="inspector-field-name-input"
+                  value={fieldName}
+                  onChange={(e) => setFieldName(e.target.value)}
+                  placeholder="英文标识（选填，留空自动生成）"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-violet-400 focus:outline-none"
+                />
+                <select
+                  aria-label="字段数据类型"
+                  data-testid="inspector-field-type-select"
+                  value={fieldType}
+                  onChange={(e) =>
+                    setFieldType(e.target.value as 'str' | 'int' | 'float' | 'bool')
+                  }
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-violet-400 focus:outline-none"
+                >
+                  <option value="str">文本 (str)</option>
+                  <option value="int">整数 (int)</option>
+                  <option value="float">小数 (float)</option>
+                  <option value="bool">布尔开关 (bool)</option>
+                </select>
+                <input
+                  type="text"
+                  data-testid="inspector-field-default-input"
+                  value={defaultVal}
+                  onChange={(e) => setDefaultVal(e.target.value)}
+                  placeholder="兼容默认值（选填）"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-violet-400 focus:outline-none"
+                />
+              </div>
+              {formError && (
+                <div
+                  data-testid="inspector-add-field-error"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700"
+                >
+                  {formError}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddOpen(false)}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  data-testid="inspector-field-submit-btn"
+                  disabled={submitting}
+                  className="rounded-lg bg-violet-700 px-3 py-1 text-[11px] font-semibold text-white shadow-sm hover:bg-violet-800 disabled:opacity-50"
+                >
+                  {submitting ? '生效中...' : '确认添加并生效'}
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="overflow-hidden rounded-xl border border-slate-200">
             <table className="w-full text-left text-xs">

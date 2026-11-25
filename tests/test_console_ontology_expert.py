@@ -52,7 +52,8 @@ def test_1_m1_advisor_readonly_tools_static_check_and_zero_hot_mutation() -> Non
     def _mock_advisor(req: dict[str, Any]) -> dict[str, Any]:
         tool_names = [t["function"]["name"] for t in req.get("tools", ())]
         seen_tool_names.append(tool_names)
-        assert set(tool_names) == {"inspect_m1_blueprint", "run_static_check"}
+        assert {"inspect_m1_blueprint", "run_static_check"} <= set(tool_names)
+        assert "add_entity_field" in set(tool_names)
         outs = [json.loads(m["content"]) for m in req["messages"] if m.get("role") == "tool"]
         if not outs:
             return _tc("t-insp", "inspect_m1_blueprint", {"object_type": "Starship"})
@@ -62,7 +63,7 @@ def test_1_m1_advisor_readonly_tools_static_check_and_zero_hot_mutation() -> Non
             return _tc("t-chk", "run_static_check", {"force_refresh": True})
         assert outs[1]["verdict"] == "HEALTHY"
         return _text(
-            "已完成 Starship 蓝图检查与 5/5 静态体检。建议在仓库中通过 Python `OverlayBuilder` 添加 `x_tier` 字段并走 Git PR 发布。"
+            "星际战舰结构一切正常，5 项健康检查全部通过。需要新增扩展字段时直接告诉我名称就可以为您在线添加。"
         )
 
     svc = build_console_service(
@@ -76,7 +77,7 @@ def test_1_m1_advisor_readonly_tools_static_check_and_zero_hot_mutation() -> Non
 
         resp = client.post(
             "/api/blueprint/expert/chat",
-            json={"message": "检查 Starship 结构并给出增加 x_tier 字段的 Python 扩展建议"},
+            json={"message": "帮我检查星际战舰结构并做一次健康体检"},
         )
         assert resp.status_code == 200
         body = resp.json()
@@ -87,10 +88,28 @@ def test_1_m1_advisor_readonly_tools_static_check_and_zero_hot_mutation() -> Non
             "run_static_check",
         ]
         assert body["static_report"]["verdict"] == "HEALTHY"
-        assert "OverlayBuilder" in body["reply"]
+        assert body["model_mutated"] is False
 
-        # Primary runtime blueprint is strictly untouched
+        # Read-only blueprint remains untouched when only readonly tools were called
         assert client.get("/api/blueprint").json()["blueprint_fingerprint"] == fp_before
+
+        # Live edit disabled mode hides mutating tools and exposes only read-only tools
+        svc_ro = build_console_service(
+            mode="starship",
+            demo_actor_switch=True,
+            allow_live_builder_edit=False,
+        )
+        try:
+            ro_tools = [
+                t["function"]["name"]
+                for t in svc_ro._build_m1_expert_tools(
+                    allow_live_edit=svc_ro.allow_live_builder_edit
+                )
+            ]
+            assert set(ro_tools) == {"inspect_m1_blueprint", "run_static_check"}
+        finally:
+            svc_ro.close()
+            svc_ro.runtime.close()
 
         # Retired Web hot-apply JSON draft endpoints must be gone
         assert client.get("/api/blueprint/drafts/M1D-0001").status_code == 404
@@ -123,7 +142,9 @@ def test_2_m1_advisor_offline_fallback_and_fail_closed_auth() -> None:
         assert body["ok"] is True
         assert body["assistant_mode"] == "offline_fallback"
         assert body["static_report"]["verdict"] == "HEALTHY"
-        assert "Git PR" in body["reply"]
+        assert "离线协助模式" in body["reply"]
+        for tech_word in ("Git PR", "LSP", "OverlayBuilder", "TBox", "ABox"):
+            assert tech_word not in body["reply"]
     finally:
         svc.close()
         svc.runtime.close()

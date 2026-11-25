@@ -306,6 +306,7 @@ export interface BuilderShellProps {
   onConsumePendingPreset: () => void;
   onConsumePendingSandbox: () => void;
   onPromotedToPrimary: () => void;
+  onModelMutated?: () => void;
   onSwitchActor: (actorId: string) => Promise<void>;
   onOpenOntologyExpert: () => void;
   onOpenAssistant: () => void;
@@ -326,6 +327,7 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
   onConsumePendingPreset,
   onConsumePendingSandbox,
   onPromotedToPrimary,
+  onModelMutated,
   onSwitchActor,
   onOpenOntologyExpert,
   onOpenAssistant,
@@ -468,6 +470,7 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
                 meta={meta}
                 pack={pack}
                 refreshTick={refreshTick}
+                onModelMutated={onModelMutated || onPromotedToPrimary}
               />
             }
           />

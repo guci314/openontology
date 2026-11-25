@@ -529,7 +529,8 @@ def test_6_playwright_e2e_bidirectional_sandbox_drawer_sync() -> None:
             page.on(
                 "request",
                 lambda req: chat_requests.append(dict(req.post_data_json or {}))
-                if req.method == "POST" and req.url.endswith("/api/assistant/chat")
+                if req.method == "POST"
+                and req.url.endswith(("/api/assistant/chat", "/api/assistant/chat/stream"))
                 else None,
             )
 

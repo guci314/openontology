@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomy import AutonomyMode
+from .builder_workspace import BUILDER_LIVE_EDIT_DISABLED
 from .spec import ObjectNotFoundError, OpenOntologyError
 from .sql_shell import OntologySqlShell
 
@@ -744,6 +745,102 @@ def create_surfaces_router(service: Any) -> APIRouter:
                 "entry": dumped,
                 "item": dumped,
             }
+
+    # -- Phase 4 Live Builder Workspace Overlays (/api/builder/overlay/*) --
+    @router.get("/api/builder/overlay")
+    def api_builder_get_overlay(req: Request) -> dict[str, Any]:
+        _actor(req)
+        state = service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "allow_live_edit": bool(service.allow_live_builder_edit),
+            **state,
+        }
+
+    def _live_edit_disabled_response() -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "ok": False,
+                "status": "REJECTED",
+                "code": BUILDER_LIVE_EDIT_DISABLED,
+                "error_code": BUILDER_LIVE_EDIT_DISABLED,
+                "message": "当前环境已关闭在线建模写权限（只读蓝图模式）。",
+                "error": "live builder edit is disabled",
+            },
+        )
+
+    @router.post("/api/builder/overlay/ops")
+    def api_builder_apply_overlay_op(
+        payload: dict[str, Any],
+        req: Request,
+    ) -> Response:
+        actor = _actor(req)
+        if not service.allow_live_builder_edit:
+            return _live_edit_disabled_response()
+        op_record = service.builder_workspace.apply_op(payload)
+        state = service.builder_workspace.get_state()
+        blueprint = service.get_blueprint(actor)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "applied": op_record,
+                "allow_live_edit": bool(service.allow_live_builder_edit),
+                **state,
+                "blueprint_fingerprint": blueprint["blueprint_fingerprint"],
+            },
+        )
+
+    @router.post("/api/builder/overlay/undo")
+    def api_builder_undo_overlay(req: Request) -> Response:
+        actor = _actor(req)
+        if not service.allow_live_builder_edit:
+            return _live_edit_disabled_response()
+        removed = service.builder_workspace.undo()
+        state = service.builder_workspace.get_state()
+        blueprint = service.get_blueprint(actor)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "undone": removed,
+                "allow_live_edit": bool(service.allow_live_builder_edit),
+                **state,
+                "blueprint_fingerprint": blueprint["blueprint_fingerprint"],
+            },
+        )
+
+    @router.post("/api/builder/overlay/reset")
+    def api_builder_reset_overlay(req: Request) -> Response:
+        actor = _actor(req)
+        if not service.allow_live_builder_edit:
+            return _live_edit_disabled_response()
+        cleared = service.builder_workspace.reset()
+        state = service.builder_workspace.get_state()
+        blueprint = service.get_blueprint(actor)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "cleared_count": len(cleared),
+                "allow_live_edit": bool(service.allow_live_builder_edit),
+                **state,
+                "blueprint_fingerprint": blueprint["blueprint_fingerprint"],
+            },
+        )
+
+    @router.get("/api/builder/overlay/export-python")
+    def api_builder_export_python(req: Request) -> dict[str, Any]:
+        _actor(req)
+        code = service.builder_workspace.export_python_code()
+        state = service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "filename": "builder_live_overlay.py",
+            "op_count": state["op_count"],
+            "code": code,
+        }
 
     from .fde_surfaces import create_fde_router
 

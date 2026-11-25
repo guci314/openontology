@@ -2004,6 +2004,7 @@ def build_console_service(
     demo_actor_switch: bool = True,
     assistant_llm_client: Any = None,
     enable_llm_assistant: bool | None = None,
+    allow_live_builder_edit: bool = True,
 ) -> ConsoleService:
     cleaned = str(mode or "standalone").strip().lower()
     if cleaned == "standalone":
@@ -2035,6 +2036,7 @@ def build_console_service(
         svc.assistant_llm_client = assistant_llm_client
     if enable_llm_assistant is not None:
         svc.enable_llm_assistant = enable_llm_assistant
+    svc.allow_live_builder_edit = bool(allow_live_builder_edit)
     return svc
 
 
