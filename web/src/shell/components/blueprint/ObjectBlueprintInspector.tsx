@@ -184,7 +184,9 @@ export const ObjectBlueprintInspector: React.FC<ObjectBlueprintInspectorProps> =
             <span>状态机契约与合法跃迁路径</span>
           </div>
           <FsmDiagram
-            statusField={entity.status_field}
+            statusField={
+              Object.keys(entity.transitions || {}).length > 0 ? entity.status_field : null
+            }
             initialStatuses={entity.initial_statuses}
             transitions={entity.transitions}
             terminalStatuses={entity.terminal_statuses}
@@ -217,7 +219,7 @@ export const ObjectBlueprintInspector: React.FC<ObjectBlueprintInspectorProps> =
                   className="inline-flex items-center gap-1 rounded-lg border border-violet-300 bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-800 transition hover:bg-violet-100"
                 >
                   <Plus className="h-3 w-3" />
-                  <span>{addOpen ? '收起表单' : '+ 添加字段'}</span>
+                  <span>{addOpen ? '收起表单' : '添加字段'}</span>
                 </button>
               )}
             </div>

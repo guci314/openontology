@@ -76,7 +76,9 @@ def test_blueprint_enterprise_standalone_rls_and_tripartite_kinetics() -> None:
         assert summary["edit_function_count"] == 33
         assert summary["function_count"] == 3
         assert summary["invariant_count"] >= 13
-        assert summary["fsm_object_count"] >= 20
+        # 19 of 29 standalone enterprise object types declare FSM transitions;
+        # overlay.py must not fabricate __status_field__ on non-FSM extended objects.
+        assert summary["fsm_object_count"] == 19
 
         # Zero M0 instance record leak in blueprint payload
         bp_blob = json.dumps(cfo_bp, ensure_ascii=False)
@@ -94,6 +96,10 @@ def test_blueprint_enterprise_standalone_rls_and_tripartite_kinetics() -> None:
         assert "invoiced" in o2c["terminal_statuses"]
         assert "cancelled" in o2c["terminal_statuses"]
         assert "annotate_order_risk_note" in o2c["touched_by_actions"]
+        assert by_type["CrmAccount"]["status_field"] is None
+        assert by_type["CrmAccount"]["transitions"] == {}
+        assert by_type["O2cCustomerProfile"]["status_field"] is None
+        assert by_type["O2cCustomerProfile"]["transitions"] == {}
 
         wc = by_type["WorkCard"]
         wc_fields = {f["name"]: f for f in wc["fields"]}

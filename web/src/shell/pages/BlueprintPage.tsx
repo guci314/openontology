@@ -101,13 +101,12 @@ export const BlueprintPage: React.FC<BlueprintPageProps> = ({
         for (const pName of preferred) {
           const match = res.object_types.find(
             (o) =>
-              o.name === pName &&
-              (o.status_field || Object.keys(o.transitions).length > 0)
+              o.name === pName && Object.keys(o.transitions || {}).length > 0
           );
           if (match) return match.name;
         }
         const firstFsm = res.object_types.find(
-          (o) => o.status_field || Object.keys(o.transitions).length > 0
+          (o) => Object.keys(o.transitions || {}).length > 0
         );
         return firstFsm?.name || res.object_types[0]?.name || '';
       });

@@ -51,7 +51,7 @@ def _clone_object_type(
             raw_def = extra_fields[fn][1] if (extra_fields and fn in extra_fields) else cloned.model_fields[fn].default
             owned[fn] = None if raw_def is ... else raw_def
         cloned.__owned__ = owned if owned else False
-    for attr, default in (("__title__", None), ("__status_field__", "status"), ("__deletable_statuses__", None)):
+    for attr, default in (("__title__", None), ("__status_field__", None), ("__deletable_statuses__", None)):
         setattr(cloned, attr, getattr(base_cls, attr, default))
     if getattr(base_cls, "__extends_type__", None):
         cloned.__extends_type__ = getattr(base_cls, "__extends_type__")

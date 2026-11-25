@@ -1787,7 +1787,7 @@ class ConsoleService:
             1 for a in actions_out if a["implementation_kind"] == "edit_function"
         )
         fsm_object_count = sum(
-            1 for o in object_types_out if o["status_field"] or o["transitions"]
+            1 for o in object_types_out if o["transitions"]
         )
 
         return {
@@ -3992,6 +3992,8 @@ class ConsoleService:
         self,
         actor: Actor,
         active_sid: str | None,
+        *,
+        customer_surface: bool = False,
     ) -> str:
         """Build a 100% domain-agnostic system prompt purely from spec + merged display."""
         display = self._merged_display()
@@ -4094,19 +4096,37 @@ class ConsoleService:
             "object_types": entities_info,
             "allowed_actions": actions_info,
             "read_only_functions": functions_info,
+            "role_dictionary": dict(role_labels),
+            "actor_directory": {
+                aid: f"{p.display_name}（{p.title or role_labels.get(p.role, p.role)}）"
+                for aid, p in self._demo_profiles.items()
+            },
             "value_dictionary": dict(list(vocab_hints.items())[:40]),
             "sandbox_preset_examples": presets_hint,
         }
         catalog_json = json.dumps(catalog, ensure_ascii=False)
+        surface_tone = (
+            "6. **面向业务人员的纯中文人话表达**：回复正文中必须统一使用目录中的中文展示名"
+            "（对象 display_label、动作 display_label、字段 label、岗位 role_dictionary、"
+            "人员 actor_directory、状态与范围 value_dictionary），严禁在回复正文中暴露"
+            "蛇形或驼峰英文代码标识（如英文动作标识、字段英文键名、岗位英文角色名、系统账号 ID 或权限标签），"
+            "仅可保留业务编号；同时不要提及底层技术名词，始终以业务协同助手身份交流。\n\n"
+            if customer_surface
+            else "6. **全程使用中文业务名称**：回复正文中必须优先使用目录中的中文展示名"
+            "（对象 display_label、动作 display_label、字段 label、岗位 role_dictionary、"
+            "人员 actor_directory、状态与范围 value_dictionary），严禁在面向用户的摘要里"
+            "直接裸露蛇形或驼峰英文代码标识，仅可保留业务编号。\n\n"
+        )
         return (
-            "你是运行在受治理本体控制台上的 AI 数字智能管家（Pure M2 沙盘代理）。\n"
+            "你是运行在受治理智能控制台上的 AI 数字智能管家（沙盘推演与业务协同助手）。\n"
             "严格遵守以下运行规范：\n"
-            "1. 当用户请求查询记录、执行操作、改变状态或进行假设推演时，先调用 `list_objects` 查看可见对象，依据标题、呼号或属性匹配真实主键编号（严禁臆测不存在的主键或字段值）。\n"
+            "1. 当用户请求查询记录、执行操作、改变状态或进行假设推演时，先调用 `list_objects` 查看可见对象，依据标题、呼号或属性匹配真实主键编号（严禁臆测不存在的主键或字段值；相同参数的只读查询勿重复多次调用）。\n"
             "2. 所有状态变更只能通过 `run_sandbox_action` 在隔离平行沙盘中执行，绝对不会污染真实主世界；若用户未明确某个有参考示例或最小正值的参数，优先使用参数 schema 默认值或预设示例中的典型值（切忌传入越界或负值导致不必要的参数错误）。\n"
-            "3. 将自然语言描述映射为对应类型和动作 schema 中声明的精确代码值（参考 `value_dictionary` 与字段 `enum`）。\n"
-            "4. 若权限校验（`PERMISSION_DENIED`）、行级隔离（`OBJECT_NOT_FOUND`）或本体不变式/状态机护栏拒绝执行，请如实说明拦截原因，绝不编造成功结果。\n"
-            "5. 成功在沙盘推演后，用简洁清晰的中文汇报动作结果与字段前后对比，明确指出真实主世界保持零脏写，并提示用户可点击下方卡片进入平行沙盘页面核对或晋升落盘。\n\n"
-            f"当前权限作用域内的本体目录：\n{catalog_json}"
+            "3. 将自然语言描述映射为对应类型和动作声明中的精确代码值（参考 `value_dictionary` 与字段可选项）。\n"
+            "4. 若权限校验、行级隔离或业务规则护栏拒绝执行，请如实说明业务拦截原因，绝不编造成功结果。\n"
+            "5. 成功在沙盘推演后，用简洁清晰的中文汇报动作结果与前后差异对比，明确指出真实数据零改动，并提示用户可点击下方卡片查看详情或进入演练核对。\n"
+            f"{surface_tone}"
+            f"当前权限作用域内的业务目录：\n{catalog_json}"
         )
 
     def _execute_m2_assistant_tool(
@@ -4123,6 +4143,9 @@ class ConsoleService:
             obj_labels = display.get("objects") or {}
             act_labels = display.get("actions") or {}
             fn_labels = display.get("functions") or {}
+            role_labels = display.get("roles") or {}
+            status_labels = display.get("statuses") or {}
+            value_labels = display.get("values") or {}
             active_sid: str | None = sandbox_holder.get("sid")
 
             if tool_name == "list_objects":
@@ -4148,13 +4171,43 @@ class ConsoleService:
                     }
                     for it in listed["items"][:25]
                 ]
+                wq = self.work_queue_binding
                 for it in compact_items[:6]:
+                    props = it.get("properties") or {}
+                    raw_title = str(it["title"] or it["object_id"])
+                    title_zh = str(
+                        act_labels.get(raw_title)
+                        or obj_labels.get(raw_title)
+                        or status_labels.get(raw_title)
+                        or value_labels.get(raw_title)
+                        or raw_title
+                    )
+                    subtitle = f"编号 {it['object_id']}"
+                    if wq is not None and listed["object_type"] == wq.object_type and isinstance(props, Mapping):
+                        req_act = str(props.get(wq.intent_action_field) or "").strip()
+                        ass_role = str(props.get(wq.assignee_role_field) or "").strip()
+                        st_val = str(props.get(wq.status_field) or "").strip()
+                        parts: list[str] = []
+                        if req_act:
+                            parts.append(f"操作：{act_labels.get(req_act) or req_act}")
+                        if ass_role:
+                            parts.append(f"负责岗位：{role_labels.get(ass_role) or ass_role}")
+                        if st_val:
+                            parts.append(
+                                f"状态：{status_labels.get(st_val) or value_labels.get(st_val) or st_val}"
+                            )
+                        if parts:
+                            subtitle = " · ".join(parts)
+                    elif isinstance(props, Mapping) and props.get("status"):
+                        st_raw = str(props["status"])
+                        st_zh = str(status_labels.get(st_raw) or value_labels.get(st_raw) or st_raw)
+                        subtitle = f"编号 {it['object_id']} · 状态：{st_zh}"
                     discovered_objects.append(
                         {
                             "object_type": listed["object_type"],
                             "object_id": it["object_id"],
-                            "title": f"{listed['display_label']} · {it['title']}",
-                            "subtitle": f"编号 {it['object_id']}",
+                            "title": f"{listed['display_label']} · {title_zh}",
+                            "subtitle": subtitle,
                         }
                     )
                 tool_trace.append(
@@ -4348,7 +4401,11 @@ class ConsoleService:
         with self._lock:
             if initial_sid:
                 self._require_sandbox(initial_sid, actor)
-            sys_prompt = self._build_m2_llm_system_prompt(actor, initial_sid)
+            sys_prompt = self._build_m2_llm_system_prompt(
+                actor,
+                initial_sid,
+                customer_surface=customer_surface,
+            )
         tools = self._build_m2_llm_tools()
         history = self._sanitize_llm_history(payload.history)
 
@@ -4358,6 +4415,10 @@ class ConsoleService:
             {"role": "user", "content": question},
         ]
 
+        readonly_tools = frozenset(
+            {"list_objects", "get_sandbox_diff", "run_function", "get_audit_summary"}
+        )
+        readonly_tool_cache: dict[tuple[str, str], dict[str, Any]] = {}
         sandbox_holder: dict[str, Any] = {"sid": initial_sid, "last_diff": None}
         tool_trace: list[dict[str, Any]] = []
         discovered_objects: list[dict[str, Any]] = []
@@ -4440,16 +4501,36 @@ class ConsoleService:
                         except json.JSONDecodeError:
                             parsed_args = {}
 
-                    t_res = self._execute_m2_assistant_tool(
+                    cache_key = (
                         t_name,
-                        parsed_args,
-                        actor,
-                        sandbox_holder,
-                        tool_trace,
-                        discovered_objects,
+                        json.dumps(
+                            parsed_args,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            default=str,
+                        ),
                     )
-                    if tool_trace:
-                        yield ("tool", dict(tool_trace[-1]))
+                    if t_name in readonly_tools and cache_key in readonly_tool_cache:
+                        t_res = copy.deepcopy(readonly_tool_cache[cache_key])
+                    else:
+                        t_res = self._execute_m2_assistant_tool(
+                            t_name,
+                            parsed_args,
+                            actor,
+                            sandbox_holder,
+                            tool_trace,
+                            discovered_objects,
+                        )
+                        if tool_trace:
+                            yield ("tool", dict(tool_trace[-1]))
+                        if t_name == "run_sandbox_action":
+                            readonly_tool_cache.clear()
+                        elif (
+                            t_name in readonly_tools
+                            and isinstance(t_res, Mapping)
+                            and t_res.get("ok")
+                        ):
+                            readonly_tool_cache[cache_key] = copy.deepcopy(dict(t_res))
                     messages.append(
                         {
                             "role": "tool",
@@ -4515,8 +4596,14 @@ class ConsoleService:
                 {"label": "主世界脏写", "value": "0"},
             ]
         elif discovered_objects:
+            unique_obj_count = len(
+                {
+                    (str(item["object_type"]), str(item["object_id"]))
+                    for item in discovered_objects
+                }
+            )
             highlights = [
-                {"label": "已检索对象", "value": str(len(discovered_objects))},
+                {"label": "已检索对象", "value": str(unique_obj_count)},
                 {"label": "主世界脏写", "value": "0"},
             ]
 
@@ -4576,6 +4663,7 @@ class ConsoleService:
         initial_sid: str | None,
         cfg: _LlmEndpointConfig | None,
         model_label: str,
+        customer_surface: bool = False,
     ) -> dict[str, Any]:
         """Run synchronous OpenAI tool-calling loop by draining the shared SSE event stream."""
         done_result: dict[str, Any] = {}
@@ -4587,6 +4675,7 @@ class ConsoleService:
             cfg=cfg,
             model_label=model_label,
             emit_delta=False,
+            customer_surface=customer_surface,
         ):
             if ev_name == "done":
                 done_result = ev_data
@@ -4643,6 +4732,8 @@ class ConsoleService:
         self,
         payload: _AssistantPayload,
         actor: Actor,
+        *,
+        customer_surface: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             question = (payload.message or payload.question or "").strip()
@@ -4711,6 +4802,7 @@ class ConsoleService:
             initial_sid=raw_sid or None,
             cfg=cfg,
             model_label=model_label or "deepseek-flash",
+            customer_surface=customer_surface,
         )
 
     def _generic_m2_assistant(self, question: str, actor: Actor) -> dict[str, Any]:
@@ -5776,7 +5868,16 @@ def create_console_app(
 
     @app.post("/api/assistant/chat")
     def api_assistant_chat(payload: _AssistantPayload, req: Request) -> dict[str, Any]:
-        return service.assistant_chat(payload, _actor_from_request(req))
+        customer_surface = is_customer_app_request(
+            req.url.path,
+            req.headers,
+            enabled_surfaces=service.enabled_surfaces,
+        )
+        return service.assistant_chat(
+            payload,
+            _actor_from_request(req),
+            customer_surface=customer_surface,
+        )
 
     @app.post("/api/assistant/chat/stream")
     def api_assistant_chat_stream(

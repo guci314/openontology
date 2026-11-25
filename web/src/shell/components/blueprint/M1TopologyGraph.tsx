@@ -411,7 +411,7 @@ export const M1TopologyGraph: React.FC<M1TopologyGraphProps> = ({
                 meta.name.toLowerCase().includes(searchNeedle) ||
                 meta.display_label.toLowerCase().includes(searchNeedle);
               const isNeighbor = neighborSet.has(meta.name);
-              const hasFsm = Boolean(meta.status_field || Object.keys(meta.transitions).length > 0);
+              const hasFsm = Object.keys(meta.transitions || {}).length > 0;
               const hasDevices = meta.attached_devices.length > 0;
 
               const isDraftAdded = meta.draft_status === 'draft_added';

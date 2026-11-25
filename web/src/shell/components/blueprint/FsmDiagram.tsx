@@ -70,7 +70,7 @@ export const FsmDiagram: React.FC<FsmDiagramProps> = ({
     return list;
   }, [transitions]);
 
-  if (!statusField && states.length === 0) {
+  if (states.length === 0 || Object.keys(transitions || {}).length === 0) {
     return (
       <div
         data-testid="fsm-empty-state"

@@ -16,6 +16,7 @@ import type {
   ConsoleMeta,
 } from '../../../api/client';
 import { consoleApi } from '../../../api/client';
+import { LiteMarkdown } from '../LiteMarkdown';
 
 interface ExpertChatMessage {
   id: string;
@@ -303,15 +304,21 @@ export const OntologyExpertDrawer: React.FC<OntologyExpertDrawerProps> = ({
                   </div>
                 )}
 
-                <p className="whitespace-pre-wrap">
-                  {m.text || (m.streaming ? '正在思考并核对模型...' : '')}
-                  {m.streaming && (
-                    <span
-                      data-testid="expert-streaming-cursor"
-                      className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-sm bg-violet-600 align-middle"
-                    />
-                  )}
-                </p>
+                {m.sender === 'assistant' ? (
+                  <LiteMarkdown
+                    text={m.text || (m.streaming ? '正在思考并核对模型...' : '')}
+                    cursor={
+                      m.streaming ? (
+                        <span
+                          data-testid="expert-streaming-cursor"
+                          className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-sm bg-violet-600 align-middle"
+                        />
+                      ) : undefined
+                    }
+                  />
+                ) : (
+                  <p className="whitespace-pre-wrap">{m.text}</p>
+                )}
 
                 {m.appliedChanges && m.appliedChanges.length > 0 && (
                   <div

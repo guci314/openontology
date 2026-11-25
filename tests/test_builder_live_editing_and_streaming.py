@@ -122,9 +122,11 @@ def test_starship_live_builder_ops_undo_reset_and_runnable_python_export() -> No
         wc1 = client.get("/api/objects/WarpCore/WC-1").json()["item"]
         assert wc1["properties"]["x_vendor"] == "星际动力公司"
 
-        # Verify TBox and Blueprint display updated with Chinese label "供应商"
+        # Verify TBox and Blueprint display updated with Chinese label "供应商" & no fake FSM on WarpCore
         bp_now = client.get("/api/blueprint").json()
         wc_bp = next(o for o in bp_now["object_types"] if o["name"] == "WarpCore")
+        assert wc_bp["status_field"] is None
+        assert wc_bp["transitions"] == {}
         vendor_field = next(f for f in wc_bp["fields"] if f["name"] == "x_vendor")
         assert vendor_field["display_label"] == "供应商"
         assert vendor_field["ownership"] == "overlay_extension"
@@ -473,6 +475,7 @@ def test_playwright_builder_live_modeling_and_streaming_e2e() -> None:
             # Select WarpCore and add field "供应商" via inline UI form
             page.click('[data-testid="blueprint-node-WarpCore"]')
             page.wait_for_selector('[data-testid="inspector-add-field-btn"]')
+            assert page.inner_text('[data-testid="inspector-add-field-btn"]').strip() == "添加字段"
             page.click('[data-testid="inspector-add-field-btn"]')
             page.fill('[data-testid="inspector-field-label-input"]', "供应商")
             page.fill('[data-testid="inspector-field-default-input"]', "星际动力")
@@ -482,6 +485,7 @@ def test_playwright_builder_live_modeling_and_streaming_e2e() -> None:
                 "() => document.querySelector('[data-testid=\"blueprint-object-inspector\"]')?.textContent?.includes('供应商')"
             )
             assert "已扩展 1 项" in page.inner_text('[data-testid="builder-overlay-op-count"]')
+            assert page.locator('[data-testid="fsm-empty-state"]').is_visible()
 
             # Export deterministic Python code modal
             page.click('[data-testid="builder-export-python-btn"]')
@@ -527,3 +531,119 @@ def test_playwright_builder_live_modeling_and_streaming_e2e() -> None:
         handle.stop()
         svc.close()
         svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. M0 Assistant Deduplicates Identical Read-Only Tool Calls & Localizes
+# ---------------------------------------------------------------------------
+def test_m0_assistant_deduplicates_identical_readonly_tool_calls_and_localizes_prompt() -> None:
+    turn_state = {"calls": 0}
+
+    def _dup_tool_mock(req: dict[str, Any]) -> dict[str, Any]:
+        turn_state["calls"] += 1
+        outs = [m for m in req["messages"] if m.get("role") == "tool"]
+        if len(outs) == 0:
+            # First round issues two identical list_objects calls in parallel
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "list_objects",
+                                        "arguments": json.dumps({"object_type": "Starship"}),
+                                    },
+                                },
+                                {
+                                    "id": "tc-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "list_objects",
+                                        "arguments": json.dumps({"object_type": "Starship"}),
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ]
+            }
+        if turn_state["calls"] == 2:
+            # Next round repeats identical call once more before answering
+            return _tc("tc-3", "list_objects", {"object_type": "Starship"})
+        return _text_reply(
+            "### 舰队汇总\n- **Enterprise** 运行正常\n| 编号 | 状态 |\n| --- | --- |\n| SS-01 | 执勤中 |"
+        )
+
+    svc = build_console_service(
+        mode="starship",
+        demo_actor_switch=True,
+        assistant_llm_client=_dup_tool_mock,
+    )
+    try:
+        sys_prompt = svc._build_m2_llm_system_prompt(
+            svc.default_actor, None, customer_surface=True
+        )
+        assert "role_dictionary" in sys_prompt
+        assert "actor_directory" in sys_prompt
+        assert "严禁在回复正文中暴露" in sys_prompt
+
+        client = TestClient(create_console_app(svc))
+
+        # Synchronous endpoint deduplicates tool_trace & unique object highlight
+        r_sync = client.post("/api/assistant/chat", json={"message": "统计所有战舰"})
+        assert r_sync.status_code == 200
+        j_sync = r_sync.json()
+        assert len(j_sync["tool_trace"]) == 1
+        assert {"label": "已检索对象", "value": "2"} in j_sync["highlights"]
+
+        # Reset mock counter and check SSE streaming emits only 1 `event: tool`
+        turn_state["calls"] = 0
+        r_sse = client.post(
+            "/api/assistant/chat/stream",
+            headers={"X-Surface": "app"},
+            json={"message": "流式统计所有战舰"},
+        )
+        assert r_sse.status_code == 200
+        frames = _parse_sse_events(r_sse.text)
+        tool_events = [p for ev, p in frames if ev == "tool"]
+        assert len(tool_events) == 1
+        assert frames[-1][0] == "done"
+        assert len(frames[-1][1]["tool_trace"]) == 1
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+    # Also check enterprise customer WorkCard card subtitle localization (no raw snake_case action/role)
+    def _wc_mock(req: dict[str, Any]) -> dict[str, Any]:
+        outs = [m for m in req["messages"] if m.get("role") == "tool"]
+        if not outs:
+            return _tc("tc-wc", "list_objects", {"object_type": "WorkCard"})
+        return _text_reply("当前有待审协同事项等待处理。")
+
+    svc_ent = build_console_service(
+        mode="standalone",
+        demo_actor_switch=True,
+        assistant_llm_client=_wc_mock,
+    )
+    try:
+        c_ent = TestClient(create_console_app(svc_ent))
+        res_ent = c_ent.post(
+            "/api/assistant/chat",
+            headers={"X-Surface": "app", "X-Actor-Id": "act-cfo"},
+            json={"message": "有什么待办"},
+        ).json()
+        assert res_ent["cards"]
+        sub = res_ent["cards"][0]["subtitle"]
+        assert "操作：" in sub
+        assert "负责岗位：" in sub
+        assert "finance_director" not in sub
+        assert "post_journal_entry" not in sub
+    finally:
+        svc_ent.close()
+        svc_ent.runtime.close()
+

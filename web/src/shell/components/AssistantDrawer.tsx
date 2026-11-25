@@ -3,6 +3,7 @@ import { Bot, Send, Sparkles, X, ArrowUpRight, CheckCircle2, AlertCircle } from 
 import { useNavigate } from 'react-router-dom';
 import type { AssistantCard, AssistantToolTraceItem, ConsoleMeta } from '../../api/client';
 import { consoleApi } from '../../api/client';
+import { LiteMarkdown } from './LiteMarkdown';
 
 interface AssistantMessage {
   id: string;
@@ -289,15 +290,21 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                     ))}
                   </div>
                 )}
-                <p className="whitespace-pre-wrap">
-                  {m.text || (m.streaming ? '正在检索并推演...' : '')}
-                  {m.streaming && (
-                    <span
-                      data-testid="assistant-streaming-cursor"
-                      className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-sm bg-blue-600 align-middle"
-                    />
-                  )}
-                </p>
+                {m.sender === 'assistant' ? (
+                  <LiteMarkdown
+                    text={m.text || (m.streaming ? '正在检索并推演...' : '')}
+                    cursor={
+                      m.streaming ? (
+                        <span
+                          data-testid="assistant-streaming-cursor"
+                          className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-sm bg-blue-600 align-middle"
+                        />
+                      ) : undefined
+                    }
+                  />
+                ) : (
+                  <p className="whitespace-pre-wrap">{m.text}</p>
+                )}
                 {m.highlights && m.highlights.length > 0 && (
                   <div className="mt-2.5 grid grid-cols-2 gap-1.5 border-t border-slate-200/80 pt-2">
                     {m.highlights.map((h) => (
