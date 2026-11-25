@@ -552,7 +552,7 @@ def _build_sql_roi_summary(service: Any, actor: Any) -> dict[str, Any]:
             "total_visible_records": total_visible_records,
             "visible_categories": sum(1 for s in object_summaries if s["record_count"] > 0),
             "committed_count": committed_count,
-            "auto_committed_count": auto_committed or committed_count,
+            "auto_committed_count": auto_committed,
             "escalated_count": escalated_count,
             "rejected_count": rejected_count,
             "reverted_count": reverted_count,

@@ -748,7 +748,7 @@ class ConsoleService:
         self._lock = threading.RLock()
         self._sandboxes: dict[str, _SandboxSession] = {}
         self._static_check_cache: dict[str, dict[str, Any]] = {}
-        self._preview_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._preview_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
         self._demo_profiles: dict[str, DemoActorProfile] = {}
         self._demo_order: list[str] = []
@@ -2407,6 +2407,57 @@ class ConsoleService:
                 "state_fingerprint": self.runtime.state_fingerprint(),
             }
 
+    def _blocked_fields_for_actor(self, object_type: str, actor: Actor) -> set[str]:
+        """Return fields that must be redacted for ``actor`` on ``object_type``."""
+        blocked: set[str] = set(_SENSITIVE_FIELDS)
+        cls = self.runtime.spec.object_types.get(object_type)
+        if cls is not None and actor.role != "system":
+            raw_masked = getattr(cls, "__masked_fields__", None) or {}
+            for fname, allowed_roles in raw_masked.items():
+                if actor.role not in (allowed_roles or ()):
+                    blocked.add(str(fname))
+        return blocked
+
+    def _mask_diff_changes(
+        self,
+        changes: list[dict[str, Any]],
+        actor: Actor,
+    ) -> list[dict[str, Any]]:
+        """Redact _SENSITIVE_FIELDS and __masked_fields__ unauthorized for ``actor.role``."""
+        masked_out: list[dict[str, Any]] = []
+        for ch in changes:
+            item = dict(ch)
+            ot = str(item.get("object_type") or "")
+            cls = self.runtime.spec.object_types.get(ot)
+            blocked = self._blocked_fields_for_actor(ot, actor)
+            if cls is not None and item.get("object_title"):
+                title_field = getattr(cls, "__title__", None)
+                if title_field and str(title_field) in blocked:
+                    item["object_title"] = "***"
+            for snap_key in ("before", "after"):
+                snap = item.get(snap_key)
+                if isinstance(snap, Mapping):
+                    item[snap_key] = {
+                        str(k): ("***" if (str(k) in blocked and v is not None) else v)
+                        for k, v in snap.items()
+                    }
+            raw_deltas = item.get("field_deltas")
+            if isinstance(raw_deltas, list):
+                new_deltas: list[dict[str, Any]] = []
+                for delta in raw_deltas:
+                    if not isinstance(delta, Mapping):
+                        continue
+                    d_out = dict(delta)
+                    if str(d_out.get("field") or "") in blocked:
+                        if d_out.get("before") is not None:
+                            d_out["before"] = "***"
+                        if d_out.get("after") is not None:
+                            d_out["after"] = "***"
+                    new_deltas.append(d_out)
+                item["field_deltas"] = new_deltas
+            masked_out.append(item)
+        return masked_out
+
     def preview_work_queue_item(self, item_id: str, actor: Actor) -> dict[str, Any]:
         """Simulate the intended action of a work-queue item for diff preview."""
         with self._lock:
@@ -2420,7 +2471,7 @@ class ConsoleService:
                 sort_keys=True,
                 default=str,
             )
-            cache_key = (fp_key, actor.actor_id, item_id)
+            cache_key = (fp_key, actor.actor_id, actor.role, item_id)
             cached = self._preview_cache.get(cache_key)
             if cached is not None:
                 return dict(cached)
@@ -2452,6 +2503,16 @@ class ConsoleService:
                 if target_ot and target_oid
                 else ""
             )
+            target_cls = self.runtime.spec.object_types.get(target_ot) if target_ot else None
+            if target_cls is not None and actor.role != "system" and target_title:
+                title_field = getattr(target_cls, "__title__", None)
+                t_masked = getattr(target_cls, "__masked_fields__", None) or {}
+                if (
+                    title_field
+                    and title_field in t_masked
+                    and actor.role not in (t_masked[title_field] or ())
+                ):
+                    target_title = "***"
             target_label = (
                 f"{target_type_label} · {target_title or target_oid}"
                 if (target_ot or target_oid)
@@ -2465,6 +2526,9 @@ class ConsoleService:
             error_code: str | None = None
             hint_zh = ""
             target_act = self.runtime.spec.actions.get(intent_action) if intent_action else None
+            can_act_as_assignee = bool(
+                actor.role == assignee_role or actor.role in self.admin_roles
+            )
             if target_act is not None:
                 try:
                     sim = self.runtime.simulate_action(intent_action, intent_params, actor)
@@ -2482,73 +2546,92 @@ class ConsoleService:
                             display=display,
                         )
                 except (OpenOntologyError, ValidationError) as exc:
-                    error_code = getattr(exc, "code", None) or "PREVIEW_UNAVAILABLE"
+                    error_code = (
+                        getattr(exc, "code", None)
+                        or (
+                            "PERMISSION_DENIED"
+                            if isinstance(exc, PermissionDeniedError)
+                            else "PREVIEW_UNAVAILABLE"
+                        )
+                    )
                     hint_zh = translate_customer_error(
                         error_code,
                         str(exc),
                         display=display,
                     )
 
-                preview_actor = Actor(
-                    actor_id=(
-                        actor.actor_id
-                        if actor.actor_id != requester_id
-                        else f"preview-{assignee_role or actor.role}"
-                    ),
-                    role=assignee_role or actor.role,
-                    clearance_tags=set(actor.clearance_tags),
-                )
-                if not valid and preview_actor != actor:
-                    try:
-                        direct_sim = self.runtime.simulate_action(
-                            intent_action,
-                            intent_params,
-                            preview_actor,
-                        )
-                        if direct_sim.valid:
-                            valid = True
-                            error_code = None
-                            hint_zh = ""
-                            changes = _diff_summary(
-                                direct_sim.diff.to_dict(),
-                                title_resolver=self._resolve_object_title,
+                if not valid and can_act_as_assignee:
+                    preview_role = (
+                        assignee_role
+                        if (actor.role in self.admin_roles and assignee_role)
+                        else actor.role
+                    )
+                    preview_actor = Actor(
+                        actor_id=(
+                            actor.actor_id
+                            if actor.actor_id != requester_id
+                            else f"preview-{preview_role}"
+                        ),
+                        role=preview_role,
+                        clearance_tags=set(actor.clearance_tags),
+                    )
+                    if preview_actor != actor:
+                        try:
+                            direct_sim = self.runtime.simulate_action(
+                                intent_action,
+                                intent_params,
+                                preview_actor,
                             )
-                    except (OpenOntologyError, ValidationError):
-                        pass
+                            if direct_sim.valid:
+                                valid = True
+                                error_code = None
+                                hint_zh = ""
+                                changes = _diff_summary(
+                                    direct_sim.diff.to_dict(),
+                                    title_resolver=self._resolve_object_title,
+                                )
+                        except (OpenOntologyError, ValidationError):
+                            pass
 
-                if not valid and not target_act.affects_source and wb.accept_op:
-                    fork_rt = self.runtime.fork()
-                    try:
-                        fork_params: dict[str, Any] = {
-                            wb.id_param: item_id,
-                            wb.note_param: "预演",
-                        }
-                        if wb.settled_run_param:
-                            fork_params[wb.settled_run_param] = "PREVIEW"
-                        fork_rt.submit_action(
-                            f"PRV-{uuid.uuid4().hex[:10]}",
-                            wb.accept_op,
-                            fork_params,
-                            preview_actor,
-                        )
-                        fork_sim = fork_rt.simulate_action(
-                            intent_action,
-                            intent_params,
-                            preview_actor,
-                        )
-                        if fork_sim.valid:
-                            valid = True
-                            error_code = None
-                            hint_zh = ""
-                            changes = _diff_summary(
-                                fork_sim.diff.to_dict(),
-                                title_resolver=self._resolve_object_title,
+                    if not valid and not target_act.affects_source and wb.accept_op:
+                        fork_rt = self.runtime.fork()
+                        try:
+                            fork_params: dict[str, Any] = {
+                                wb.id_param: item_id,
+                                wb.note_param: "预演",
+                            }
+                            if wb.settled_run_param:
+                                fork_params[wb.settled_run_param] = "PREVIEW"
+                            fork_rt.submit_action(
+                                f"PRV-{uuid.uuid4().hex[:10]}",
+                                wb.accept_op,
+                                fork_params,
+                                preview_actor,
                             )
-                    except (OpenOntologyError, ValidationError):
-                        pass
-                    finally:
-                        fork_rt.close()
+                            fork_sim = fork_rt.simulate_action(
+                                intent_action,
+                                intent_params,
+                                preview_actor,
+                            )
+                            if fork_sim.valid:
+                                valid = True
+                                error_code = None
+                                hint_zh = ""
+                                changes = _diff_summary(
+                                    fork_sim.diff.to_dict(),
+                                    title_resolver=self._resolve_object_title,
+                                )
+                        except (OpenOntologyError, ValidationError):
+                            pass
+                        finally:
+                            fork_rt.close()
 
+            changes = self._mask_diff_changes(changes, actor)
+            target_blocked = self._blocked_fields_for_actor(target_ot, actor)
+            safe_params = {
+                str(k): ("***" if str(k) in target_blocked and v is not None else v)
+                for k, v in intent_params.items()
+            }
             title_val = str(
                 props.get("external_ref")
                 or props.get("title")
@@ -2570,7 +2653,7 @@ class ConsoleService:
                 "action": intent_action,
                 "action_label": action_label,
                 "requester_actor_id": requester_id,
-                "params": intent_params,
+                "params": safe_params,
             }
             result = {
                 "ok": True,
@@ -2696,16 +2779,26 @@ class ConsoleService:
                 return self._rejected_resolution(op_name, run_id, exc.code, str(exc))
             res_payload = self._committed_resolution(op_name, comp_run)
             if not is_accept:
+                t_type = str(props.get(wb.target_type_field, "") or "")
+                t_blocked = self._blocked_fields_for_actor(t_type, actor)
+                safe_ledger_params = (
+                    {
+                        str(k): ("***" if str(k) in t_blocked and v is not None else v)
+                        for k, v in intent_params.items()
+                    }
+                    if isinstance(intent_params, dict)
+                    else {}
+                )
                 entry = self.gradient_ledger.record(
                     source="rejection",
                     actor_id=actor.actor_id,
                     actor_role=actor.role,
                     item_id=item_id,
                     action=intent_action or op_name,
-                    target_object_type=str(props.get(wb.target_type_field, "") or ""),
+                    target_object_type=t_type,
                     target_object_id=str(props.get(wb.target_id_field, "") or ""),
                     reason=(payload.note or "").strip() or "审核驳回",
-                    params=intent_params if isinstance(intent_params, dict) else {},
+                    params=safe_ledger_params,
                     diff_summary=[dict(c) for c in preflight_changes],
                 )
                 res_payload["gradient_entry_id"] = entry.entry_id

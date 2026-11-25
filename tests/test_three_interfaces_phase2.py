@@ -24,8 +24,10 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import sys
+from typing import ClassVar
 
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,11 +35,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from examples.enterprise_console_app import build_console_service
+from open_ontology import Actor, ObjectType, OntologyRuntime, OntologySpec
 from open_ontology.autonomy import (
     ActionAutonomyRule,
     AutonomyPolicy,
 )
-from open_ontology.console_server import ConsoleService, create_console_app, start_console_server
+from open_ontology.console_server import (
+    ConsoleService,
+    DemoActorProfile,
+    WorkQueueBinding,
+    create_console_app,
+    start_console_server,
+)
 from open_ontology.console_surfaces import GradientLedger, SURFACE_DISABLED
 from tests.test_three_interfaces_phase1 import (
     _assert_customer_text_clean,
@@ -365,6 +374,236 @@ def test_sql_roi_summary_respects_rls_and_generic_card_payload() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 5b. Security Audit Regressions: Preview RBAC/Masking & Honest ROI Metrics
+# ---------------------------------------------------------------------------
+def test_preview_blocks_privilege_escalation_and_masks_sensitive_fields(tmp_path: Path) -> None:
+    # A) Non-assignee / non-admin cannot escalate into assignee_role when previewing
+    ent_svc = build_console_service(mode="standalone", demo_actor_switch=True)
+    try:
+        client = TestClient(create_console_app(ent_svc))
+        # WC-PO-101-DISP belongs to plant_north (visible to act-north-pm / plant_manager)
+        # but requested_action resolve_p2p_dispute is assigned to procurement_manager.
+        r_prev = client.get(
+            "/api/app/work-queue/WC-PO-101-DISP/preview",
+            headers={"X-Actor-Id": "act-north-pm"},
+        )
+        assert r_prev.status_code == 200
+        j_prev = r_prev.json()
+        assert j_prev["valid"] is False
+        assert j_prev["changes"] == []
+        assert j_prev["error_code"] == "PERMISSION_DENIED"
+
+        r_card = client.get(
+            "/api/app/work-queue/WC-PO-101-DISP/card-payload",
+            headers={"X-Actor-Id": "act-north-pm"},
+        )
+        assert r_card.status_code == 200
+        assert r_card.json()["card"]["body"]["diff_changes"] == []
+    finally:
+        ent_svc.close()
+
+    # B) __masked_fields__ and _SENSITIVE_FIELDS are redacted per actor.role in preview,
+    #    card-payload, cache, and persisted GradientLedger JSONL
+    spec = OntologySpec()
+    spec.role("hr_assistant", "HR assistant")
+    spec.role("finance_director", "Finance director")
+    spec.role("admin", "Admin")
+
+    @spec.object_type
+    class CompRecord(ObjectType):
+        __primary_key__: ClassVar[str] = "case_id"
+        __title__: ClassVar[str] = "employee_name"
+        __owned__: ClassVar[bool] = True
+        __masked_fields__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "compensation_cents": ("finance_director",)
+        }
+
+        case_id: str
+        employee_name: str
+        compensation_cents: int
+        password: str
+        status: str = "OPEN"
+
+    @spec.object_type
+    class CaseTask(ObjectType):
+        __primary_key__: ClassVar[str] = "card_id"
+        __owned__: ClassVar[bool] = True
+
+        card_id: str
+        card_kind: str = "APPROVAL"
+        target_object_type: str = "CompRecord"
+        target_object_id: str = "SC-1"
+        requested_action: str = "apply_comp"
+        requested_params_json: str = '{"case_id": "SC-1", "compensation_cents": 350000}'
+        requester_actor_id: str = "act-req"
+        assignee_role: str = "hr_assistant"
+        status: str = "OPEN"
+
+    class ApplyCompParams(BaseModel):
+        case_id: str
+        compensation_cents: int
+
+    class TaskNoteParams(BaseModel):
+        card_id: str
+        resolution_note: str = ""
+
+    @spec.edit_function("apply_comp", ApplyCompParams, touched_object_types=("CompRecord",))
+    def apply_comp(ctx, params: ApplyCompParams) -> None:
+        rec = ctx.require(CompRecord, params.case_id)
+        ctx.modify(
+            rec,
+            compensation_cents=params.compensation_cents,
+            password="next-secret-password",
+            status="APPLIED",
+        )
+
+    @spec.edit_function("accept_task", TaskNoteParams, touched_object_types=("CaseTask",))
+    def accept_task(ctx, params: TaskNoteParams) -> None:
+        task = ctx.require(CaseTask, params.card_id)
+        ctx.modify(task, status="COMPLETED")
+
+    @spec.edit_function("decline_task", TaskNoteParams, touched_object_types=("CaseTask",))
+    def decline_task(ctx, params: TaskNoteParams) -> None:
+        task = ctx.require(CaseTask, params.card_id)
+        ctx.modify(task, status="REJECTED")
+
+    spec.declare_action(
+        "apply_comp",
+        edit_function="apply_comp",
+        allowed_roles=("hr_assistant", "finance_director", "admin"),
+        affects_source=False,
+    )
+    spec.declare_action(
+        "accept_task",
+        edit_function="accept_task",
+        allowed_roles=("hr_assistant", "finance_director", "admin"),
+        affects_source=False,
+    )
+    spec.declare_action(
+        "decline_task",
+        edit_function="decline_task",
+        allowed_roles=("hr_assistant", "finance_director", "admin"),
+        affects_source=False,
+    )
+
+    rt = OntologyRuntime(spec, db_path=":memory:")
+    admin = Actor(actor_id="sys-admin", role="admin", clearance_tags={"*"})
+    rt.put_object(
+        CompRecord(
+            case_id="SC-1",
+            employee_name="张三",
+            compensation_cents=123456,
+            password="init-secret-password",
+        ),
+        actor=admin,
+    )
+    rt.put_object(CaseTask(card_id="CT-1"), actor=admin)
+
+    ledger_path = tmp_path / "masked_preview_ledger.jsonl"
+    svc = ConsoleService(
+        rt,
+        demo_actor_switch=True,
+        demo_actors=[
+            DemoActorProfile(
+                actor_id="act-hr",
+                display_name="HR助理",
+                role="hr_assistant",
+                clearance_tags=("*",),
+            ),
+            DemoActorProfile(
+                actor_id="act-fd",
+                display_name="财务总监",
+                role="finance_director",
+                clearance_tags=("*",),
+            ),
+        ],
+        work_queue_binding=WorkQueueBinding(
+            object_type="CaseTask",
+            accept_op="accept_task",
+            decline_op="decline_task",
+        ),
+        gradient_ledger_path=ledger_path,
+    )
+    try:
+        client = TestClient(create_console_app(svc))
+
+        # Unauthorized role for compensation_cents: sees valid diff, but masked values only
+        r_hr = client.get("/api/app/work-queue/CT-1/preview", headers={"X-Actor-Id": "act-hr"})
+        assert r_hr.status_code == 200
+        hr_json = r_hr.json()
+        assert hr_json["valid"] is True
+        hr_text = str(hr_json)
+        for secret in ("123456", "350000", "init-secret-password", "next-secret-password"):
+            assert secret not in hr_text
+
+        comp_ch = hr_json["changes"][0]
+        assert comp_ch["before"]["compensation_cents"] == "***"
+        assert comp_ch["after"]["compensation_cents"] == "***"
+        assert comp_ch["before"]["password"] == "***"
+        assert comp_ch["after"]["password"] == "***"
+        deltas_by_field = {d["field"]: d for d in comp_ch["field_deltas"]}
+        assert deltas_by_field["compensation_cents"]["before"] == "***"
+        assert deltas_by_field["compensation_cents"]["after"] == "***"
+        assert deltas_by_field["password"]["before"] == "***"
+        assert deltas_by_field["password"]["after"] == "***"
+        assert deltas_by_field["status"]["after"] == "APPLIED"
+
+        r_hr_card = client.get(
+            "/api/app/work-queue/CT-1/card-payload",
+            headers={"X-Actor-Id": "act-hr"},
+        )
+        assert r_hr_card.status_code == 200
+        for secret in ("123456", "350000", "init-secret-password", "next-secret-password"):
+            assert secret not in str(r_hr_card.json())
+
+        # Same state_fingerprint, authorized role for compensation_cents still gets plaintext
+        # (proves preview cache is keyed per role while still masking _SENSITIVE_FIELDS)
+        r_fd = client.get("/api/app/work-queue/CT-1/preview", headers={"X-Actor-Id": "act-fd"})
+        assert r_fd.status_code == 200
+        fd_ch = r_fd.json()["changes"][0]
+        assert fd_ch["before"]["compensation_cents"] == 123456
+        assert fd_ch["after"]["compensation_cents"] == 350000
+        assert fd_ch["before"]["password"] == "***"
+        assert fd_ch["after"]["password"] == "***"
+
+        # Customer reject by hr_assistant persists ONLY masked diff_summary to disk JSONL
+        r_rej = client.post(
+            "/api/work-queue/CT-1/resolve",
+            headers={"X-Actor-Id": "act-hr", "X-Surface": "app"},
+            json={"decision": "reject", "note": "调薪审批依据不足"},
+        )
+        assert r_rej.status_code == 200
+        disk_blob = ledger_path.read_text(encoding="utf-8")
+        assert "***" in disk_blob
+        for secret in ("123456", "350000", "init-secret-password", "next-secret-password"):
+            assert secret not in disk_blob
+    finally:
+        svc.close()
+
+
+def test_roi_summary_honest_zero_auto_committed() -> None:
+    svc = build_console_service(mode="standalone", demo_actor_switch=True)
+    try:
+        client = TestClient(create_console_app(svc))
+
+        # Perform human work-card approval (recorded in runtime runs, NOT autonomy AUTO_COMMITTED)
+        r_approve = client.post(
+            "/api/work-queue/WC-JE-BONUS-50K/resolve",
+            headers={"X-Actor-Id": "act-cfo", "X-Surface": "app"},
+            json={"decision": "approve", "note": "财务总监人工核准"},
+        )
+        assert r_approve.status_code == 200
+
+        r_roi = client.get("/api/app/roi-summary", headers={"X-Actor-Id": "act-cfo"})
+        assert r_roi.status_code == 200
+        summary = r_roi.json()["summary"]
+        assert summary["committed_count"] >= 1
+        assert summary["auto_committed_count"] == 0
+    finally:
+        svc.close()
+
+
+# ---------------------------------------------------------------------------
 # 6. Headless Chromium Playwright E2E Closed Loop
 # ---------------------------------------------------------------------------
 def test_playwright_phase2_mda_closed_loop(tmp_path: Path) -> None:
@@ -408,23 +647,26 @@ def test_playwright_phase2_mda_closed_loop(tmp_path: Path) -> None:
             # 1) /app/workforce: toggle Emergency Halt ON -> OFF + dial role mode
             page.goto(f"{handle.base_url}/app/workforce", wait_until="networkidle")
             page.wait_for_selector('[data-testid="emergency-halt-banner"]')
-            page.click('[data-testid="emergency-halt-toggle-btn"]')
+            with page.expect_response(lambda r: "/api/tbox" in r.url and r.status == 200):
+                page.click('[data-testid="emergency-halt-toggle-btn"]')
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"emergency-halt-banner\"]')?.textContent?.includes('已触发全局急停熔断')"
             )
             page.wait_for_load_state("networkidle")
-            page.click('[data-testid="emergency-halt-toggle-btn"]')
+            with page.expect_response(lambda r: "/api/tbox" in r.url and r.status == 200):
+                page.click('[data-testid="emergency-halt-toggle-btn"]')
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"emergency-halt-banner\"]')?.textContent?.includes('全岗位规则护栏生效中')"
             )
             page.wait_for_load_state("networkidle")
             with page.expect_response(lambda r: "/api/tbox" in r.url and r.status == 200):
                 page.click('[data-testid="role-mode-finance_director-SHADOW"]')
+            page.wait_for_timeout(150)
             page.wait_for_load_state("networkidle")
             _assert_customer_text_clean(page.inner_text("body"), m1_re, label="E2E /app/workforce")
 
             # 2) /app/inbox: verify diff preview + empty reject blocked locally + reject with reason
-            page.goto(f"{handle.base_url}/app/inbox", wait_until="networkidle")
+            page.click('[data-testid="app-nav-inbox"]')
             page.wait_for_selector('[data-testid="workcard-preview-WC-JE-BONUS-50K"]')
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"workcard-preview-WC-JE-BONUS-50K\"]')?.textContent?.includes('过账')"
