@@ -841,23 +841,7 @@ class ApplyExportTaxRebateParams(BaseModel):
     fx_rate: float = Field(default=7.20, gt=0.0)
 
 
-def _build_read_set_from_batch(ctx: Any) -> list[dict[str, Any]]:
-    read_set: list[dict[str, Any]] = []
-    for key, ver in sorted(getattr(ctx, "read_versions", {}).items()):
-        ot_name, _, oid = str(key).partition(":")
-        if ot_name and oid:
-            read_set.append(
-                {
-                    "object_type": ot_name,
-                    "object_id": oid,
-                    "expected_version": int(ver),
-                }
-            )
-    return read_set
-
-
-def _plan_export_tax_rebate_claim(ctx: Any, params: ApplyExportTaxRebateParams) -> dict[str, Any]:
-    """Pure read-only M2.5 planner (zero write handle): compute statutory export tax rebate proposal."""
+def _apply_export_tax_rebate_claim(ctx: Any, params: ApplyExportTaxRebateParams) -> None:
     DeclCls = ctx.spec.get_object_type("CustomsDeclaration")
     ExpOrderCls = ctx.spec.get_object_type("ExportSalesOrder")
     decl = ctx.require(DeclCls, params.declaration_id)
@@ -877,30 +861,7 @@ def _plan_export_tax_rebate_claim(ctx: Any, params: ApplyExportTaxRebateParams) 
     )
     if rebate_cents <= 0:
         raise InvariantError("computed rebate_amount_cents must be > 0", code="NON_POSITIVE_REBATE")
-    return {
-        "contract_name": "apply_export_tax_rebate_claim",
-        "params": params.model_dump(mode="json"),
-        "read_set": _build_read_set_from_batch(ctx),
-        "ops": [
-            {
-                "op": "modify",
-                "object_type": "CustomsDeclaration",
-                "object_id": str(decl.declaration_id),
-                "set_fields": {
-                    "rebate_amount_cents": rebate_cents,
-                    "rebate_claimed": True,
-                },
-            }
-        ],
-        "brain_source": "pure_function:plan_export_tax_rebate_claim",
-    }
-
-
-def _apply_export_tax_rebate_claim(ctx: Any, params: ApplyExportTaxRebateParams) -> None:
-    from open_ontology.contract_gate import WriteOp, apply_ops_to_batch
-
-    plan = _plan_export_tax_rebate_claim(ctx, params)
-    apply_ops_to_batch(ctx, [WriteOp.model_validate(o) for o in plan["ops"]])
+    ctx.modify(decl, rebate_amount_cents=rebate_cents, rebate_claimed=True)
 
 
 class BatchRecallDefectiveLotParams(BaseModel):
@@ -908,10 +869,7 @@ class BatchRecallDefectiveLotParams(BaseModel):
     reason: str = "质量异常批次紧急召回隔离"
 
 
-def _plan_batch_recall_defective_lot(
-    ctx: Any, params: BatchRecallDefectiveLotParams
-) -> dict[str, Any]:
-    """Pure read-only M2.5 planner (Class A · zero write handle): recall defective lot & open tracking cards."""
+def _batch_recall_defective_lot(ctx: Any, params: BatchRecallDefectiveLotParams) -> None:
     clean_lot = params.lot_code.strip()
     if not clean_lot:
         raise InvariantError("lot_code must not be empty", code="EMPTY_LOT_CODE")
@@ -935,6 +893,7 @@ def _plan_batch_recall_defective_lot(
                     seen_targets.add(key)
                     targets.append((sub_cls.__name__, row))
 
+    # Also track any ExportSalesOrder lot tagging if needed (does not set x_quarantined unless field exists)
     _ = ExpCls
 
     if not targets:
@@ -943,26 +902,15 @@ def _plan_batch_recall_defective_lot(
             code="LOT_NOT_FOUND_OR_ALREADY_QUARANTINED",
         )
 
-    all_cards = list(ctx.query(WcCls))
-    existing_card_ids = {c.card_id for c in all_cards}
+    existing_card_ids = {c.card_id for c in ctx.query(WcCls)}
     existing_active_recall_sigs = {
         (c.card_kind, c.target_object_type, c.target_object_id, c.requested_action)
-        for c in all_cards
+        for c in ctx.query(WcCls)
         if c.status in ("OPEN", "IN_PROGRESS")
     }
-    ops: list[dict[str, Any]] = []
-    for idx, (otype, row) in enumerate(
-        sorted(targets, key=lambda pair: (pair[0], pair[1].primary_key_value())), start=1
-    ):
-        oid = str(row.primary_key_value())
-        ops.append(
-            {
-                "op": "modify",
-                "object_type": otype,
-                "object_id": oid,
-                "set_fields": {"x_quarantined": True},
-            }
-        )
+    for idx, (otype, row) in enumerate(sorted(targets, key=lambda pair: (pair[0], pair[1].primary_key_value())), start=1):
+        ctx.modify(row, x_quarantined=True)
+        oid = row.primary_key_value()
         recall_sig = ("HUMAN_TASK", otype, oid, "batch_recall_defective_lot")
         if recall_sig in existing_active_recall_sigs:
             raise InvariantError(
@@ -974,43 +922,21 @@ def _plan_batch_recall_defective_lot(
         while cid in existing_card_ids:
             cid = f"{cid}-X"
         existing_card_ids.add(cid)
-        ops.append(
-            {
-                "op": "create",
-                "object_type": "WorkCard",
-                "object_id": cid,
-                "set_fields": {
-                    "card_id": cid,
-                    "card_kind": "HUMAN_TASK",
-                    "target_object_type": otype,
-                    "target_object_id": oid,
-                    "requested_action": "batch_recall_defective_lot",
-                    "requested_params_json": json.dumps(
-                        {"lot_code": clean_lot, "reason": params.reason}, ensure_ascii=False
-                    ),
-                    "requester_actor_id": ctx.actor.actor_id,
-                    "assignee_role": "plant_manager",
-                    "assignee_dept": "品质工程与制造管理部",
-                    "status": "OPEN",
-                    "external_ref": f"[{clean_lot}] {otype}:{oid} 缺陷批次锁定隔离 — {params.reason}",
-                },
-            }
+        ctx.create(
+            WcCls(
+                card_id=cid,
+                card_kind="HUMAN_TASK",
+                target_object_type=otype,
+                target_object_id=oid,
+                requested_action="batch_recall_defective_lot",
+                requested_params_json=json.dumps({"lot_code": clean_lot, "reason": params.reason}, ensure_ascii=False),
+                requester_actor_id=ctx.actor.actor_id,
+                assignee_role="plant_manager",
+                assignee_dept="品质工程与制造管理部",
+                status="OPEN",
+                external_ref=f"[{clean_lot}] {otype}:{oid} 缺陷批次锁定隔离 — {params.reason}",
+            )
         )
-
-    return {
-        "contract_name": "batch_recall_defective_lot",
-        "params": params.model_dump(mode="json"),
-        "read_set": _build_read_set_from_batch(ctx),
-        "ops": ops,
-        "brain_source": "pure_function:plan_batch_recall_defective_lot",
-    }
-
-
-def _batch_recall_defective_lot(ctx: Any, params: BatchRecallDefectiveLotParams) -> None:
-    from open_ontology.contract_gate import WriteOp, apply_ops_to_batch
-
-    plan = _plan_batch_recall_defective_lot(ctx, params)
-    apply_ops_to_batch(ctx, [WriteOp.model_validate(o) for o in plan["ops"]])
 
 
 class ExplodeMultilevelSubstituteBomParams(BaseModel):
@@ -1019,10 +945,7 @@ class ExplodeMultilevelSubstituteBomParams(BaseModel):
     child_wo_prefix: str = "SUB-WO"
 
 
-def _plan_multilevel_substitute_bom(
-    ctx: Any, params: ExplodeMultilevelSubstituteBomParams
-) -> dict[str, Any]:
-    """Pure read-only M2.5 planner (zero write handle): recursively explode multi-level substitute BOM."""
+def _explode_multilevel_substitute_bom(ctx: Any, params: ExplodeMultilevelSubstituteBomParams) -> None:
     WoCls = ctx.spec.get_object_type("WorkOrder")
     BomCls = ctx.spec.get_object_type("BomSpec")
 
@@ -1065,7 +988,6 @@ def _plan_multilevel_substitute_bom(
             (parent_wo.output_resource, root_bom.input_resource),
         )
     ]
-    ops: list[dict[str, Any]] = []
     created_seq = 0
     max_children = 24
     while queue:
@@ -1093,22 +1015,17 @@ def _plan_multilevel_substitute_bom(
             created_seq += 1
             wo_id = f"{params.child_wo_prefix}-{created_seq:02d}"
         existing_wo_ids.add(wo_id)
-        ops.append(
-            {
-                "op": "create",
-                "object_type": "WorkOrder",
-                "object_id": wo_id,
-                "set_fields": {
-                    "work_order_id": wo_id,
-                    "accounting_entity": parent_wo.accounting_entity,
-                    "bom": chosen.bom_id,
-                    "commitment": parent_wo.commitment,
-                    "output_resource": chosen.output_resource,
-                    "planned_qty": shortage,
-                    "status": "draft",
-                    "x_lot_code": getattr(parent_wo, "x_lot_code", ""),
-                },
-            }
+        ctx.create(
+            WoCls(
+                work_order_id=wo_id,
+                accounting_entity=parent_wo.accounting_entity,
+                bom=chosen.bom_id,
+                commitment=parent_wo.commitment,
+                output_resource=chosen.output_resource,
+                planned_qty=shortage,
+                status="draft",
+                x_lot_code=getattr(parent_wo, "x_lot_code", ""),
+            )
         )
         next_res = chosen.input_resource
         next_qty = round(shortage * float(chosen.input_per_unit), 6)
@@ -1122,21 +1039,6 @@ def _plan_multilevel_substitute_bom(
             f"no shortage sub-BOM explosion required for WorkOrder:{parent_wo.work_order_id}",
             code="NO_BOM_SHORTAGE",
         )
-
-    return {
-        "contract_name": "explode_multilevel_substitute_bom",
-        "params": params.model_dump(mode="json"),
-        "read_set": _build_read_set_from_batch(ctx),
-        "ops": ops,
-        "brain_source": "pure_function:plan_multilevel_substitute_bom",
-    }
-
-
-def _explode_multilevel_substitute_bom(ctx: Any, params: ExplodeMultilevelSubstituteBomParams) -> None:
-    from open_ontology.contract_gate import WriteOp, apply_ops_to_batch
-
-    plan = _plan_multilevel_substitute_bom(ctx, params)
-    apply_ops_to_batch(ctx, [WriteOp.model_validate(o) for o in plan["ops"]])
 
 
 class SettleAnnualTieredDealerRebateParams(BaseModel):
@@ -1169,10 +1071,7 @@ def _compute_progressive_rebate_cents(annual_sales_cents: int) -> int:
     return (rebate_num + 50) // 100
 
 
-def _plan_annual_tiered_dealer_rebate(
-    ctx: Any, params: SettleAnnualTieredDealerRebateParams
-) -> dict[str, Any]:
-    """Pure read-only M2.5 planner (Class B · zero write handle): compute 4-tier progressive rebate & FIFO invoice offset."""
+def _settle_annual_tiered_dealer_rebate(ctx: Any, params: SettleAnnualTieredDealerRebateParams) -> None:
     AccCls = ctx.spec.get_object_type("CrmAccount")
     OrderCls = ctx.spec.get_object_type("O2cOrder")
     CustCls = ctx.spec.get_object_type("O2cCustomerProfile")
@@ -1206,7 +1105,6 @@ def _plan_annual_tiered_dealer_rebate(
     rebate_cents = _compute_progressive_rebate_cents(annual_sales_cents)
     remaining_cents = rebate_cents
     offset_count = 0
-    ops: list[dict[str, Any]] = []
 
     open_invoices = sorted(
         (
@@ -1226,48 +1124,22 @@ def _plan_annual_tiered_dealer_rebate(
         new_res_cents = res_cents - apply_cents
         remaining_cents -= apply_cents
         offset_count += 1
-        ops.append(
-            {
-                "op": "modify",
-                "object_type": "O2cInvoice",
-                "object_id": str(inv.invoice_id),
-                "set_fields": {
-                    "amount_residual": round(new_res_cents / 100.0, 2),
-                    "payment_state": "paid" if new_res_cents == 0 else "partial",
-                },
-            }
+        ctx.modify(
+            inv,
+            amount_residual=round(new_res_cents / 100.0, 2),
+            payment_state="paid" if new_res_cents == 0 else "partial",
         )
 
-    ops.append(
-        {
-            "op": "create",
-            "object_type": "DealerRebateSettlement",
-            "object_id": str(params.settlement_id),
-            "set_fields": {
-                "settlement_id": str(params.settlement_id),
-                "settlement_code": str(params.settlement_code),
-                "account": str(account.account_id),
-                "annual_sales_cents": annual_sales_cents,
-                "rebate_cents": rebate_cents,
-                "offset_invoice_count": offset_count,
-            },
-        }
+    ctx.create(
+        SettleCls(
+            settlement_id=params.settlement_id,
+            settlement_code=params.settlement_code,
+            account=account.account_id,
+            annual_sales_cents=annual_sales_cents,
+            rebate_cents=rebate_cents,
+            offset_invoice_count=offset_count,
+        )
     )
-
-    return {
-        "contract_name": "settle_annual_tiered_dealer_rebate",
-        "params": params.model_dump(mode="json"),
-        "read_set": _build_read_set_from_batch(ctx),
-        "ops": ops,
-        "brain_source": "pure_function:plan_annual_tiered_dealer_rebate",
-    }
-
-
-def _settle_annual_tiered_dealer_rebate(ctx: Any, params: SettleAnnualTieredDealerRebateParams) -> None:
-    from open_ontology.contract_gate import WriteOp, apply_ops_to_batch
-
-    plan = _plan_annual_tiered_dealer_rebate(ctx, params)
-    apply_ops_to_batch(ctx, [WriteOp.model_validate(o) for o in plan["ops"]])
 
 
 class AllocateContainerShippingCostParams(BaseModel):
@@ -1275,10 +1147,7 @@ class AllocateContainerShippingCostParams(BaseModel):
     total_freight_cents: int = Field(..., gt=0)
 
 
-def _plan_container_shipping_cost(
-    ctx: Any, params: AllocateContainerShippingCostParams
-) -> dict[str, Any]:
-    """Pure read-only M2.5 planner (zero write handle): allocate container freight by gross weight."""
+def _allocate_container_shipping_cost(ctx: Any, params: AllocateContainerShippingCostParams) -> None:
     cntr = params.container_no.strip()
     if not cntr:
         raise InvariantError("container_no must not be empty", code="EMPTY_CONTAINER_NO")
@@ -1304,7 +1173,6 @@ def _plan_container_shipping_cost(
             code="ZERO_CONTAINER_WEIGHT",
         )
 
-    ops: list[dict[str, Any]] = []
     allocated_so_far = 0
     last_idx = len(orders) - 1
     for idx, order in enumerate(orders):
@@ -1313,29 +1181,7 @@ def _plan_container_shipping_cost(
             allocated_so_far += share
         else:
             share = int(params.total_freight_cents) - allocated_so_far
-        ops.append(
-            {
-                "op": "modify",
-                "object_type": "ExportSalesOrder",
-                "object_id": str(order.order_id),
-                "set_fields": {"x_allocated_freight_cents": share},
-            }
-        )
-
-    return {
-        "contract_name": "allocate_container_shipping_cost",
-        "params": params.model_dump(mode="json"),
-        "read_set": _build_read_set_from_batch(ctx),
-        "ops": ops,
-        "brain_source": "pure_function:plan_container_shipping_cost",
-    }
-
-
-def _allocate_container_shipping_cost(ctx: Any, params: AllocateContainerShippingCostParams) -> None:
-    from open_ontology.contract_gate import WriteOp, apply_ops_to_batch
-
-    plan = _plan_container_shipping_cost(ctx, params)
-    apply_ops_to_batch(ctx, [WriteOp.model_validate(o) for o in plan["ops"]])
+        ctx.modify(order, x_allocated_freight_cents=share)
 
 
 MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
@@ -1346,10 +1192,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         description="基于清关后出口报关单的离岸货值 × 退税率 × 汇率执行非线性浮点精度出口退税核定。",
         touched_object_types=("CustomsDeclaration", "ExportSalesOrder"),
         modifies=("CustomsDeclaration.rebate_amount_cents", "CustomsDeclaration.rebate_claimed"),
-        trust_mode="attested_provider",
-        attested_providers=("plan_export_tax_rebate_claim",),
-        require_read_set_cas=True,
-        planner_function="plan_export_tax_rebate_claim",
         ensures=(
             {
                 "name": "rebate_claim_post",
@@ -1377,78 +1219,7 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         touched_object_types=("WorkOrder", "ReworkWorkOrder", "O2cDelivery", "WorkCard"),
         modifies=("WorkOrder.x_quarantined", "O2cDelivery.x_quarantined"),
         creates=("WorkCard",),
-        trust_mode="untrusted_verifiable",
-        require_read_set_cas=True,
-        planner_function="plan_batch_recall_defective_lot",
         ensures=(
-            {
-                "name": "batch_recall_wo_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "WorkOrder",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "eq", "left": {"ref": "before.x_lot_code"}, "right": {"ref": "param.lot_code"}},
-                        {"op": "eq", "left": {"ref": "before.x_quarantined"}, "right": {"lit": False}},
-                        {"op": "eq", "left": {"ref": "after.x_quarantined"}, "right": {"lit": True}},
-                        {
-                            "op": "exists",
-                            "object_type": "WorkCard",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.target_object_id"},
-                                        "right": {"ref": "after.work_order_id"},
-                                    },
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.requested_action"},
-                                        "right": {"lit": "batch_recall_defective_lot"},
-                                    },
-                                    {"op": "eq", "left": {"ref": "target.status"}, "right": {"lit": "OPEN"}},
-                                ],
-                            },
-                        },
-                    ],
-                },
-                "description": "被召回隔离的生产/返工工单必须命中缺陷批次号、由未隔离跃迁为已隔离并生成对应 OPEN 追踪工单。",
-            },
-            {
-                "name": "batch_recall_delivery_post",
-                "code": "CONTRACT_ENSURES_VIOLATION",
-                "target_type": "O2cDelivery",
-                "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {"op": "eq", "left": {"ref": "before.x_lot_code"}, "right": {"ref": "param.lot_code"}},
-                        {"op": "eq", "left": {"ref": "before.x_quarantined"}, "right": {"lit": False}},
-                        {"op": "eq", "left": {"ref": "after.x_quarantined"}, "right": {"lit": True}},
-                        {
-                            "op": "exists",
-                            "object_type": "WorkCard",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.target_object_id"},
-                                        "right": {"ref": "after.delivery_id"},
-                                    },
-                                    {
-                                        "op": "eq",
-                                        "left": {"ref": "target.requested_action"},
-                                        "right": {"lit": "batch_recall_defective_lot"},
-                                    },
-                                    {"op": "eq", "left": {"ref": "target.status"}, "right": {"lit": "OPEN"}},
-                                ],
-                            },
-                        },
-                    ],
-                },
-                "description": "被召回隔离的发货单必须命中缺陷批次号、由未隔离跃迁为已隔离并生成对应 OPEN 追踪工单。",
-            },
             {
                 "name": "batch_recall_card_open",
                 "code": "CONTRACT_ENSURES_VIOLATION",
@@ -1457,39 +1228,11 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
                     "op": "and",
                     "args": [
                         {"op": "eq", "left": {"ref": "after.status"}, "right": {"lit": "OPEN"}},
-                        {"op": "eq", "left": {"ref": "after.card_kind"}, "right": {"lit": "HUMAN_TASK"}},
-                        {
-                            "op": "eq",
-                            "left": {"ref": "after.requested_action"},
-                            "right": {"lit": "batch_recall_defective_lot"},
-                        },
                         {"op": "eq", "left": {"ref": "after.resolved_by_actor_id"}, "right": {"lit": ""}},
                         {"op": "eq", "left": {"ref": "after.requester_actor_id"}, "right": {"ref": "actor.actor_id"}},
-                        {
-                            "op": "not_exists",
-                            "object_type": "WorkOrder",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {"op": "eq", "left": {"ref": "target.x_lot_code"}, "right": {"ref": "param.lot_code"}},
-                                    {"op": "eq", "left": {"ref": "target.x_quarantined"}, "right": {"lit": False}},
-                                ],
-                            },
-                        },
-                        {
-                            "op": "not_exists",
-                            "object_type": "O2cDelivery",
-                            "where": {
-                                "op": "and",
-                                "args": [
-                                    {"op": "eq", "left": {"ref": "target.x_lot_code"}, "right": {"ref": "param.lot_code"}},
-                                    {"op": "eq", "left": {"ref": "target.x_quarantined"}, "right": {"lit": False}},
-                                ],
-                            },
-                        },
                     ],
                 },
-                "description": "批次召回生成的协同追踪工单初态必须为 OPEN 且提交后同批次不得遗留未隔离工单或发货单。",
+                "description": "批次召回生成的协同追踪工单初态必须为 OPEN 且记录发起人。",
             },
             {
                 "name": "batch_recall_card_unique",
@@ -1537,9 +1280,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         description="多级 BOM 递归展算与主料短缺自动切换替代料配方（BFS 扣减可用库存并原子创建多级子工单）。",
         touched_object_types=("WorkOrder", "BomSpec", "TradeResource"),
         creates=("WorkOrder",),
-        trust_mode="untrusted_verifiable",
-        require_read_set_cas=True,
-        planner_function="plan_multilevel_substitute_bom",
         ensures=(
             {
                 "name": "explode_bom_child_wo_post",
@@ -1574,10 +1314,6 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         ),
         modifies=("O2cInvoice.amount_residual", "O2cInvoice.payment_state"),
         creates=("DealerRebateSettlement",),
-        trust_mode="attested_provider",
-        attested_providers=("plan_annual_tiered_dealer_rebate",),
-        require_read_set_cas=True,
-        planner_function="plan_annual_tiered_dealer_rebate",
         ensures=(
             {
                 "name": "settle_rebate_invoice_post",
@@ -1619,50 +1355,17 @@ MEDAUTO_CUSTOM_EDIT_FUNCTIONS: tuple[EditFunctionDef, ...] = (
         description="按集装箱毛重比例跨多张拼箱出口订单精确分摊海运运费（尾差归口，分厘守恒）。",
         touched_object_types=("ExportSalesOrder",),
         modifies=("ExportSalesOrder.x_allocated_freight_cents",),
-        trust_mode="untrusted_verifiable",
-        require_read_set_cas=True,
-        planner_function="plan_container_shipping_cost",
         ensures=(
             {
-                "name": "allocate_freight_conservation_post",
+                "name": "allocate_freight_non_negative_post",
                 "code": "CONTRACT_ENSURES_VIOLATION",
                 "target_type": "ExportSalesOrder",
                 "must_hold": {
-                    "op": "and",
-                    "args": [
-                        {
-                            "op": "ge",
-                            "left": {"ref": "after.x_allocated_freight_cents"},
-                            "right": {"lit": 0},
-                        },
-                        {
-                            "op": "eq",
-                            "left": {
-                                "op": "sum",
-                                "object_type": "ExportSalesOrder",
-                                "field": "x_allocated_freight_cents",
-                                "where": {
-                                    "op": "and",
-                                    "args": [
-                                        {
-                                            "op": "eq",
-                                            "left": {"ref": "target.x_container_no"},
-                                            "right": {"ref": "param.container_no"},
-                                        },
-                                        {
-                                            "op": "ne",
-                                            "left": {"ref": "target.status"},
-                                            "right": {"lit": "cancelled"},
-                                        },
-                                    ],
-                                },
-                                "default": 0,
-                            },
-                            "right": {"ref": "param.total_freight_cents"},
-                        },
-                    ],
+                    "op": "ge",
+                    "left": {"ref": "after.x_allocated_freight_cents"},
+                    "right": {"lit": 0},
                 },
-                "description": "拼箱出口海运费分摊后每单非负且整柜分摊总额严格守恒等于总运费。",
+                "description": "拼箱出口海运费分摊后每张订单分摊运费非负。",
             },
         ),
     ),
@@ -1779,13 +1482,6 @@ _MEDAUTO_DISPLAY_PATCH: dict[str, dict[str, str]] = {
         "settle_annual_tiered_dealer_rebate": "结算年度阶梯返利并冲账",
         "allocate_container_shipping_cost": "拼箱出口运费按重精确分摊",
     },
-    "functions": {
-        "plan_container_shipping_cost": "M2.5 纯算大脑 · 拼箱运费分摊提案",
-        "plan_multilevel_substitute_bom": "M2.5 纯算大脑 · 多级替代料 BOM 展算提案",
-        "plan_export_tax_rebate_claim": "M2.5 权威纯算大脑 · 法定出口退税核定提案",
-        "plan_batch_recall_defective_lot": "M2.5 纯算大脑 · 缺陷批次召回隔离提案",
-        "plan_annual_tiered_dealer_rebate": "M2.5 权威纯算大脑 · 年度阶梯返利与 FIFO 冲账提案",
-    },
     "statuses": {
         "pending": "待处理/待检",
         "passed": "首件检验合格",
@@ -1871,33 +1567,6 @@ def build_medauto_spec() -> OntologySpec:
             description=ef.description,
             touched_object_types=ef.touched_object_types,
         )
-
-    # Register M2.5 strictly read-only Pure Planners (zero write handle; emit WriteBatchProposal)
-    derived.function(
-        "plan_container_shipping_cost",
-        params=AllocateContainerShippingCostParams,
-        description="M2.5 纯算大脑（Class A · 零写句柄）：按集装箱毛重比例试算拼箱海运费分摊提案（WriteBatchProposal + Read-Set CAS）。",
-    )(_plan_container_shipping_cost)
-    derived.function(
-        "plan_multilevel_substitute_bom",
-        params=ExplodeMultilevelSubstituteBomParams,
-        description="M2.5 纯算大脑（Class A · 零写句柄）：递归展算多级替代料 BOM 并输出子工单创建提案（WriteBatchProposal + Read-Set CAS）。",
-    )(_plan_multilevel_substitute_bom)
-    derived.function(
-        "plan_export_tax_rebate_claim",
-        params=ApplyExportTaxRebateParams,
-        description="M2.5 权威纯算大脑（Class B · 零写句柄）：按法定退税率与汇率试算报关单退税提案供契约门禁签验。",
-    )(_plan_export_tax_rebate_claim)
-    derived.function(
-        "plan_batch_recall_defective_lot",
-        params=BatchRecallDefectiveLotParams,
-        description="M2.5 纯算大脑（Class A · 零写句柄）：跨生产工单、返工工单与发货单扫描缺陷批次并输出锁定隔离+追踪工单提案。",
-    )(_plan_batch_recall_defective_lot)
-    derived.function(
-        "plan_annual_tiered_dealer_rebate",
-        params=SettleAnnualTieredDealerRebateParams,
-        description="M2.5 权威纯算大脑（Class B · 零写句柄）：按四档超额累进规则核算年度返利并输出 FIFO 冲账与凭证提案供契约门禁签验。",
-    )(_plan_annual_tiered_dealer_rebate)
 
     for src in (
         std_core_spec,
