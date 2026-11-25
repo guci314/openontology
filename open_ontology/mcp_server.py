@@ -41,6 +41,7 @@ from .spec import (
     PermissionDeniedError,
     ScopedViewSpec,
 )
+from .sql_shell import OntologySqlShell, describe_sql_schema
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION: str = "2024-11-05"
@@ -131,6 +132,35 @@ _BUILTIN_MCP_TOOLS: tuple[dict[str, Any], ...] = (
                 "sum_field": {"type": "string"},
             },
             "required": ["object_type"],
+        },
+    },
+    {
+        "name": "query_sql",
+        "description": (
+            "Execute a read-only ANSI SQL SELECT query against visible ontology ObjectTypes "
+            "(automatic Actor RLS, column masking + anti-side-channel gate, JOIN / CTE, "
+            "LINKED(a, 'link_type', b), and fan-out-safe object-identity deduplication via "
+            "SUM(alias.field BY alias) / AVG(... BY alias) / COUNT(BY alias))."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string"},
+                "max_rows": {"type": "integer"},
+            },
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "describe_sql_schema",
+        "description": (
+            "Return the read-only SQL table, column, masking, index, and link catalog "
+            "visible to the active actor and scoped view."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
         },
     },
     {
@@ -464,6 +494,28 @@ class OntologyMCPServer:
                     raise ValueError(f"tool {tool_name!r} is disabled on this server")
                 if tool_name == "describe_tbox":
                     result = executor.describe_tbox()
+                elif tool_name == "describe_sql_schema":
+                    result = describe_sql_schema(
+                        self.runtime.spec,
+                        actor=actor,
+                        view=self.view,
+                        view_tags=self.view_tags,
+                        enforce_view_scope=self.enforce_view_scope,
+                    )
+                elif tool_name == "query_sql":
+                    if "sql" not in args or not isinstance(args["sql"], str):
+                        raise ValueError("query_sql requires string argument 'sql'")
+                    max_rows_arg = args.get("max_rows")
+                    shell = OntologySqlShell(self.runtime)
+                    sql_res = shell.query(
+                        args["sql"],
+                        actor,
+                        view=self.view,
+                        view_tags=self.view_tags,
+                        enforce_view_scope=self.enforce_view_scope,
+                        max_rows=int(max_rows_arg) if max_rows_arg is not None else None,
+                    )
+                    result = sql_res.to_dict()
                 elif tool_name == "submit_action" and self.autonomy_controller is not None:
                     executor._require_public_action(args["action"])
                     decision = self.autonomy_controller.execute(

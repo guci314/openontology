@@ -246,6 +246,7 @@ sequenceDiagram
 │ Tier 3 · 显式按需导入的可插拔生产运行壳层与扩展子包                   │
 │   生产运行壳层（零内核耦合，按需从各自模块显式导入）：               │
 │     open_ontology.mcp_server        OntologyMCPServer（stdio / POST /mcp）│
+│     open_ontology.sql_shell         OntologySqlShell（只读 ANSI SQL 语义壳）│
 │     open_ontology.autonomy          AutonomyRampController（三级影子爬坡）│
 │     open_ontology.reconciliation    SagaReconciler（写后失联先回读对账）│
 │     open_ontology.postgres_backend + schema_pg.sql（PG16 跨进程持久底座）│
@@ -267,7 +268,7 @@ sequenceDiagram
 | 它是对每次读写/提交无条件生效的权限、脱敏、幂等、审计、回调或同态结算切面吗？ | **系统调用切面与结算**（`aspects.py` / `settlement.py`） |
 | 它是通用多设备挂载路由、单写设备隔离、跨设备共享主数据合并或快照摄入驱动吗？ | **设备驱动总线**（`drivers.py` / `ingestion.py`） |
 | 它是静态蓝图编译、单调 Overlay、L0–L4 Crosswalk 解析、五关熔炉或差分证伪吗？ | **Design-Time 工具链**（`open_ontology.design` / `open_ontology.induction`） |
-| 它是 MCP 运行壳、自治度爬坡、写后 Saga 对账、PG16 存储后端或外挂 MDM 协调插件吗？ | **显式可插拔生产运行壳层**（`mcp_server.py` / `autonomy.py` / `reconciliation.py` / `postgres_backend.py` / `mdm_plugin.py`） |
+| 它是 MCP 运行壳、只读语义 SQL 查询壳、自治度爬坡、写后 Saga 对账、PG16 存储后端或外挂 MDM 协调插件吗？ | **显式可插拔生产运行壳层**（`mcp_server.py` / `sql_shell.py` / `autonomy.py` / `reconciliation.py` / `postgres_backend.py` / `mdm_plugin.py`） |
 | 它是规划搜索（`mcts`/`mpc`）、Web 作战台（`workshop`）、工作空间目录或 HTTP 协议层吗？ | **显式可选扩展子包**（严禁进入 `open_ontology/__init__.py`） |
 
 ### 2.1 `DeviceDriverRegistry`（`open_ontology/drivers.py`）架构契约
@@ -287,14 +288,15 @@ sequenceDiagram
 * **微内核行数预算**：`open_ontology/runtime.py` 不得超过 **1,335 行**（抽出 `store.py` `OntologyStore` SPI 后现行 **1,172 行**，`test_runtime_line_budget` 与 Gate 8 硬门禁）。超出预算时必须审视逻辑是否属于 `store.py`、`aspects.py`、驱动层、可插拔生产运行壳或外围扩展层，严禁放宽预算阈值。
 * **单向依赖铁律**：切面（`aspects.py`）与设备驱动只能通过微内核既定入口（`spec` / `_write_gate()` / `_apply_diff()` / `get_action_run()` / `load_snapshot` / `submit_action`）工作，严禁反向 `import` `runtime.py`（`test_aspects_module_is_self_contained`），也不得绕过治理管线直改底层表。具体行业 `ObjectType` 子类（元数据治理本体除外）严禁进入内核导出表。
 
-### 2.3 可插拔生产运行壳层契约（MCP · Autonomy · Saga · PostgreSQL · MDM Sidecar）
+### 2.3 可插拔生产运行壳层契约（MCP · SQL Semantic Shell · Autonomy · Saga · PostgreSQL · MDM Sidecar）
 
-上述五大生产级能力全部以**独立可插拔运行壳**形态位于 `open_ontology` 外围子模块，经 **Gate 6** 验证与 10 模块 Pure Runtime 核心零耦合：
-1. **标准 MCP 运行壳（`open_ontology/mcp_server.py` · `OntologyMCPServer`）**：基于 Python stdlib 实现 JSON-RPC 2.0 协议，同时提供 stdio 与 Streamable HTTP（`POST /mcp`）传输边界；在服务端硬钉死呼叫方 `Actor` 与 `ScopedView` 身份权限，屏蔽上游代理参数伪造风险，并将工具集合（`describe_tbox`、`query_objects`、`simulate_action`、`submit_action` 等）与受权 M1 领域动作投影为标准 MCP Tool契约。
-2. **三级自治度影子爬坡门禁（`open_ontology/autonomy.py` · `AutonomyRampController`）**：为 Agent 生产切换提供冷启动可控开关，支持按角色与策略分流为 **`SHADOW`**（仅走沙箱预演并写入追加式影子账本 `SHADOW_RECORDED`，物理外设与持久化存储零写入）、**`COPILOT_ESCALATE`**（零隐式直写，生成/校验交由显式协作工单）与 **`AUTO_UNDER_CEILING`**（在指定量化上限内自动提交，超限或缺失指标立即 fail-closed 升级）。
-3. **写后失联 Saga 先回读对账（`open_ontology/reconciliation.py` · `SagaReconciler`）**：封装 `SourceBridge`，应对耦合外设执行期间的网络超时、连接重置或 ACK 丢失。当 `actuate()` 抛出瞬态失联异常时，禁止直接盲目重试，而是**强制先调用 `observe()` 回读真实外部终态并逐项比对**：已落地外部则返回 `RECONCILED_REMOTE_COMMITTED` 无痛提升入主世界，确认未发生外部提交则返回 `RECONCILED_NOT_COMMITTED` 按需安全重放一次，终态仍模糊则转 `AMBIGUOUS_ESCALATED` 并挂载协调工单，保障至多一次精确语义。
-4. **PostgreSQL 16 多进程持久底座（`open_ontology/postgres_backend.py` + `open_ontology/schema_pg.sql` · `PostgresOntologyStore` / `open_postgres_runtime`）**：实现 `OntologyStore` SPI，在独立数据库 schema 内落地原生 **`JSONB`** 列存储、`ontology_objects` 按 `object_type` 声明式 **`PARTITION BY LIST`**、`ontology_action_runs` 按 `executed_at` 月度 **`PARTITION BY RANGE`**（含跨分区全局 `run_id` 唯一守卫）、单分区 B-tree 表达式索引（强制固化 **`masked_fields ⊥ indexed_fields`** 防侧信道门禁 `MASKED_FIELD_INDEX_FORBIDDEN`）及继承式 PL/pgSQL `BEFORE` 物理写门禁与防删触发器；支持跨连接/跨进程并发乐观锁（OCC），同时保持 `runtime.fork()` 瞬时克隆为纯内存 `:memory:` 沙盘。
-5. **零内核污染外挂 MDM 协调插件（`open_ontology/mdm_plugin.py` · `MDMSidecarPlugin`）**：以外部 Sidecar 身份消费多系统主数据批次并驱动增量 `L0–L4 CrosswalkTable` 对账：自动归并安全高置信匹配并热刷新领域映射，为需要 Steward 确认的 L4 灰区幂等分派单张人工审定工作卡（绝不重复刷单），待审定完成后锁定 `L0_CONFIRMED` 权威身份，全程零污染 M2 内核表结构。
+上述六大生产级能力全部以**独立可插拔运行壳**形态位于 `open_ontology` 外围子模块，经 **Gate 6** 验证与 11 模块 Pure Runtime 核心零耦合：
+1. **标准 MCP 运行壳（`open_ontology/mcp_server.py` · `OntologyMCPServer`）**：基于 Python stdlib 实现 JSON-RPC 2.0 协议，同时提供 stdio 与 Streamable HTTP（`POST /mcp`）传输边界；在服务端硬钉死呼叫方 `Actor` 与 `ScopedView` 身份权限，屏蔽上游代理参数伪造风险，并将工具集合（`describe_tbox`、`query_objects`、`query_sql`、`describe_sql_schema`、`simulate_action`、`submit_action` 等）与受权 M1 领域动作投影为标准 MCP Tool 契约。
+2. **只读 ANSI SQL 语义查询壳（`open_ontology/sql_shell.py` · `OntologySqlShell` / `execute_semantic_sql`）**：零外部依赖的只读单语句 ANSI SQL 子集解析与执行器（支持 `SELECT`、非递归 `WITH` CTE、`INNER/LEFT/RIGHT/CROSS JOIN`、`LINKED(a, 'link_type', b)`、`WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`OFFSET`），自动注入 `Actor` RLS 与 `ScopedView`、强制 **`masked_fields ⊥ SQL 谓词/分组/排序/聚合/CTE 污点`** 防侧信道门禁（`SQL_MASKED_FIELD_PREDICATE_FORBIDDEN`）、支持对象身份去重聚合（`SUM(x BY Object)` / `AVG(... BY Object)` / `COUNT(BY Object)`，根治 1-to-N 扇出重复计量）并将非脱敏等值谓词安全下推至 `OntologyStore`（命中 PG16 分区裁剪与表达式索引）。
+3. **三级自治度影子爬坡门禁（`open_ontology/autonomy.py` · `AutonomyRampController`）**：为 Agent 生产切换提供冷启动可控开关，支持按角色与策略分流为 **`SHADOW`**（仅走沙箱预演并写入追加式影子账本 `SHADOW_RECORDED`，物理外设与持久化存储零写入）、**`COPILOT_ESCALATE`**（零隐式直写，生成/校验交由显式协作工单）与 **`AUTO_UNDER_CEILING`**（在指定量化上限内自动提交，超限或缺失指标立即 fail-closed 升级）。
+4. **写后失联 Saga 先回读对账（`open_ontology/reconciliation.py` · `SagaReconciler`）**：封装 `SourceBridge`，应对耦合外设执行期间的网络超时、连接重置或 ACK 丢失。当 `actuate()` 抛出瞬态失联异常时，禁止直接盲目重试，而是**强制先调用 `observe()` 回读真实外部终态并逐项比对**：已落地外部则返回 `RECONCILED_REMOTE_COMMITTED` 无痛提升入主世界，确认未发生外部提交则返回 `RECONCILED_NOT_COMMITTED` 按需安全重放一次，终态仍模糊则转 `AMBIGUOUS_ESCALATED` 并挂载协调工单，保障至多一次精确语义。
+5. **PostgreSQL 16 多进程持久底座（`open_ontology/postgres_backend.py` + `open_ontology/schema_pg.sql` · `PostgresOntologyStore` / `open_postgres_runtime`）**：实现 `OntologyStore` SPI，在独立数据库 schema 内落地原生 **`JSONB`** 列存储、`ontology_objects` 按 `object_type` 声明式 **`PARTITION BY LIST`**、`ontology_action_runs` 按 `executed_at` 月度 **`PARTITION BY RANGE`**（含跨分区全局 `run_id` 唯一守卫）、单分区 B-tree 表达式索引（强制固化 **`masked_fields ⊥ indexed_fields`** 防侧信道门禁 `MASKED_FIELD_INDEX_FORBIDDEN`）及继承式 PL/pgSQL `BEFORE` 物理写门禁与防删触发器；支持跨连接/跨进程并发乐观锁（OCC），同时保持 `runtime.fork()` 瞬时克隆为纯内存 `:memory:` 沙盘。
+6. **零内核污染外挂 MDM 协调插件（`open_ontology/mdm_plugin.py` · `MDMSidecarPlugin`）**：以外部 Sidecar 身份消费多系统主数据批次并驱动增量 `L0–L4 CrosswalkTable` 对账：自动归并安全高置信匹配并热刷新领域映射，为需要 Steward 确认的 L4 灰区幂等分派单张人工审定工作卡（绝不重复刷单），待审定完成后锁定 `L0_CONFIRMED` 权威身份，全程零污染 M2 内核表结构。
 
 ---
 

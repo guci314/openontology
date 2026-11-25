@@ -692,6 +692,7 @@ _FORBIDDEN_IN_RUNTIME_MODULES: frozenset[str] = frozenset(
         "mdm_plugin",
         "org_authority",
         "postgres_backend",
+        "sql_shell",
         "overlay",
         "blueprint",
         "psycopg",
@@ -860,6 +861,7 @@ def test_gate6_runtime_oblivious_to_design_time() -> None:
             "mdm_plugin",
             "org_authority",
             "postgres_backend",
+            "sql_shell",
             "overlay",
             "blueprint",
         ]
