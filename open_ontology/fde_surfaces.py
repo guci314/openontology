@@ -71,6 +71,7 @@ class _OrgMemberPayload(BaseModel):
     title: str = ""
     extra_clearance_tags: list[str] = Field(default_factory=list)
     active: bool = True
+    participant_kind: Literal["human", "agent", "service"] = "human"
 
 
 class _OrgSyncDeltaPayload(BaseModel):
@@ -273,6 +274,7 @@ def provision_role_agent_instance(
                     role=created["role"],
                     unit_id=target_unit_id,
                     title=created.get("role_label") or created["role"],
+                    participant_kind="agent",
                     extra_clearance_tags=extra_tags,
                     active=True,
                 )
@@ -1173,6 +1175,7 @@ def create_fde_router(service: Any) -> APIRouter:
                 worker_id=payload.worker_id,
                 provisioned_by=f"fde:{actor.actor_id}",
             )
+            service.notify_workers()
             snap = _build_fde_agents_snapshot(service)
             return {
                 **snap,
@@ -1192,6 +1195,8 @@ def create_fde_router(service: Any) -> APIRouter:
             if reg is None:
                 raise _not_found(f"unknown worker_id {worker_id!r}")
             worker = reg.set_worker_enabled(worker_id, payload.enabled)
+            if payload.enabled:
+                service.notify_workers()
             snap = _build_fde_agents_snapshot(service)
             return {
                 **snap,

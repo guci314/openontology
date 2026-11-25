@@ -349,6 +349,20 @@ def _default_numeric_extractor(
     return 0.0
 
 
+def _intersect_clearance_tags(
+    user_tags: Iterable[str],
+    worker_tags: Iterable[str],
+) -> set[str]:
+    """Intersect user and worker clearance tags without privilege escalation."""
+    u = {str(t).strip() for t in user_tags if str(t).strip()}
+    w = {str(t).strip() for t in worker_tags if str(t).strip()}
+    if "*" in u:
+        return set(w)
+    if "*" in w:
+        return set(u)
+    return u & w
+
+
 def _diff_summary(
     diff: Mapping[str, Any],
     *,
@@ -428,7 +442,11 @@ class DemoActorProfile:
 
     def to_actor(self, org_directory: OrgDirectory | None = None) -> Actor:
         if self.actor is not None:
-            return self.actor
+            if self.actor.display_name:
+                return self.actor
+            return self.actor.model_copy(
+                update={"display_name": self.display_name or self.actor.actor_id}
+            )
         if org_directory is not None:
             try:
                 return org_directory.resolve_actor(self.actor_id)
@@ -438,13 +456,15 @@ class DemoActorProfile:
             actor_id=self.actor_id,
             role=self.role,
             clearance_tags=set(self.clearance_tags),
+            display_name=self.display_name,
         )
 
     def to_public_dict(self, actor: Actor, *, admin_roles: Iterable[str]) -> dict[str, Any]:
         return {
             "actor_id": actor.actor_id,
             "role": actor.role,
-            "display_name": self.display_name,
+            "display_name": self.display_name or actor.display_name or actor.actor_id,
+            "actor_kind": actor.actor_kind,
             "unit_id": self.unit_id,
             "unit_name": self.unit_name,
             "title": self.title or self.display_name,
@@ -848,6 +868,7 @@ class ConsoleService:
         allow_live_builder_edit: bool = True,
         role_agent_registry: Any | None = None,
         quick_orders: Sequence[Mapping[str, Any]] = (),
+        auto_start_workers: bool = False,
     ) -> None:
         self.runtime = runtime
         self.org_directory = org_directory
@@ -877,7 +898,7 @@ class ConsoleService:
         self._lock = threading.RLock()
         self._sandboxes: dict[str, _SandboxSession] = {}
         self._static_check_cache: dict[str, dict[str, Any]] = {}
-        self._preview_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._preview_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
         self._demo_profiles: dict[str, DemoActorProfile] = {}
         self._demo_order: list[str] = []
@@ -932,6 +953,36 @@ class ConsoleService:
             on_spec_activated=self._on_builder_spec_activated,
             static_checker=self._check_candidate_spec_health,
         )
+        if auto_start_workers:
+            self.start_worker_autopilot()
+
+    def start_worker_autopilot(
+        self,
+        *,
+        poll_interval_seconds: float | None = None,
+        max_rounds_per_wake: int = 4,
+    ) -> None:
+        reg = getattr(self, "role_agent_registry", None)
+        if reg is not None and callable(getattr(reg, "start_autopilot", None)):
+            interval = 1.0 if poll_interval_seconds is None else poll_interval_seconds
+            reg.start_autopilot(
+                lambda: self.runtime,
+                lambda: self.autonomy_controller,
+                lock=self._lock,
+                display_getter=self._merged_display,
+                poll_interval_seconds=interval,
+                max_rounds_per_wake=max_rounds_per_wake,
+            )
+
+    def stop_worker_autopilot(self, timeout: float = 2.0) -> None:
+        reg = getattr(self, "role_agent_registry", None)
+        if reg is not None and callable(getattr(reg, "stop_autopilot", None)):
+            reg.stop_autopilot(timeout=timeout)
+
+    def notify_workers(self) -> None:
+        reg = getattr(self, "role_agent_registry", None)
+        if reg is not None and callable(getattr(reg, "notify_work_changed", None)):
+            reg.notify_work_changed()
 
     def _check_candidate_spec_health(self, candidate_spec: Any) -> dict[str, Any]:
         merged_disp = _merge_display(_load_base_display(), candidate_spec.display or {})
@@ -953,6 +1004,7 @@ class ConsoleService:
             BuilderWorkspace.prune_dropped_fields(sbx.fork_runtime, prev_sbx_spec, new_spec)
 
     def close(self) -> None:
+        self.stop_worker_autopilot()
         with self._lock:
             for sbx in list(self._sandboxes.values()):
                 try:
@@ -989,27 +1041,49 @@ class ConsoleService:
         )
 
     def _actor_profile(self, actor: Actor) -> dict[str, Any]:
+        reg = getattr(self, "role_agent_registry", None)
+        matched_worker = None
+        if reg is not None and callable(getattr(reg, "list_workers", None)):
+            for w in reg.list_workers():
+                try:
+                    if w.resolve_actor().actor_id == actor.actor_id:
+                        matched_worker = w
+                        break
+                except Exception:
+                    continue
+
         prof = self._demo_profiles.get(actor.actor_id)
         if prof is not None:
-            return prof.to_public_dict(actor, admin_roles=self.admin_roles)
+            out = prof.to_public_dict(actor, admin_roles=self.admin_roles)
+            if matched_worker is not None:
+                out["actor_kind"] = "agent"
+                out["display_name"] = matched_worker.display_name or out["display_name"]
+                out["worker_id"] = matched_worker.worker_id
+            return out
         unit_id = ""
         unit_name = ""
-        display_name = actor.actor_id
+        display_name = actor.display_name or actor.actor_id
+        actor_kind = actor.actor_kind
         title = ""
         if self.org_directory is not None:
             try:
                 member = self.org_directory.get_member(actor.actor_id)
-                display_name = member.display_name
+                display_name = member.display_name or display_name
+                actor_kind = member.participant_kind or actor_kind
                 unit_id = member.unit_id
                 title = member.title
                 unit = self.org_directory.get_unit(unit_id)
                 unit_name = unit.name
             except OrgAuthorityError:
                 pass
+        if matched_worker is not None:
+            actor_kind = "agent"
+            display_name = matched_worker.display_name or display_name
         return {
             "actor_id": actor.actor_id,
             "role": actor.role,
             "display_name": display_name,
+            "actor_kind": actor_kind,
             "unit_id": unit_id,
             "unit_name": unit_name,
             "title": title,
@@ -1017,6 +1091,103 @@ class ConsoleService:
             "clearance_tags": sorted(actor.clearance_tags),
             "is_admin_ops": actor.role in self.admin_roles,
         }
+
+    def build_actor_directory(self) -> dict[str, dict[str, Any]]:
+        """Build unified human + agent + service actor directory for UI & inbox resolution."""
+        with self._lock:
+            display = self._merged_display()
+            role_labels = display.get("roles") or {}
+            policy = self.autonomy_controller.policy
+            halted_roles = set(policy.halted_roles)
+            directory: dict[str, dict[str, Any]] = {}
+
+            def _upsert(
+                *,
+                actor_id: str,
+                display_name: str,
+                actor_kind: str,
+                role: str,
+                title: str = "",
+                worker_id: str | None = None,
+                enabled: bool = True,
+                status: str = "ONLINE",
+            ) -> None:
+                aid = str(actor_id or "").strip()
+                if not aid:
+                    return
+                cur = directory.get(aid, {})
+                role_val = str(role or cur.get("role") or "").strip()
+                role_label = str(role_labels.get(role_val) or cur.get("role_label") or role_val)
+                name_val = str(display_name or cur.get("display_name") or aid).strip()
+                directory[aid] = {
+                    "actor_id": aid,
+                    "display_name": name_val,
+                    "actor_kind": str(actor_kind or cur.get("actor_kind") or "human"),
+                    "role": role_val,
+                    "role_label": role_label,
+                    "title": str(title or cur.get("title") or name_val),
+                    "worker_id": worker_id if worker_id is not None else cur.get("worker_id"),
+                    "enabled": bool(enabled),
+                    "status": str(status or cur.get("status") or "ONLINE"),
+                }
+
+            if self.org_directory is not None:
+                for member in self.org_directory.list_members():
+                    _upsert(
+                        actor_id=member.user_id,
+                        display_name=member.display_name,
+                        actor_kind=member.participant_kind,
+                        role=member.role,
+                        title=member.title,
+                        enabled=bool(member.active),
+                        status="ONLINE" if member.active else "INACTIVE",
+                    )
+
+            for aid in self._demo_order:
+                prof = self._demo_profiles[aid]
+                resolved = prof.to_actor(self.org_directory)
+                _upsert(
+                    actor_id=resolved.actor_id,
+                    display_name=prof.display_name or resolved.display_name,
+                    actor_kind=resolved.actor_kind,
+                    role=resolved.role,
+                    title=prof.title or prof.display_name,
+                    enabled=True,
+                    status="ONLINE",
+                )
+
+            reg = getattr(self, "role_agent_registry", None)
+            if reg is not None and callable(getattr(reg, "list_workers", None)):
+                for w in reg.list_workers():
+                    try:
+                        w_actor = w.resolve_actor()
+                    except Exception:
+                        continue
+                    halted = bool(policy.emergency_halt or w_actor.role in halted_roles)
+                    w_status = "PAUSED" if not w.enabled else ("HALTED" if halted else "ONLINE")
+                    _upsert(
+                        actor_id=w_actor.actor_id,
+                        display_name=w.display_name or w_actor.display_name,
+                        actor_kind="agent",
+                        role=w_actor.role,
+                        title=w.description or w.display_name,
+                        worker_id=w.worker_id,
+                        enabled=bool(w.enabled),
+                        status=w_status,
+                    )
+
+            if self.default_actor.actor_id not in directory:
+                _upsert(
+                    actor_id=self.default_actor.actor_id,
+                    display_name=self.default_actor.display_name or self.default_actor.actor_id,
+                    actor_kind=self.default_actor.actor_kind,
+                    role=self.default_actor.role,
+                    title=self.default_actor.display_name or self.default_actor.role,
+                    enabled=True,
+                    status="ONLINE",
+                )
+
+            return directory
 
     def resolve_request_actor(
         self,
@@ -1229,6 +1400,13 @@ class ConsoleService:
                 "app_subtitle": self.app_subtitle,
                 "pack_hint": self.pack_hint,
                 "actor": actor_prof,
+                "actor_directory": self.build_actor_directory(),
+                "autopilot": (
+                    self.role_agent_registry.autopilot_status()
+                    if getattr(self, "role_agent_registry", None) is not None
+                    and callable(getattr(self.role_agent_registry, "autopilot_status", None))
+                    else None
+                ),
                 "demo_actor_switch": self.demo_actor_switch,
                 "demo_actors": demo_list,
                 "display": display,
@@ -2522,6 +2700,11 @@ class ConsoleService:
             run_obj = decision.run
             diff_dict = (run_obj.get("object_diff") if run_obj else None) or sim_diff
             ok = bool(decision.valid)
+            if decision.committed or decision.outcome in (
+                "ESCALATED_COMMITTED",
+                "ESCALATION_REQUIRED",
+            ):
+                self.notify_workers()
             return {
                 "ok": ok,
                 "valid": bool(decision.valid),
@@ -2621,7 +2804,24 @@ class ConsoleService:
                 sort_keys=True,
                 default=str,
             )
-            cache_key = (fp_key, actor.actor_id, actor.role, item_id)
+            reg = getattr(self, "role_agent_registry", None)
+            has_workers_reg = reg is not None and callable(getattr(reg, "list_workers", None))
+            workers_fp = (
+                tuple(
+                    (
+                        w.worker_id,
+                        wa.actor_id,
+                        wa.role,
+                        tuple(sorted(wa.clearance_tags)),
+                        bool(w.enabled),
+                    )
+                    for w in reg.list_workers()
+                    for wa in (w.resolve_actor(),)
+                )
+                if has_workers_reg
+                else ()
+            )
+            cache_key = (fp_key, actor.actor_id, actor.role, item_id, workers_fp)
             cached = self._preview_cache.get(cache_key)
             if cached is not None:
                 return dict(cached)
@@ -2680,9 +2880,44 @@ class ConsoleService:
             can_act_as_assignee = bool(
                 actor.role == assignee_role or actor.role in self.admin_roles
             )
+            assignee_worker = None
+            worker_actor: Actor | None = None
+            if has_workers_reg and assignee_role:
+                for worker in reg.list_workers():
+                    if not worker.enabled:
+                        continue
+                    wa = worker.resolve_actor()
+                    if wa.role == assignee_role:
+                        assignee_worker = worker
+                        worker_actor = wa
+                        break
+            preview_actor = actor
+            candidate_worker_actor: Actor | None = None
+            if worker_actor is not None and actor.role != assignee_role:
+                candidate_worker_actor = Actor(
+                    actor_id=worker_actor.actor_id,
+                    role=worker_actor.role,
+                    clearance_tags=_intersect_clearance_tags(
+                        actor.clearance_tags,
+                        worker_actor.clearance_tags,
+                    ),
+                    display_name=worker_actor.label(),
+                    actor_kind=worker_actor.actor_kind,
+                )
+
             if target_act is not None:
+                direct_actor = (
+                    candidate_worker_actor
+                    if (item_kind == "EXECUTION" and candidate_worker_actor is not None)
+                    else actor
+                )
+                preview_actor = direct_actor
                 try:
-                    sim = self.runtime.simulate_action(intent_action, intent_params, actor)
+                    sim = self.runtime.simulate_action(
+                        intent_action,
+                        intent_params,
+                        direct_actor,
+                    )
                     if sim.valid:
                         valid = True
                         changes = _diff_summary(
@@ -2711,32 +2946,46 @@ class ConsoleService:
                         display=display,
                     )
 
-                if not valid and can_act_as_assignee:
-                    preview_role = (
-                        assignee_role
-                        if (actor.role in self.admin_roles and assignee_role)
-                        else actor.role
-                    )
-                    preview_actor = Actor(
-                        actor_id=(
-                            actor.actor_id
-                            if actor.actor_id != requester_id
-                            else f"preview-{preview_role}"
-                        ),
-                        role=preview_role,
-                        clearance_tags=set(actor.clearance_tags),
-                    )
-                    if preview_actor != actor:
+                can_simulate_via_assignee = bool(
+                    can_act_as_assignee
+                    or (item_kind == "EXECUTION" and candidate_worker_actor is not None)
+                )
+                if not valid and can_simulate_via_assignee:
+                    if candidate_worker_actor is not None and direct_actor == actor:
+                        fallback_actor = candidate_worker_actor
+                    else:
+                        preview_role = (
+                            assignee_role
+                            if (actor.role in self.admin_roles and assignee_role)
+                            else actor.role
+                        )
+                        fallback_actor = Actor(
+                            actor_id=(
+                                actor.actor_id
+                                if actor.actor_id != requester_id
+                                else f"preview-{preview_role}"
+                            ),
+                            role=preview_role,
+                            clearance_tags=set(actor.clearance_tags),
+                            display_name=str(
+                                role_labels.get(preview_role)
+                                or actor.label()
+                                or preview_role
+                            ),
+                            actor_kind=actor.actor_kind,
+                        )
+                    if fallback_actor != direct_actor:
                         try:
                             direct_sim = self.runtime.simulate_action(
                                 intent_action,
                                 intent_params,
-                                preview_actor,
+                                fallback_actor,
                             )
                             if direct_sim.valid:
                                 valid = True
                                 error_code = None
                                 hint_zh = ""
+                                preview_actor = fallback_actor
                                 changes = _diff_summary(
                                     direct_sim.diff.to_dict(),
                                     title_resolver=self._resolve_object_title,
@@ -2757,17 +3006,18 @@ class ConsoleService:
                                 f"PRV-{uuid.uuid4().hex[:10]}",
                                 wb.accept_op,
                                 fork_params,
-                                preview_actor,
+                                fallback_actor,
                             )
                             fork_sim = fork_rt.simulate_action(
                                 intent_action,
                                 intent_params,
-                                preview_actor,
+                                fallback_actor,
                             )
                             if fork_sim.valid:
                                 valid = True
                                 error_code = None
                                 hint_zh = ""
+                                preview_actor = fallback_actor
                                 changes = _diff_summary(
                                     fork_sim.diff.to_dict(),
                                     title_resolver=self._resolve_object_title,
@@ -2778,6 +3028,10 @@ class ConsoleService:
                             fork_rt.close()
 
             changes = self._mask_diff_changes(changes, actor)
+            preview_actor_id = preview_actor.actor_id
+            preview_actor_name = preview_actor.label() or str(
+                role_labels.get(preview_actor.role) or preview_actor.role
+            )
             target_blocked = self._blocked_fields_for_actor(target_ot, actor)
             safe_params = {
                 str(k): ("***" if str(k) in target_blocked and v is not None else v)
@@ -2804,6 +3058,8 @@ class ConsoleService:
                 "action": intent_action,
                 "action_label": action_label,
                 "requester_actor_id": requester_id,
+                "preview_actor_id": preview_actor_id,
+                "preview_actor_name": preview_actor_name,
                 "params": safe_params,
             }
             result = {
@@ -2814,6 +3070,8 @@ class ConsoleService:
                 "action_label": action_label,
                 "target_object_type": target_ot,
                 "target_object_id": target_oid,
+                "preview_actor_id": preview_actor_id,
+                "preview_actor_name": preview_actor_name,
                 "changes": changes,
                 "error_code": error_code,
                 "hint_zh": hint_zh,
@@ -2986,6 +3244,7 @@ class ConsoleService:
         *,
         follow_up_run: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self.notify_workers()
         diff_dict = run.get("object_diff") or {"object_changes": [], "link_changes": []}
         return {
             "ok": True,
@@ -5669,6 +5928,10 @@ def create_console_app(
 
     @app.get("/api/meta")
     def api_meta(req: Request) -> dict[str, Any]:
+        return service.get_meta(_actor_from_request(req))
+
+    @app.get("/api/console/bootstrap")
+    def api_console_bootstrap(req: Request) -> dict[str, Any]:
         return service.get_meta(_actor_from_request(req))
 
     @app.get("/api/tbox")

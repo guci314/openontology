@@ -1,13 +1,58 @@
+export type ParticipantKind = 'human' | 'agent' | 'service';
+
 export interface ActorProfile {
   actor_id: string;
   role: string;
   display_name: string;
+  actor_kind?: ParticipantKind;
   unit_id: string;
   unit_name: string;
   title: string;
   badge: string;
   clearance_tags: string[];
   is_admin_ops: boolean;
+}
+
+export interface MemberDirectoryEntry {
+  actor_id: string;
+  display_name: string;
+  actor_kind: ParticipantKind;
+  role: string;
+  role_label: string;
+  title: string;
+  worker_id?: string | null;
+  enabled: boolean;
+  status: string;
+}
+
+export interface AutopilotStatus {
+  running: boolean;
+  poll_interval_seconds: number;
+  last_tick_at: string | null;
+  total_auto_rounds: number;
+  last_error: string | null;
+}
+
+export interface RoleQueueEntrySummary {
+  item_id: string;
+  object_type: string;
+  title: string;
+  card_kind: string;
+  status: string;
+  status_label: string;
+  assignee_role: string;
+  assignee_role_label: string;
+  requester_actor_id: string;
+  claimed_by_actor_id: string;
+  resolved_by_actor_id: string;
+  parent_order_id: string;
+  target_object_type: string;
+  target_object_id: string;
+  intent_action: string;
+  intent_action_label: string;
+  resolution_note: string;
+  relation: 'assigned' | 'claimed' | 'delegated_by_me' | 'completed_by_me';
+  is_active: boolean;
 }
 
 export interface DisplayDictionary {
@@ -77,6 +122,8 @@ export interface ConsoleMeta {
   app_subtitle: string;
   pack_hint: string;
   actor: ActorProfile;
+  actor_directory?: Record<string, MemberDirectoryEntry>;
+  autopilot?: AutopilotStatus | null;
   demo_actor_switch: boolean;
   demo_actors: ActorProfile[];
   display: DisplayDictionary;
@@ -737,6 +784,8 @@ export interface WorkQueuePreviewResponse {
   action_label: string;
   target_object_type: string;
   target_object_id: string;
+  preview_actor_id?: string;
+  preview_actor_name?: string;
   changes: ObjectDeltaSummary[];
   error_code?: string | null;
   hint_zh?: string;
@@ -782,11 +831,15 @@ export interface RoleWorkerSummary {
   display_name: string;
   description: string;
   actor_id: string;
+  actor_kind?: ParticipantKind;
   role: string;
   role_label: string;
   clearance_tags: string[];
   pending_count: number;
   total_inbox_count: number;
+  active_item_count?: number;
+  completed_item_count?: number;
+  work_items?: RoleQueueEntrySummary[];
   autonomy_mode: AutonomyModeName;
   max_value: number | null;
   halted: boolean;
@@ -850,6 +903,7 @@ export interface AppWorkersResponse {
   workers: RoleWorkerSummary[];
   quick_orders: QuickOrderPreset[];
   recent_runs: WorkerStepReportItem[];
+  autopilot?: AutopilotStatus;
 }
 
 export interface AppWorkersTickResponse extends AppWorkersResponse {
@@ -1028,6 +1082,7 @@ export interface FdeAgentsResponse {
     halt_reason?: string;
     workers: RoleWorkerSummary[];
     recent_runs: WorkerStepReportItem[];
+    autopilot?: AutopilotStatus;
   };
   org_units?: FdeOrgUnit[];
 }
@@ -1562,6 +1617,14 @@ export const consoleApi = {
     apiFetch<AppWorkersTickResponse>('/api/app/agents/workers/tick', {
       method: 'POST',
       body: JSON.stringify(payload || { max_rounds: 3 }),
+    }),
+  setAppWorkersAutopilot: (payload: {
+    running: boolean;
+    poll_interval_seconds?: number | null;
+  }) =>
+    apiFetch<AppWorkersResponse>('/api/app/agents/autopilot', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   dispatchQuickOrder: (payload: {
     preset_id?: string | null;

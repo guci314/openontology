@@ -247,6 +247,7 @@ class OrgMember(BaseModel):
     extra_clearance_tags: list[str] = Field(default_factory=list)
     active: bool = True
     auth_token_hash: str = ""
+    participant_kind: Literal["human", "agent", "service"] = "human"
 
 
 class OrgDirectory:
@@ -588,6 +589,8 @@ class OrgDirectory:
                 actor_id=participant.user_id,
                 role=participant.role,
                 clearance_tags=tags,
+                display_name=participant.display_name,
+                actor_kind=participant.participant_kind,
             )
 
     def authenticate_token(

@@ -21,7 +21,10 @@ export const WorkQueueDiffPreview: React.FC<WorkQueueDiffPreviewProps> = ({
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    const isInitialForItem = !preview || preview.item_id !== itemId;
+    if (isInitialForItem) {
+      setLoading(true);
+    }
     const timer = window.setTimeout(() => {
       if (!active) return;
       consoleApi
@@ -30,21 +33,25 @@ export const WorkQueueDiffPreview: React.FC<WorkQueueDiffPreviewProps> = ({
           if (active) setPreview(res);
         })
         .catch(() => {
-          if (active) setPreview(null);
+          if (active && isInitialForItem) setPreview(null);
         })
         .finally(() => {
           if (active) setLoading(false);
         });
-    }, 80);
+    }, isInitialForItem ? 80 : 40);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
   }, [itemId, meta.actor.actor_id, refreshTick]);
 
+  const previewTitle = preview?.preview_actor_name
+    ? `预计变更明细（预演视角：${preview.preview_actor_name}）`
+    : '批准后预计变更明细';
+
   return (
     <div data-testid={`workcard-preview-${itemId}`}>
-      {loading ? (
+      {loading && (!preview || preview.item_id !== itemId) ? (
         <div className="rounded-xl border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-[11px] text-slate-400">
           正在预演批准后的业务字段变更...
         </div>
@@ -53,7 +60,7 @@ export const WorkQueueDiffPreview: React.FC<WorkQueueDiffPreviewProps> = ({
           meta={meta}
           changes={preview?.changes || []}
           compact
-          title="批准后预计变更明细"
+          title={previewTitle}
           emptyText={preview?.hint_zh || '核准通过后将更新该审批事项状态'}
           onInspectObject={onInspectObject}
         />

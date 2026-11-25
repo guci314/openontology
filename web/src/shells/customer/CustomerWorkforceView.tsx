@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  ArrowRight,
   Bot,
   PauseCircle,
   PlayCircle,
@@ -15,12 +17,14 @@ import type {
   AppWorkforceResponse,
   AutonomyModeName,
   ConsoleMeta,
+  RoleQueueEntrySummary,
   SchemaCatalog,
   WorkerStepReportItem,
   WorkforcePolicyUpdatePayload,
 } from '../../api/client';
 import { consoleApi } from '../../api/client';
 import { AutoActionForm } from '../../primitives/AutoActionForm';
+import { ActorBadge } from '../../shell/components/ActorBadge';
 import { displayActionName } from '../../shell/i18nErrorMap';
 
 const MODE_OPTIONS: Array<{ mode: AutonomyModeName; label: string; hint: string }> = [
@@ -58,6 +62,7 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
   onExecuted,
   onInspectObject,
 }) => {
+  const navigate = useNavigate();
   const [workforce, setWorkforce] = useState<AppWorkforceResponse | null>(null);
   const [workersData, setWorkersData] = useState<AppWorkersResponse | null>(null);
   const [latestSteps, setLatestSteps] = useState<WorkerStepReportItem[]>([]);
@@ -131,6 +136,29 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const handleToggleAutopilot = async () => {
+    const nextRunning = !Boolean(workersData?.autopilot?.running);
+    setBusyKey('autopilot-toggle');
+    setErrMsg(null);
+    try {
+      const res = await consoleApi.setAppWorkersAutopilot({ running: nextRunning });
+      setWorkersData(res);
+      await loadWorkforce();
+      onExecuted();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : '切换后台值守状态失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const relationLabel = (rel: RoleQueueEntrySummary['relation']): string => {
+    if (rel === 'claimed') return '正在办理';
+    if (rel === 'delegated_by_me') return '跨岗委派';
+    if (rel === 'completed_by_me') return '已办结';
+    return '待接单';
   };
 
   const roles = workforce?.roles || [];
@@ -241,16 +269,66 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
                 <Bot className="h-4 w-4" />
               </div>
               <div>
-                <h3 className="text-sm font-bold text-slate-900">
-                  自主接单岗位 Agent 运行台
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    自主接单岗位数字员工运行台
+                  </h3>
+                  <span
+                    data-testid="role-agent-autopilot-badge"
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                      workersData.autopilot?.running
+                        ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                        : 'bg-slate-100 text-slate-600 ring-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        workersData.autopilot?.running ? 'animate-pulse bg-emerald-500' : 'bg-slate-400'
+                      }`}
+                    />
+                    <span>
+                      {workersData.autopilot?.running
+                        ? `后台值守运行中${
+                            (workersData.autopilot.total_auto_rounds || 0) > 0
+                              ? ` · 已巡检 ${workersData.autopilot.total_auto_rounds} 轮`
+                              : ''
+                          }`
+                        : '手动巡检模式'}
+                    </span>
+                  </span>
+                </div>
                 <p className="text-[11px] text-slate-500">
-                  各岗位按授权视图巡检收件箱、自动安全预演、跨岗派单接力并在超限或急停时立即止步
+                  各岗位按授权视图监听收件箱事件、自动安全预演、跨岗派单接力并在超限或急停时立即止步
                 </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {canManage && (
+                <button
+                  type="button"
+                  data-testid="role-agent-autopilot-toggle"
+                  disabled={busyKey !== null}
+                  onClick={handleToggleAutopilot}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                    workersData.autopilot?.running
+                      ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                  }`}
+                >
+                  {workersData.autopilot?.running ? (
+                    <>
+                      <PauseCircle className="h-3.5 w-3.5" />
+                      <span>暂停后台值守</span>
+                    </>
+                  ) : (
+                    <>
+                      <PlayCircle className="h-3.5 w-3.5" />
+                      <span>开启后台自动接单</span>
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="role-agent-tick-once-btn"
@@ -270,7 +348,7 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
               >
                 <Zap className="h-3.5 w-3.5" />
                 <span>
-                  {busyKey === 'tick-3' ? '接力执行中...' : '唤醒岗位 Agent 自动接力'}
+                  {busyKey === 'tick-3' ? '接力执行中...' : '唤醒岗位数字员工接力'}
                 </span>
               </button>
             </div>
@@ -320,41 +398,114 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
           )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {workersData.workers.map((w) => (
-              <div
-                key={w.worker_id}
-                data-testid={`role-worker-card-${w.worker_id}`}
-                className={`rounded-xl border p-3.5 text-xs ${
-                  w.halted
-                    ? 'border-rose-200 bg-rose-50/40'
-                    : 'border-slate-200/80 bg-slate-50/40'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+            {workersData.workers.map((w) => {
+              const queueItems = w.work_items || [];
+              const activeQueueCount = w.active_item_count ?? w.pending_count;
+              const completedQueueCount = w.completed_item_count ?? 0;
+              return (
+                <div
+                  key={w.worker_id}
+                  data-testid={`role-worker-card-${w.worker_id}`}
+                  className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 text-xs ${
+                    w.halted
+                      ? 'border-rose-200 bg-rose-50/40'
+                      : 'border-slate-200/80 bg-slate-50/40'
+                  }`}
+                >
                   <div>
-                    <span className="font-bold text-slate-900">{w.display_name}</span>
-                    <span className="ml-2 rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                      {w.role_label}
-                    </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <ActorBadge meta={meta} actorId={w.actor_id} showStatus />
+                        <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                          {w.role_label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
+                          在办 {activeQueueCount} · 完结 {completedQueueCount}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            w.halted
+                              ? 'bg-rose-100 text-rose-700'
+                              : 'bg-emerald-100 text-emerald-700'
+                          }`}
+                        >
+                          {w.halted ? '已熔断暂停' : w.autonomy_mode}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-slate-500">{w.description}</p>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200">
-                      待办 {w.pending_count}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        w.halted
-                          ? 'bg-rose-100 text-rose-700'
-                          : 'bg-emerald-100 text-emerald-700'
-                      }`}
-                    >
-                      {w.halted ? '已熔断暂停' : w.autonomy_mode}
-                    </span>
+
+                  {/* Per-worker inbox penetration */}
+                  <div
+                    data-testid={`worker-queue-${w.worker_id}`}
+                    className="space-y-1.5 rounded-lg border border-slate-200/70 bg-white/90 p-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700">
+                        关联协同清单 ({queueItems.length})
+                      </span>
+                      <button
+                        type="button"
+                        data-testid={`worker-open-inbox-${w.worker_id}`}
+                        onClick={() =>
+                          navigate(`/app/inbox?role=${encodeURIComponent(w.role)}`)
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900"
+                      >
+                        <span>进入该岗位收件箱</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                    {queueItems.length === 0 ? (
+                      <div className="py-1 text-[11px] text-slate-400">
+                        当前无挂起协同事项
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        {queueItems.slice(0, 4).map((entry) => (
+                          <button
+                            key={entry.item_id}
+                            type="button"
+                            onClick={() =>
+                              navigate(
+                                `/app/inbox?role=${encodeURIComponent(
+                                  entry.assignee_role || w.role
+                                )}&focus=${encodeURIComponent(entry.item_id)}`
+                              )
+                            }
+                            className="flex w-full items-center justify-between gap-2 rounded-md border border-slate-100 bg-slate-50/80 px-2 py-1 text-left transition hover:border-indigo-200 hover:bg-indigo-50/40"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`shrink-0 rounded px-1.5 py-0 text-[10px] font-medium ${
+                                  entry.is_active
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-200 text-slate-700'
+                                }`}
+                              >
+                                {entry.status_label || entry.status}
+                              </span>
+                              <span className="shrink-0 text-[10px] text-indigo-700">
+                                [{relationLabel(entry.relation)}]
+                              </span>
+                              <span className="truncate font-medium text-slate-800">
+                                {entry.title}
+                              </span>
+                            </div>
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                              {entry.item_id}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
-                <p className="mt-1.5 text-[11px] text-slate-500">{w.description}</p>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {feedSteps.length > 0 && (
@@ -382,16 +533,28 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
                           <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
                             第 {step.round_index} 轮
                           </span>
-                          <span className="font-semibold text-slate-900">
-                            {step.worker_name}
-                          </span>
+                          <ActorBadge
+                            meta={meta}
+                            actorId={step.actor_id}
+                            compact
+                          />
                           <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
                             {badge.label}
                           </span>
                           {step.item_id && (
-                            <span className="font-mono text-[10px] text-slate-400">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                navigate(
+                                  `/app/inbox?role=${encodeURIComponent(
+                                    step.target_assignee_role || step.actor_role
+                                  )}&focus=${encodeURIComponent(step.item_id || '')}`
+                                )
+                              }
+                              className="font-mono text-[10px] text-indigo-600 underline decoration-indigo-200 underline-offset-2 hover:text-indigo-900"
+                            >
                               {step.item_id}
-                            </span>
+                            </button>
                           )}
                         </div>
                         <p className="mt-1 text-[11px] text-slate-700">{step.summary_zh}</p>

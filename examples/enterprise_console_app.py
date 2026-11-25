@@ -1856,7 +1856,11 @@ def _starship_escalation_builder(**ctx: Any) -> dict[str, Any]:
     }
 
 
-def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
+def build_starship_console(
+    *,
+    demo_actor_switch: bool = True,
+    auto_start_workers: bool = False,
+) -> ConsoleService:
     """Pure fictional M2 blind-test ontology with WorkItem, RoleInbox, and two Role Agents."""
 
     class WarpCore(ObjectType):
@@ -2555,10 +2559,34 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
     )
 
     rt = OntologyRuntime(blind_spec, db_path=":memory:", world_mode="standalone")
-    adm = Actor(actor_id="cmd-kirk", role="admin", clearance_tags={"*"})
-    picard = Actor(actor_id="cmd-picard", role="commander", clearance_tags={"*"})
-    nav_fleet = Actor(actor_id="agent-nav-fleet", role="navigator", clearance_tags={"*"})
-    eng_scotty = Actor(actor_id="agent-eng-scotty", role="chief_engineer", clearance_tags={"*"})
+    adm = Actor(
+        actor_id="cmd-kirk",
+        role="admin",
+        clearance_tags={"*"},
+        display_name="舰队管理员 Kirk",
+        actor_kind="human",
+    )
+    picard = Actor(
+        actor_id="cmd-picard",
+        role="commander",
+        clearance_tags={"*"},
+        display_name="舰队指挥官 Picard",
+        actor_kind="human",
+    )
+    nav_fleet = Actor(
+        actor_id="agent-nav-fleet",
+        role="navigator",
+        clearance_tags={"*"},
+        display_name="领航岗位智能体 Astra",
+        actor_kind="agent",
+    )
+    eng_scotty = Actor(
+        actor_id="agent-eng-scotty",
+        role="chief_engineer",
+        clearance_tags={"*"},
+        display_name="轮机岗位智能体 Scotty",
+        actor_kind="agent",
+    )
 
     star_dir = OrgDirectory(
         units=[
@@ -2601,6 +2629,7 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
                 role="navigator",
                 unit_id="UNIT-NAV",
                 title="全星域自主领航岗位 Agent",
+                participant_kind="agent",
                 extra_clearance_tags=["*"],
                 auth_token_hash=hash_auth_token("tok-starship-nav-agent"),
             ),
@@ -2610,6 +2639,7 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
                 role="chief_engineer",
                 unit_id="UNIT-ENG",
                 title="全星域自主轮机岗位 Agent",
+                participant_kind="agent",
                 extra_clearance_tags=["*"],
                 auth_token_hash=hash_auth_token("tok-starship-eng-agent"),
             ),
@@ -2963,6 +2993,7 @@ def build_starship_console(*, demo_actor_switch: bool = True) -> ConsoleService:
         value_extractor=_starship_value_extractor,
         role_agent_registry=worker_registry,
         quick_orders=starship_quick_orders,
+        auto_start_workers=auto_start_workers,
     )
 
 
@@ -2974,6 +3005,7 @@ def build_console_service(
     assistant_llm_client: Any = None,
     enable_llm_assistant: bool | None = None,
     allow_live_builder_edit: bool = True,
+    auto_start_workers: bool = False,
 ) -> ConsoleService:
     cleaned = str(mode or "standalone").strip().lower()
     if cleaned == "standalone":
@@ -2985,7 +3017,10 @@ def build_console_service(
             cleaned, db_path=db_path, demo_actor_switch=demo_actor_switch
         )
     elif cleaned == "starship":
-        svc = build_starship_console(demo_actor_switch=demo_actor_switch)
+        svc = build_starship_console(
+            demo_actor_switch=demo_actor_switch,
+            auto_start_workers=auto_start_workers,
+        )
     elif cleaned == "medauto":
         try:
             from .medauto_export_extension import build_medauto_console
@@ -3006,6 +3041,8 @@ def build_console_service(
     if enable_llm_assistant is not None:
         svc.enable_llm_assistant = enable_llm_assistant
     svc.allow_live_builder_edit = bool(allow_live_builder_edit)
+    if auto_start_workers and getattr(svc, "role_agent_registry", None) is not None:
+        svc.start_worker_autopilot()
     return svc
 
 
@@ -3024,7 +3061,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     import uvicorn
 
-    svc = build_console_service(mode=args.mode, db_path=args.db_path, demo_actor_switch=True)
+    svc = build_console_service(
+        mode=args.mode,
+        db_path=args.db_path,
+        demo_actor_switch=True,
+        auto_start_workers=True,
+    )
     app = create_console_app(svc)
     print(f"[WO-26] Starting Enterprise Console ({args.mode}) at http://{args.host}:{args.port}")
     try:

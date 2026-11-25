@@ -392,6 +392,18 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
               <span className="font-bold text-slate-900">
                 在岗岗位 Agent 实例编队 ({roleWorkers?.active_worker_count ?? workerList.filter((w) => w.enabled !== false).length}/{workerList.length})
               </span>
+              <span
+                data-testid="fde-autopilot-status-badge"
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ${
+                  roleWorkers?.autopilot?.running
+                    ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                    : 'bg-slate-100 text-slate-600 ring-slate-200'
+                }`}
+              >
+                {roleWorkers?.autopilot?.running
+                  ? '后台守护进程：运行中'
+                  : '后台守护进程：待机'}
+              </span>
               {roleWorkers?.work_item_types && roleWorkers.work_item_types.length > 0 && (
                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
                   WorkItem: {roleWorkers.work_item_types.join(', ')}
@@ -454,7 +466,7 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
                       </div>
                     </div>
                     <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200/80">
-                      待办 {w.pending_count} · {w.autonomy_mode}
+                      待办 {w.pending_count} · 在办 {w.active_item_count ?? w.pending_count} · 完结 {w.completed_item_count ?? 0} · {w.autonomy_mode}
                       {w.max_value !== null ? ` ≤ ${w.max_value}` : ''}
                     </span>
                   </div>

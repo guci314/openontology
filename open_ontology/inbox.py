@@ -406,11 +406,13 @@ class RoleInbox:
             active_set = set(desc.active_statuses)
             for obj in visible_objs:
                 normalized = _normalize_work_item(obj, desc)
-                if not include_completed and normalized["status"] not in active_set:
+                is_active = normalized["status"] in active_set
+                if not include_completed and not is_active:
                     continue
                 if assigned_only and normalized["assignee_role"]:
                     if normalized["assignee_role"] != actor.role:
                         continue
+                normalized["is_active"] = is_active
                 items.append(normalized)
         items.sort(key=lambda it: (str(it["status"]), str(it["item_id"])))
         return items

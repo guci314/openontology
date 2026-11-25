@@ -391,6 +391,13 @@ class _WorkersTickPayload(BaseModel):
     worker_id: str | None = None
 
 
+class _AutopilotTogglePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    running: bool
+    poll_interval_seconds: float | None = None
+
+
 class _QuickOrderDispatchPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -418,6 +425,13 @@ def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
             "workers": [],
             "quick_orders": quick_orders,
             "recent_runs": [],
+            "autopilot": {
+                "running": False,
+                "poll_interval_seconds": 1.0,
+                "last_tick_at": None,
+                "total_auto_rounds": 0,
+                "last_error": None,
+            },
         }
 
     snap = reg.snapshot(
@@ -709,6 +723,7 @@ def create_surfaces_router(service: Any) -> APIRouter:
                         payload.mode,
                         max_value=payload.max_value,
                     )
+            service.notify_workers()
             return _build_workforce_snapshot(service, actor)
 
     # -- Phase 2 Customer Work-Queue Preview & Generic Interactive Card ----
@@ -746,6 +761,23 @@ def create_surfaces_router(service: Any) -> APIRouter:
                 "can_dispatch": True,
                 "quick_orders": [dict(q) for q in (getattr(service, "quick_orders", None) or ())],
             }
+
+    @router.post("/api/app/agents/autopilot")
+    def api_app_toggle_workers_autopilot(
+        payload: _AutopilotTogglePayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            service._require_admin_ops(actor)
+            if payload.running:
+                service.start_worker_autopilot(
+                    poll_interval_seconds=payload.poll_interval_seconds,
+                )
+            else:
+                service.stop_worker_autopilot()
+            service.notify_workers()
+            return _build_role_workers_snapshot(service, actor)
 
     @router.post("/api/app/agents/workers/dispatch")
     def api_app_dispatch_quick_order(
@@ -804,6 +836,7 @@ def create_surfaces_router(service: Any) -> APIRouter:
 
             rid = (payload.run_id or "").strip() or f"ORD-{uuid.uuid4().hex[:10].upper()}"
             run = service.runtime.submit_action(rid, act_name, act_params, dispatch_actor)
+            service.notify_workers()
             order_id: str | None = None
             for ch in (run.get("object_diff") or {}).get("object_changes") or ():
                 if ch.get("kind") == "create" and ch.get("object_id"):

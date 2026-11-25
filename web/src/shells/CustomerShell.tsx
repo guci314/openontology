@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, NavLink, Route, Routes } from 'react-router-dom';
 import {
   Activity,
@@ -194,6 +194,69 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
 }) => {
   const [recentChanges, setRecentChanges] = useState<ObjectDeltaSummary[]>([]);
   const [actionOpen, setActionOpen] = useState(false);
+  const [liveSyncTick, setLiveSyncTick] = useState(0);
+  const [autopilotRunning, setAutopilotRunning] = useState<boolean>(
+    Boolean(meta.autopilot?.running)
+  );
+  const lastWorkerSigRef = useRef<string>('');
+
+  useEffect(() => {
+    setAutopilotRunning(Boolean(meta.autopilot?.running));
+  }, [meta.autopilot?.running]);
+
+  useEffect(() => {
+    let active = true;
+    const syncOnce = async (recordInitial: boolean) => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const res = await consoleApi.getAppWorkers();
+        if (!active) return;
+        const nextRunning = Boolean(res.enabled && res.autopilot?.running);
+        setAutopilotRunning(nextRunning);
+        const sig = [
+          String(nextRunning),
+          String(res.autopilot?.total_auto_rounds || 0),
+          String(res.emergency_halt),
+          String(res.recent_runs?.[0]?.step_id || ''),
+          ...res.workers.map(
+            (w) =>
+              `${w.worker_id}:${w.pending_count}:${w.active_item_count ?? 0}:${
+                w.completed_item_count ?? 0
+              }:${w.status || ''}`
+          ),
+        ].join('|');
+        if (lastWorkerSigRef.current && lastWorkerSigRef.current !== sig) {
+          setLiveSyncTick((t) => t + 1);
+        } else if (recordInitial && !lastWorkerSigRef.current) {
+          lastWorkerSigRef.current = sig;
+          return;
+        }
+        lastWorkerSigRef.current = sig;
+      } catch {
+        // silent background sync ignores transient errors
+      }
+    };
+
+    if (!autopilotRunning) {
+      if (meta.autopilot === undefined) {
+        syncOnce(true);
+      }
+      return () => {
+        active = false;
+      };
+    }
+
+    syncOnce(true);
+    const intervalId = window.setInterval(() => {
+      syncOnce(false);
+    }, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [autopilotRunning, meta.autopilot, refreshTick]);
+
+  const effectiveTick = refreshTick + liveSyncTick;
 
   const navCls = ({ isActive }: { isActive: boolean }) =>
     `inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs xl:text-sm font-medium transition ${
@@ -297,13 +360,13 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
                   meta={meta}
                   schema={schema}
                   pack={pack}
-                  refreshTick={refreshTick}
+                  refreshTick={effectiveTick}
                   requireRejectReason
                   renderItemPreview={(item) => (
                     <WorkQueueDiffPreview
                       meta={meta}
                       itemId={item.object_id}
-                      refreshTick={refreshTick}
+                      refreshTick={effectiveTick}
                       onInspectObject={onInspectObject}
                     />
                   )}
@@ -366,7 +429,7 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
               <CustomerWorkforceView
                 meta={meta}
                 schema={schema}
-                refreshTick={refreshTick}
+                refreshTick={effectiveTick}
                 onExecuted={onRefresh}
                 onInspectObject={onInspectObject}
               />
@@ -379,7 +442,7 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
                 meta={meta}
                 schema={schema}
                 pack={pack}
-                refreshTick={refreshTick}
+                refreshTick={effectiveTick}
               />
             }
           />

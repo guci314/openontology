@@ -9,10 +9,12 @@ respecting autonomy ceilings, escalations, and global/role emergency halts).
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import re
 import threading
+import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
@@ -24,6 +26,17 @@ from .runtime import OntologyRuntime, SimulationResult
 from .spec import Actor, InvariantError, ObjectNotFoundError, OntologySpec, OpenOntologyError
 
 _VALID_ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+_DEFAULT_STATUS_LABELS: dict[str, str] = {
+    "OPEN": "待接单",
+    "CLAIMED": "办理中",
+    "IN_PROGRESS": "办理中",
+    "SLA_BREACHED": "已超时",
+    "ESCALATED": "已转人工审批",
+    "COMPLETED": "已办结",
+    "REJECTED": "已驳回",
+    "CANCELLED": "已取消",
+}
 
 
 def _worker_not_found(worker_id: str) -> ObjectNotFoundError:
@@ -358,9 +371,15 @@ class RoleAgentWorker:
         self.llm_invoker = llm_invoker
 
     def resolve_actor(self) -> Actor:
-        if callable(self._actor_or_factory):
-            return self._actor_or_factory()
-        return self._actor_or_factory
+        raw = self._actor_or_factory() if callable(self._actor_or_factory) else self._actor_or_factory
+        if raw.actor_kind != "agent" or not raw.display_name:
+            return raw.model_copy(
+                update={
+                    "display_name": raw.display_name or self.display_name,
+                    "actor_kind": "agent",
+                }
+            )
+        return raw
 
     def process_items(
         self,
@@ -380,12 +399,16 @@ class RoleAgentWorker:
             include_completed=False,
             assigned_only=True,
         )
-        eligible = [
-            it
-            for it in pending_items
-            if it.get("card_kind") != "APPROVAL"
-            and (allowed_item_ids is None or it["item_id"] in allowed_item_ids)
-        ]
+        eligible: list[dict[str, Any]] = []
+        for it in pending_items:
+            if it.get("card_kind") == "APPROVAL":
+                continue
+            claimed_by = str(it.get("claimed_by_actor_id") or "").strip()
+            if claimed_by and claimed_by != actor.actor_id:
+                continue
+            if allowed_item_ids is not None and it["item_id"] not in allowed_item_ids:
+                continue
+            eligible.append(it)
 
         act_labels = (display or {}).get("actions") or {}
         role_labels = (display or {}).get("roles") or {}
@@ -755,6 +778,95 @@ class RoleAgentWorker:
         return reports
 
 
+def _collect_worker_work_items(
+    runtime: OntologyRuntime,
+    actor: Actor,
+    *,
+    display: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Collect active + recent completed WorkItems relevant to ``actor`` under RLS."""
+    visible = RoleInbox.poll_inbox(
+        runtime,
+        actor,
+        include_completed=True,
+        assigned_only=False,
+    )
+    role_labels = (display or {}).get("roles") or {}
+    act_labels = (display or {}).get("actions") or {}
+    status_labels = {
+        **_DEFAULT_STATUS_LABELS,
+        **((display or {}).get("statuses") or {}),
+    }
+
+    active_rows: list[dict[str, Any]] = []
+    done_rows: list[dict[str, Any]] = []
+    completed_count = 0
+
+    for it in visible:
+        assignee_role = str(it.get("assignee_role") or "").strip()
+        requester_id = str(it.get("requester_actor_id") or "").strip()
+        claimed_by = str(it.get("claimed_by_actor_id") or "").strip()
+        resolved_by = str(it.get("resolved_by_actor_id") or "").strip()
+        is_active = bool(it.get("is_active"))
+
+        relation: str | None = None
+        if is_active:
+            if claimed_by == actor.actor_id:
+                relation = "claimed"
+            elif assignee_role == actor.role and not claimed_by:
+                relation = "assigned"
+            elif requester_id == actor.actor_id:
+                relation = "delegated_by_me"
+            elif resolved_by == actor.actor_id:
+                relation = "completed_by_me"
+        else:
+            if resolved_by == actor.actor_id:
+                relation = "completed_by_me"
+            elif claimed_by == actor.actor_id:
+                relation = "claimed"
+            elif requester_id == actor.actor_id:
+                relation = "delegated_by_me"
+            elif assignee_role == actor.role and not claimed_by and not resolved_by:
+                relation = "assigned"
+
+        if relation is None:
+            continue
+
+        status_val = str(it.get("status") or "").strip()
+        intent_act = str(it.get("intent_action") or "").strip()
+        entry = {
+            "item_id": str(it["item_id"]),
+            "object_type": str(it["object_type"]),
+            "title": str(it.get("title") or it["item_id"]),
+            "card_kind": str(it.get("card_kind") or "EXECUTION"),
+            "status": status_val,
+            "status_label": str(status_labels.get(status_val) or status_val),
+            "assignee_role": assignee_role,
+            "assignee_role_label": str(role_labels.get(assignee_role) or assignee_role),
+            "requester_actor_id": requester_id,
+            "claimed_by_actor_id": claimed_by,
+            "resolved_by_actor_id": resolved_by,
+            "parent_order_id": str(it.get("parent_order_id") or ""),
+            "target_object_type": str(it.get("target_object_type") or ""),
+            "target_object_id": str(it.get("target_object_id") or ""),
+            "intent_action": intent_act,
+            "intent_action_label": str(act_labels.get(intent_act) or intent_act) if intent_act else "",
+            "resolution_note": str(it.get("resolution_note") or ""),
+            "relation": relation,
+            "is_active": is_active,
+        }
+        if is_active:
+            active_rows.append(entry)
+        else:
+            if status_val == "COMPLETED":
+                completed_count += 1
+            done_rows.append(entry)
+
+    active_rows.sort(key=lambda r: (r["status"], r["item_id"]))
+    done_rows.sort(key=lambda r: r["item_id"], reverse=True)
+    return ([*active_rows, *done_rows[:20]], len(active_rows), completed_count)
+
+
 def _serialize_worker(
     worker: RoleAgentWorker,
     runtime: OntologyRuntime,
@@ -773,7 +885,20 @@ def _serialize_worker(
         include_completed=False,
         assigned_only=True,
     )
-    exec_pending = [it for it in pending if it.get("card_kind") != "APPROVAL"]
+    exec_pending = [
+        it
+        for it in pending
+        if it.get("card_kind") != "APPROVAL"
+        and (
+            not str(it.get("claimed_by_actor_id") or "").strip()
+            or str(it.get("claimed_by_actor_id") or "").strip() == actor.actor_id
+        )
+    ]
+    work_items, active_item_count, completed_item_count = _collect_worker_work_items(
+        runtime,
+        actor,
+        display=display,
+    )
     halted = bool(policy.emergency_halt or actor.role in halted_roles)
     status = "PAUSED" if not worker.enabled else ("HALTED" if halted else "ONLINE")
     return {
@@ -781,11 +906,15 @@ def _serialize_worker(
         "display_name": worker.display_name,
         "description": worker.description,
         "actor_id": actor.actor_id,
+        "actor_kind": actor.actor_kind,
         "role": actor.role,
         "role_label": str(role_labels.get(actor.role) or actor.role),
         "clearance_tags": sorted(actor.clearance_tags),
         "pending_count": len(exec_pending),
         "total_inbox_count": len(pending),
+        "active_item_count": active_item_count,
+        "completed_item_count": completed_item_count,
+        "work_items": work_items,
         "autonomy_mode": rule.mode,
         "max_value": rule.max_value,
         "halted": halted,
@@ -800,12 +929,20 @@ def _serialize_worker(
 
 
 class RoleAgentRegistry:
-    """Thread-safe registry coordinating autonomous ``RoleAgentWorker`` ticks."""
+    """Thread-safe registry coordinating autonomous ``RoleAgentWorker`` ticks & autopilot."""
 
     def __init__(self, workers: Sequence[RoleAgentWorker] = ()) -> None:
         self._lock = threading.RLock()
         self._workers: list[RoleAgentWorker] = list(workers)
         self._recent_runs: list[WorkerStepReport] = []
+        self._autopilot_thread: threading.Thread | None = None
+        self._autopilot_stop = threading.Event()
+        self._autopilot_wake = threading.Event()
+        self._autopilot_poll_interval: float = 1.0
+        self._autopilot_last_tick_at: str | None = None
+        self._autopilot_total_rounds: int = 0
+        self._autopilot_last_error: str | None = None
+        self._last_auto_signature: Any = None
 
     def list_workers(self) -> list[RoleAgentWorker]:
         with self._lock:
@@ -916,6 +1053,8 @@ class RoleAgentRegistry:
                 actor_id=clean_actor_id,
                 role=clean_role,
                 clearance_tags=tags_set,
+                display_name=clean_name,
+                actor_kind="agent",
             )
             worker = RoleAgentWorker(
                 worker_id=wid,
@@ -1075,9 +1214,133 @@ class RoleAgentRegistry:
                 "work_item_types": work_item_types,
                 "emergency_halt": bool(policy.emergency_halt),
                 "halt_reason": str(policy.halt_reason or ""),
+                "autopilot": self.autopilot_status(),
                 "workers": workers_out,
                 "recent_runs": runs_out,
             }
+
+    def _compute_auto_signature_unlocked(
+        self,
+        runtime: OntologyRuntime,
+        autonomy_controller: AutonomyRampController,
+    ) -> tuple[Any, ...]:
+        rt_fp = json.dumps(runtime.state_fingerprint(), sort_keys=True, default=str)
+        policy = autonomy_controller.policy
+        rules_sig = tuple(
+            (r.action, r.actor_role, r.roles, r.mode, r.ceiling_field, r.max_value)
+            for r in policy.rules
+        )
+        policy_sig = (
+            policy.default_mode,
+            bool(policy.emergency_halt),
+            tuple(policy.halted_roles),
+            str(policy.halt_reason or ""),
+            rules_sig,
+        )
+        workers_sig = tuple(
+            (
+                w.worker_id,
+                bool(w.enabled),
+                w.resolve_actor().actor_id,
+                w.resolve_actor().role,
+            )
+            for w in self._workers
+        )
+        return (rt_fp, policy_sig, workers_sig)
+
+    def autopilot_status(self) -> dict[str, Any]:
+        with self._lock:
+            running = bool(
+                self._autopilot_thread is not None and self._autopilot_thread.is_alive()
+            )
+            return {
+                "running": running,
+                "poll_interval_seconds": float(self._autopilot_poll_interval),
+                "last_tick_at": self._autopilot_last_tick_at,
+                "total_auto_rounds": int(self._autopilot_total_rounds),
+                "last_error": self._autopilot_last_error,
+            }
+
+    def notify_work_changed(self) -> None:
+        self._autopilot_wake.set()
+
+    def start_autopilot(
+        self,
+        runtime_getter: Callable[[], OntologyRuntime],
+        autonomy_getter: Callable[[], AutonomyRampController],
+        *,
+        lock: threading.RLock | threading.Lock | None = None,
+        display_getter: Callable[[], Mapping[str, Any]] | None = None,
+        poll_interval_seconds: float = 1.0,
+        max_rounds_per_wake: int = 4,
+    ) -> None:
+        interval = max(0.05, float(poll_interval_seconds))
+        rounds_cap = max(1, min(int(max_rounds_per_wake), 10))
+        with self._lock:
+            if self._autopilot_thread is not None and self._autopilot_thread.is_alive():
+                self._autopilot_poll_interval = interval
+                self._autopilot_wake.set()
+                return
+            self._autopilot_stop.clear()
+            self._autopilot_wake.clear()
+            self._autopilot_poll_interval = interval
+            self._autopilot_last_error = None
+            self._last_auto_signature = None
+
+            def _loop() -> None:
+                while not self._autopilot_stop.is_set():
+                    try:
+                        guard = lock if lock is not None else nullcontext()
+                        with guard:
+                            rt = runtime_getter()
+                            ctrl = autonomy_getter()
+                            disp = display_getter() if display_getter is not None else None
+                            with self._lock:
+                                cur_sig = self._compute_auto_signature_unlocked(rt, ctrl)
+                                has_active = any(w.enabled for w in self._workers)
+                                if cur_sig != self._last_auto_signature and has_active:
+                                    res = self.tick(
+                                        rt,
+                                        ctrl,
+                                        max_rounds=rounds_cap,
+                                        display=disp,
+                                        record_idle=False,
+                                    )
+                                    self._autopilot_last_tick_at = _utc_now_iso()
+                                    self._autopilot_total_rounds += int(
+                                        res.get("rounds_executed") or 0
+                                    )
+                                    post_sig = self._compute_auto_signature_unlocked(rt, ctrl)
+                                    self._last_auto_signature = post_sig
+                                else:
+                                    self._last_auto_signature = cur_sig
+                                self._autopilot_last_error = None
+                    except Exception as exc:  # pragma: no cover - defensive daemon boundary
+                        with self._lock:
+                            self._autopilot_last_error = str(exc)
+
+                    self._autopilot_wake.wait(timeout=self._autopilot_poll_interval)
+                    self._autopilot_wake.clear()
+
+            t = threading.Thread(
+                target=_loop,
+                name="open-ontology-role-agent-autopilot",
+                daemon=True,
+            )
+            self._autopilot_thread = t
+            self._autopilot_wake.set()
+            t.start()
+
+    def stop_autopilot(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            self._autopilot_stop.set()
+            self._autopilot_wake.set()
+            thread = self._autopilot_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.1, float(timeout)))
+        with self._lock:
+            if self._autopilot_thread is thread and (thread is None or not thread.is_alive()):
+                self._autopilot_thread = None
 
     def tick(
         self,
@@ -1087,6 +1350,7 @@ class RoleAgentRegistry:
         max_rounds: int = 3,
         worker_id: str | None = None,
         display: Mapping[str, Any] | None = None,
+        record_idle: bool = True,
     ) -> dict[str, Any]:
         """Run up to ``max_rounds`` deterministic poll-simulate-execute/relay rounds."""
         with self._lock:
@@ -1127,6 +1391,10 @@ class RoleAgentRegistry:
                         str(it["item_id"])
                         for it in pending
                         if it.get("card_kind") != "APPROVAL"
+                        and (
+                            not str(it.get("claimed_by_actor_id") or "").strip()
+                            or str(it.get("claimed_by_actor_id") or "").strip() == actor.actor_id
+                        )
                     }
 
                 round_steps: list[WorkerStepReport] = []
@@ -1150,7 +1418,7 @@ class RoleAgentRegistry:
                 if not progressed:
                     break
 
-            if not steps and active_targets:
+            if not steps and active_targets and record_idle:
                 for w in active_targets:
                     actor = w.resolve_actor()
                     steps.append(
@@ -1168,7 +1436,38 @@ class RoleAgentRegistry:
                         )
                     )
 
-            self._recent_runs.extend(steps)
+            steps_to_record: list[WorkerStepReport] = []
+            for st in steps:
+                if not record_idle and st.outcome in (
+                    "IDLE",
+                    "WAITING_SUBTASK",
+                    "SHADOW_RECORDED",
+                    "EMERGENCY_HALTED",
+                    "BLOCKED",
+                ):
+                    if st.outcome == "IDLE":
+                        continue
+                    prev_same = next(
+                        (
+                            prev
+                            for prev in reversed(self._recent_runs)
+                            if prev.worker_id == st.worker_id and prev.item_id == st.item_id
+                        ),
+                        None,
+                    )
+                    if prev_same is not None and (
+                        prev_same.outcome,
+                        prev_same.spawned_item_id,
+                        prev_same.simulated_error_code,
+                    ) == (
+                        st.outcome,
+                        st.spawned_item_id,
+                        st.simulated_error_code,
+                    ):
+                        continue
+                steps_to_record.append(st)
+
+            self._recent_runs.extend(steps_to_record)
             if len(self._recent_runs) > 100:
                 self._recent_runs = self._recent_runs[-100:]
 

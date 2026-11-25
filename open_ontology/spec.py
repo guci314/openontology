@@ -160,6 +160,12 @@ class Actor(BaseModel):
     actor_id: str
     role: str
     clearance_tags: set[str] = Field(default_factory=set)
+    display_name: str = ""
+    actor_kind: Literal["human", "agent", "service"] = "human"
+
+    def label(self) -> str:
+        """Return the human-readable actor label, falling back to ``actor_id``."""
+        return self.display_name or self.actor_id
 
     # -- RLS ---------------------------------------------------------------
     def has_access(self, object_security_tags: Iterable[str] | None) -> bool:
