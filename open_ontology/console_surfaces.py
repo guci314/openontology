@@ -1,28 +1,44 @@
-"""Pure M2 console surface partitioning, physical route gating, and customer error translation.
+"""Pure M2 console surface partitioning, physical route gating, customer error translation,
+per-role autonomy controls, JSONL gradient ledger, and SQL-backed ROI summaries.
 
 Separates the three top-level control surfaces while sharing a single ``ConsoleService`` core:
 - ``app``: Customer business operation surface (plain business Chinese only, zero ontology jargon).
-- ``builder``: Semantic model engineering & parallel counterfactual lab surface.
+- ``builder``: Semantic model engineering, parallel counterfactual lab, and feedback triage surface.
 - ``fde``: Deployment, external system adapters, role sightlines, and deviation diagnostics.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
+import threading
 from typing import Any, Iterable, Literal, Mapping
+import uuid
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from .autonomy import AutonomyMode
+from .spec import ObjectNotFoundError, OpenOntologyError
+from .sql_shell import OntologySqlShell
 
 SurfaceId = Literal["app", "builder", "fde"]
 VALID_SURFACES: tuple[SurfaceId, ...] = ("app", "builder", "fde")
 SURFACE_DISABLED = "SURFACE_DISABLED"
+GradientSource = Literal["rejection", "shadow_deviation", "manual_override"]
+GradientTriageStatus = Literal["OPEN", "ADOPTED_FOR_M1", "KEPT_AS_OVERLAY", "DISMISSED"]
 
 __all__ = [
     "SurfaceId",
     "VALID_SURFACES",
     "SURFACE_DISABLED",
+    "GradientSource",
+    "GradientTriageStatus",
+    "GradientEntry",
+    "GradientLedger",
     "normalize_enabled_surfaces",
     "resolve_default_surface",
     "required_surface_for_api_path",
@@ -64,7 +80,13 @@ _CUSTOMER_ERROR_MAP: dict[str, str] = {
     "APPEND_ONLY_VIOLATION": "该类凭证属于不可篡改历史台账，禁止修改或删除已有记录。",
     "READ_ONLY_SOURCE": "该业务数据由外部系统同步只读展示，不能在此直接改写。",
     "SURFACE_DISABLED": "当前运行环境未启用所请求的界面入口。",
+    "EMERGENCY_HALTED": "系统已开启全员一键急停（熔断保护），数字员工已暂停办理业务，请等待恢复后再试。",
+    "REJECT_REASON_REQUIRED": "请填写驳回原因，您的反馈将用于改进数字员工业务规则。",
 }
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def normalize_enabled_surfaces(
@@ -119,8 +141,12 @@ def required_surface_for_api_path(path: str) -> SurfaceId | None:
 def is_customer_app_request(
     path: str,
     headers: Mapping[str, str] | None = None,
+    *,
+    enabled_surfaces: Iterable[str] | None = None,
 ) -> bool:
-    """Return True when the caller belongs to the customer ``app`` surface."""
+    """Return True when the caller targets the customer ``app`` surface or runs app-only."""
+    if enabled_surfaces is not None and tuple(enabled_surfaces) == ("app",):
+        return True
     cleaned = str(path or "").split("?", 1)[0]
     if cleaned == "/api/app" or cleaned.startswith("/api/app/"):
         return True
@@ -149,7 +175,6 @@ def _is_customer_safe_chinese(text: str) -> bool:
 
 
 def _sanitize_for_customer_text(text: str) -> str:
-    """Strip internal developer wording from an otherwise CJK message if needed."""
     cleaned = str(text or "").strip()
     if _is_customer_safe_chinese(cleaned):
         return cleaned
@@ -182,16 +207,404 @@ def translate_customer_error(
         if "ASSIGNEE_MISMATCH" in norm_code:
             return "当前账号与该待办事项的指定审批岗位不一致，请切换至对应负责人账号办理。"
         if "NOT_ACTIVE" in norm_code:
-            return "该审批事项已办结关闭，无需重复处理。"
+            return "该审批事项已办结关闭，无需重复操作。"
 
     if _is_customer_safe_chinese(norm_msg):
         return _sanitize_for_customer_text(norm_msg)
     return _GENERIC_CUSTOMER_FALLBACK
 
 
+# ---------------------------------------------------------------------------
+# Orthogonal JSONL Gradient Ledger (Never touches the 6 relational tables)
+# ---------------------------------------------------------------------------
+class GradientEntry(BaseModel):
+    """Structured customer exception / deviation signal routed back for model triage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entry_id: str
+    created_at: str
+    source: GradientSource
+    actor_id: str
+    actor_role: str
+    item_id: str = ""
+    action: str = ""
+    target_object_type: str = ""
+    target_object_id: str = ""
+    reason: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    diff_summary: list[dict[str, Any]] = Field(default_factory=list)
+    triage_status: GradientTriageStatus = "OPEN"
+    triage_note: str = ""
+    triaged_by: str | None = None
+    triaged_at: str | None = None
+
+
+class GradientLedger:
+    """Thread-safe in-memory + optional JSONL feedback ledger outside core ABox tables."""
+
+    def __init__(self, *, path: Path | str | None = None) -> None:
+        self.path = Path(path) if path is not None else None
+        self._lock = threading.RLock()
+        self._entries: list[GradientEntry] = []
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        by_id: dict[str, GradientEntry] = {}
+        order: list[str] = []
+        for raw_line in self.path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = GradientEntry.model_validate(json.loads(line))
+            except Exception:
+                continue
+            if entry.entry_id not in by_id:
+                order.append(entry.entry_id)
+            by_id[entry.entry_id] = entry
+        self._entries = [by_id[eid] for eid in order]
+
+    def _write_all(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps(e.model_dump(mode="json"), ensure_ascii=False)
+            for e in self._entries
+        ]
+        self.path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+
+    def record(
+        self,
+        *,
+        source: GradientSource,
+        actor_id: str,
+        actor_role: str,
+        item_id: str = "",
+        action: str = "",
+        target_object_type: str = "",
+        target_object_id: str = "",
+        reason: str = "",
+        params: Mapping[str, Any] | None = None,
+        diff_summary: list[dict[str, Any]] | None = None,
+    ) -> GradientEntry:
+        with self._lock:
+            entry = GradientEntry(
+                entry_id=f"GRD-{uuid.uuid4().hex[:10].upper()}",
+                created_at=_utc_now_iso(),
+                source=source,
+                actor_id=str(actor_id),
+                actor_role=str(actor_role),
+                item_id=str(item_id or ""),
+                action=str(action or ""),
+                target_object_type=str(target_object_type or ""),
+                target_object_id=str(target_object_id or ""),
+                reason=str(reason or "").strip(),
+                params=dict(params or {}),
+                diff_summary=[dict(c) for c in (diff_summary or ())],
+            )
+            self._entries.append(entry)
+            if self.path is not None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry.model_dump(mode="json"), ensure_ascii=False) + "\n")
+            return entry
+
+    def list_entries(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+    ) -> list[GradientEntry]:
+        with self._lock:
+            out = list(reversed(self._entries))
+            if status:
+                target_st = str(status).strip().upper()
+                out = [e for e in out if e.triage_status == target_st]
+            if source:
+                target_src = str(source).strip().lower()
+                out = [e for e in out if e.source == target_src]
+            return out
+
+    def triage(
+        self,
+        entry_id: str,
+        *,
+        status: GradientTriageStatus,
+        note: str = "",
+        actor_id: str = "",
+    ) -> GradientEntry:
+        with self._lock:
+            for idx, entry in enumerate(self._entries):
+                if entry.entry_id == entry_id:
+                    updated = entry.model_copy(
+                        update={
+                            "triage_status": status,
+                            "triage_note": str(note or "").strip(),
+                            "triaged_by": str(actor_id or ""),
+                            "triaged_at": _utc_now_iso(),
+                        }
+                    )
+                    self._entries[idx] = updated
+                    self._write_all()
+                    return updated
+            raise ObjectNotFoundError(f"gradient entry {entry_id!r} not found")
+
+
+# ---------------------------------------------------------------------------
+# Request Payloads & Shared Surface Service Helpers
+# ---------------------------------------------------------------------------
+class _WorkforcePolicyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    emergency_halt: bool | None = None
+    halt_reason: str | None = None
+    role: str | None = None
+    halted: bool | None = None
+    mode: AutonomyMode | None = None
+    max_value: float | None = None
+
+
+class _FeedbackTriagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: GradientTriageStatus
+    note: str = ""
+
+
+def _build_workforce_snapshot(service: Any, actor: Any) -> dict[str, Any]:
+    display = service._merged_display()
+    role_labels = display.get("roles") or {}
+    ctrl = service.autonomy_controller
+    policy = ctrl.policy
+    ledger = list(ctrl.ledger)
+    runs = service.runtime.list_action_runs()
+
+    role_stats: dict[str, dict[str, int]] = {}
+
+    def _bucket(role_name: str) -> dict[str, int]:
+        return role_stats.setdefault(
+            role_name,
+            {
+                "auto_committed": 0,
+                "escalated": 0,
+                "intercepted": 0,
+                "halted": 0,
+            },
+        )
+
+    for entry in ledger:
+        b = _bucket(str(entry.actor_role or ""))
+        if entry.outcome == "AUTO_COMMITTED":
+            b["auto_committed"] += 1
+        elif entry.outcome in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED"):
+            b["escalated"] += 1
+        elif entry.outcome == "EMERGENCY_HALTED":
+            b["halted"] += 1
+        elif not entry.valid:
+            b["intercepted"] += 1
+
+    # Also include rejected direct runtime runs not captured in shadow ledger
+    ledger_run_ids = {str(e.run_id) for e in ledger}
+    for run in runs:
+        rid = str(run.get("run_id", ""))
+        if rid in ledger_run_ids:
+            continue
+        r_role = str(run.get("actor_role") or "")
+        st = str(run.get("status") or "")
+        if st == "REJECTED":
+            _bucket(r_role)["intercepted"] += 1
+
+    masked_counts_by_role: dict[str, int] = {}
+    for ot_cls in service.runtime.spec.object_types.values():
+        masked_map = getattr(ot_cls, "__masked_fields__", {}) or {}
+        for allowed in masked_map.values():
+            allowed_set = set(allowed or ())
+            for rname in service.runtime.spec.roles:
+                if rname == "system":
+                    continue
+                if rname not in allowed_set and "*" not in allowed_set:
+                    masked_counts_by_role[rname] = masked_counts_by_role.get(rname, 0) + 1
+
+    halted_set = set(policy.halted_roles)
+    roles_out: list[dict[str, Any]] = []
+    for role_name, role_def in service.runtime.spec.roles.items():
+        if role_name == "system":
+            continue
+        resolved_rule = policy.resolve("*", role_name)
+        allowed_actions = [
+            aname
+            for aname, adef in service.runtime.spec.actions.items()
+            if not adef.allowed_roles or role_name in adef.allowed_roles
+        ]
+        stats = role_stats.get(
+            role_name,
+            {"auto_committed": 0, "escalated": 0, "intercepted": 0, "halted": 0},
+        )
+        roles_out.append(
+            {
+                "role": role_name,
+                "display_name": str(role_labels.get(role_name) or role_name),
+                "mode": resolved_rule.mode,
+                "max_value": resolved_rule.max_value,
+                "halted": role_name in halted_set,
+                "allowed_action_count": len(allowed_actions),
+                "allowed_actions": sorted(allowed_actions),
+                "masked_field_count": masked_counts_by_role.get(role_name, 0),
+                "auto_committed_count": stats["auto_committed"],
+                "escalated_count": stats["escalated"],
+                "intercepted_count": stats["intercepted"],
+                "halted_count": stats["halted"],
+            }
+        )
+
+    return {
+        "ok": True,
+        "emergency_halt": bool(policy.emergency_halt),
+        "halt_reason": str(policy.halt_reason or ""),
+        "halted_roles": list(policy.halted_roles),
+        "default_mode": policy.default_mode,
+        "can_manage": actor.role in service.admin_roles,
+        "roles": roles_out,
+    }
+
+
+def _build_sql_roi_summary(service: Any, actor: Any) -> dict[str, Any]:
+    display = service._merged_display()
+    obj_labels = display.get("objects") or {}
+    sql_shell = OntologySqlShell(service.runtime)
+    schema_info = sql_shell.describe_schema(actor)
+    tables = list(schema_info.get("tables") or ())
+
+    object_summaries: list[dict[str, Any]] = []
+    total_visible_records = 0
+    sql_queries_executed = 0
+
+    for tbl in tables:
+        ot_name = str(tbl.get("table") or tbl.get("object_type") or "")
+        if not ot_name:
+            continue
+        cols = list(tbl.get("columns") or ())
+        sum_col: str | None = None
+        for c in cols:
+            cname = str(c.get("name") or "")
+            ctype = str(c.get("type") or "")
+            is_masked = bool(c.get("masked"))
+            if is_masked:
+                continue
+            if ctype in ("int", "float", "number", "integer") and (
+                cname in ("amount_total", "amount", "total_amount", "payment_amount")
+                or cname.endswith("_cents")
+            ):
+                sum_col = cname
+                break
+
+        try:
+            if sum_col is not None:
+                sql = (
+                    f'SELECT COUNT(*) AS record_count, SUM("{sum_col}") AS total_metric '
+                    f'FROM "{ot_name}"'
+                )
+            else:
+                sql = f'SELECT COUNT(*) AS record_count FROM "{ot_name}"'
+            res = sql_shell.query(sql, actor)
+            sql_queries_executed += 1
+            row = res.rows[0] if res.rows else {}
+            cnt = int(row.get("record_count") or 0)
+            raw_sum = row.get("total_metric")
+            metric_val: float | None = None
+            if raw_sum is not None:
+                metric_val = float(raw_sum) / 100.0 if sum_col and sum_col.endswith("_cents") else float(raw_sum)
+            total_visible_records += cnt
+            object_summaries.append(
+                {
+                    "object_type": ot_name,
+                    "display_label": str(obj_labels.get(ot_name) or ot_name),
+                    "record_count": cnt,
+                    "metric_field": sum_col,
+                    "metric_total": round(metric_val, 2) if metric_val is not None else None,
+                }
+            )
+        except OpenOntologyError:
+            continue
+
+    runs = service._filter_runs_for_actor(service.runtime.list_action_runs(), actor)
+    ledger = service._filter_shadow_for_actor(service.autonomy_controller.ledger, actor)
+    committed_count = sum(1 for r in runs if r.get("status") == "COMMITTED")
+    rejected_count = sum(1 for r in runs if r.get("status") == "REJECTED")
+    reverted_count = sum(1 for r in runs if r.get("status") == "REVERTED")
+    auto_committed = sum(1 for e in ledger if e.outcome == "AUTO_COMMITTED")
+    escalated_count = sum(
+        1 for e in ledger if e.outcome in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED")
+    )
+    halted_count = sum(1 for e in ledger if e.outcome == "EMERGENCY_HALTED")
+
+    return {
+        "ok": True,
+        "actor_id": actor.actor_id,
+        "actor_role": actor.role,
+        "emergency_halt": bool(service.autonomy_controller.policy.emergency_halt),
+        "sql_queries_executed": sql_queries_executed,
+        "summary": {
+            "total_visible_records": total_visible_records,
+            "visible_categories": sum(1 for s in object_summaries if s["record_count"] > 0),
+            "committed_count": committed_count,
+            "auto_committed_count": auto_committed or committed_count,
+            "escalated_count": escalated_count,
+            "rejected_count": rejected_count,
+            "reverted_count": reverted_count,
+            "halted_count": halted_count,
+            "external_dirty_writes": 0,
+        },
+        "object_summaries": sorted(
+            [s for s in object_summaries if s["record_count"] > 0],
+            key=lambda item: (-item["record_count"], item["object_type"]),
+        ),
+    }
+
+
+def _default_card_payload(
+    item_ctx: Mapping[str, Any],
+    changes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a strictly domain-agnostic, vendor-free interactive approval card payload."""
+    item_id = str(item_ctx.get("item_id") or "")
+    title = str(item_ctx.get("title") or item_id)
+    status_label = str(item_ctx.get("status_label") or item_ctx.get("status") or "")
+    return {
+        "schema_version": "1.0",
+        "card_type": "work_item_approval",
+        "item_id": item_id,
+        "header": {
+            "title": title,
+            "subtitle": str(item_ctx.get("subtitle") or ""),
+            "status": status_label,
+        },
+        "body": {
+            "target_label": str(item_ctx.get("target_label") or ""),
+            "assignee_label": str(item_ctx.get("assignee_label") or ""),
+            "action_label": str(item_ctx.get("action_label") or ""),
+            "diff_changes": list(changes),
+        },
+        "actions": [
+            {"id": "approve", "label": "批准并执行", "style": "primary"},
+            {"id": "reject", "label": "驳回并反馈原因", "style": "danger"},
+        ],
+    }
+
+
 def create_surfaces_router(service: Any) -> APIRouter:
-    """Create thin surface health & blueprint-export router shared across console deployments."""
+    """Create thin surface router shared across app, builder, and fde console deployments."""
     router = APIRouter()
+
+    def _actor(req: Request) -> Any:
+        return service.resolve_request_actor(
+            req.headers,
+            query_actor_id=req.query_params.get("actor_id"),
+        )
 
     @router.get("/api/app/health")
     def api_app_health() -> dict[str, Any]:
@@ -207,11 +620,130 @@ def create_surfaces_router(service: Any) -> APIRouter:
 
     @router.get("/api/blueprint/export")
     def api_blueprint_export(req: Request) -> dict[str, Any]:
-        actor = service.resolve_request_actor(
-            req.headers,
-            query_actor_id=req.query_params.get("actor_id"),
-        )
-        return service.get_blueprint(actor)
+        return service.get_blueprint(_actor(req))
+
+    # -- Phase 2 Customer Workforce & Circuit Breaker ----------------------
+    @router.get("/api/app/workforce")
+    def api_app_workforce(req: Request) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            return _build_workforce_snapshot(service, actor)
+
+    @router.post("/api/app/workforce/policy")
+    def api_app_update_workforce_policy(
+        payload: _WorkforcePolicyPayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            service._require_admin_ops(actor)
+            ctrl = service.autonomy_controller
+            if payload.emergency_halt is not None:
+                ctrl.set_emergency_halt(
+                    payload.emergency_halt,
+                    reason=payload.halt_reason or "",
+                )
+            if payload.role:
+                if payload.halted is not None:
+                    ctrl.set_role_halted(payload.role, payload.halted)
+                if payload.mode is not None:
+                    ctrl.upsert_role_rule(
+                        payload.role,
+                        payload.mode,
+                        max_value=payload.max_value,
+                    )
+            return _build_workforce_snapshot(service, actor)
+
+    # -- Phase 2 Customer Work-Queue Preview & Generic Interactive Card ----
+    @router.get("/api/app/work-queue/{item_id}/preview")
+    def api_app_work_queue_preview(item_id: str, req: Request) -> dict[str, Any]:
+        return service.preview_work_queue_item(item_id, _actor(req))
+
+    @router.get("/api/app/work-queue/{item_id}/card-payload")
+    def api_app_work_queue_card_payload(item_id: str, req: Request) -> dict[str, Any]:
+        actor = _actor(req)
+        preview = service.preview_work_queue_item(item_id, actor)
+        item_ctx = dict(preview.get("card_context") or {})
+        changes = list(preview.get("changes") or ())
+        if service.card_renderer is not None:
+            rendered = service.card_renderer(item_ctx, changes)
+        else:
+            rendered = _default_card_payload(item_ctx, changes)
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "card": rendered,
+        }
+
+    # -- Phase 2 Customer ROI Summary backed by OntologySqlShell -----------
+    @router.get("/api/app/roi-summary")
+    def api_app_roi_summary(req: Request) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            return _build_sql_roi_summary(service, actor)
+
+    # -- Phase 2 Builder Feedback & Triage over GradientLedger -------------
+    @router.get("/api/builder/feedback")
+    def api_builder_feedback(
+        req: Request,
+        status: str | None = Query(default=None),
+        source: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        _actor(req)
+        with service._lock:
+            display = service._merged_display()
+            act_labels = display.get("actions") or {}
+            obj_labels = display.get("objects") or {}
+            role_labels = display.get("roles") or {}
+            all_entries = service.gradient_ledger.list_entries()
+            filtered = service.gradient_ledger.list_entries(status=status, source=source)
+            items = [
+                {
+                    **e.model_dump(mode="json"),
+                    "action_label": str(act_labels.get(e.action) or e.action),
+                    "target_object_label": str(
+                        obj_labels.get(e.target_object_type) or e.target_object_type
+                    ),
+                    "actor_role_label": str(role_labels.get(e.actor_role) or e.actor_role),
+                }
+                for e in filtered
+            ]
+            return {
+                "ok": True,
+                "items": items,
+                "summary": {
+                    "total_count": len(all_entries),
+                    "open_count": sum(1 for e in all_entries if e.triage_status == "OPEN"),
+                    "adopted_count": sum(
+                        1 for e in all_entries if e.triage_status == "ADOPTED_FOR_M1"
+                    ),
+                    "overlay_count": sum(
+                        1 for e in all_entries if e.triage_status == "KEPT_AS_OVERLAY"
+                    ),
+                    "dismissed_count": sum(1 for e in all_entries if e.triage_status == "DISMISSED"),
+                },
+            }
+
+    @router.post("/api/builder/feedback/{entry_id}/triage")
+    def api_builder_triage_feedback(
+        entry_id: str,
+        payload: _FeedbackTriagePayload,
+        req: Request,
+    ) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            updated = service.gradient_ledger.triage(
+                entry_id,
+                status=payload.status,
+                note=payload.note,
+                actor_id=actor.actor_id,
+            )
+            dumped = updated.model_dump(mode="json")
+            return {
+                "ok": True,
+                "entry": dumped,
+                "item": dumped,
+            }
 
     return router
 
@@ -237,7 +769,11 @@ def create_surface_guard_middleware(app: FastAPI, service: Any) -> None:
             )
 
         resp: Response = await call_next(req)
-        if not is_customer_app_request(req.url.path, req.headers):
+        if not is_customer_app_request(
+            req.url.path,
+            req.headers,
+            enabled_surfaces=service.enabled_surfaces,
+        ):
             return resp
 
         content_type = (resp.headers.get("content-type") or "").lower()

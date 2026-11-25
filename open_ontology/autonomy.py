@@ -27,6 +27,7 @@ from .spec import Actor
 
 __all__ = [
     "AutonomyMode",
+    "AutonomyOutcome",
     "ActionAutonomyRule",
     "AutonomyPolicy",
     "ShadowLedgerEntry",
@@ -35,6 +36,16 @@ __all__ = [
 ]
 
 AutonomyMode = Literal["SHADOW", "COPILOT_ESCALATE", "AUTO_UNDER_CEILING"]
+AutonomyOutcome = Literal[
+    "AUTO_COMMITTED",
+    "ESCALATED_COMMITTED",
+    "ESCALATION_REQUIRED",
+    "SHADOW_RECORDED",
+    "SHADOW_WOULD_REJECT",
+    "COPILOT_REJECTED",
+    "AUTO_REJECTED",
+    "EMERGENCY_HALTED",
+]
 
 
 def _utc_now_iso() -> str:
@@ -55,6 +66,7 @@ class ActionAutonomyRule(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: str = "*"
+    actor_role: str | None = None
     roles: tuple[str, ...] = ()
     mode: AutonomyMode = "SHADOW"
     ceiling_field: str | None = None
@@ -64,25 +76,35 @@ class ActionAutonomyRule(BaseModel):
 
 
 class AutonomyPolicy(BaseModel):
-    """Collection of ordered autonomy rules plus default fallback policy."""
+    """Collection of ordered autonomy rules plus default fallback policy & circuit-breaker flags."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     default_mode: AutonomyMode = "SHADOW"
     default_escalation_action: str | None = None
     default_escalation_assignee_role: str | None = None
+    emergency_halt: bool = False
+    halted_roles: tuple[str, ...] = ()
+    halt_reason: str = ""
     rules: tuple[ActionAutonomyRule, ...] = ()
 
     def resolve(self, action: str, role: str) -> ActionAutonomyRule:
-        """Select most specific matching rule: exact action+role > exact action > wildcard+role > wildcard > default."""
+        """Select most specific matching rule: exact (action, role) > (action, None) > (*, role) > (*, None) > default."""
         candidates: list[tuple[int, int, ActionAutonomyRule]] = []
         for idx, rule in enumerate(self.rules):
             if rule.action not in (action, "*"):
                 continue
+            if rule.actor_role is not None and rule.actor_role != role:
+                continue
             if rule.roles and role not in rule.roles:
                 continue
             action_prio = 2 if rule.action == action else 1
-            role_prio = 1 if rule.roles else 0
+            if rule.actor_role == role:
+                role_prio = 3
+            elif rule.roles:
+                role_prio = 2
+            else:
+                role_prio = 0
             candidates.append((action_prio * 10 + role_prio, -idx, rule))
         if candidates:
             candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -178,6 +200,93 @@ class AutonomyRampController:
     def ledger(self) -> list[ShadowLedgerEntry]:
         with self._lock:
             return list(self._ledger)
+
+    def set_emergency_halt(self, halted: bool, *, reason: str = "") -> AutonomyPolicy:
+        """Fail-closed circuit breaker toggling global autonomous/direct execution halt."""
+        with self._lock:
+            clean_reason = str(reason or "").strip() if halted else ""
+            self.policy = self.policy.model_copy(
+                update={
+                    "emergency_halt": bool(halted),
+                    "halt_reason": clean_reason,
+                }
+            )
+            return self.policy
+
+    def set_role_halted(self, role: str, halted: bool) -> AutonomyPolicy:
+        """Pause or resume execution for a single actor role without halting other roles."""
+        clean_role = str(role or "").strip()
+        if not clean_role:
+            raise ValueError("role must be non-empty")
+        with self._lock:
+            current = list(self.policy.halted_roles)
+            if halted:
+                if clean_role not in current:
+                    current.append(clean_role)
+            else:
+                current = [r for r in current if r != clean_role]
+            self.policy = self.policy.model_copy(update={"halted_roles": tuple(current)})
+            return self.policy
+
+    def upsert_role_rule(
+        self,
+        role: str,
+        mode: AutonomyMode,
+        *,
+        max_value: float | None = None,
+        action: str = "*",
+    ) -> AutonomyPolicy:
+        """Insert or update a per-role autonomy rule while preserving orthogonal rules."""
+        clean_role = str(role or "").strip()
+        clean_action = str(action or "*").strip() or "*"
+        if not clean_role:
+            raise ValueError("role must be non-empty")
+        with self._lock:
+            existing: ActionAutonomyRule | None = None
+            kept: list[ActionAutonomyRule] = []
+            wildcard_rule: ActionAutonomyRule | None = None
+            for rule in self.policy.rules:
+                if rule.action == "*" and rule.actor_role is None and not rule.roles:
+                    wildcard_rule = rule
+                if rule.actor_role == clean_role and rule.action == clean_action:
+                    existing = rule
+                else:
+                    kept.append(rule)
+
+            if max_value is not None:
+                eff_max: float | None = float(max_value)
+            elif mode == "AUTO_UNDER_CEILING":
+                eff_max = (
+                    existing.max_value
+                    if existing is not None and existing.max_value is not None
+                    else (
+                        wildcard_rule.max_value
+                        if wildcard_rule is not None and wildcard_rule.max_value is not None
+                        else 500_000.0
+                    )
+                )
+            else:
+                eff_max = existing.max_value if existing is not None else None
+
+            new_rule = ActionAutonomyRule(
+                action=clean_action,
+                actor_role=clean_role,
+                mode=mode,
+                ceiling_field=(existing.ceiling_field if existing else None),
+                max_value=eff_max,
+                escalation_action=(
+                    existing.escalation_action
+                    if existing and existing.escalation_action is not None
+                    else self.policy.default_escalation_action
+                ),
+                escalation_assignee_role=(
+                    existing.escalation_assignee_role
+                    if existing and existing.escalation_assignee_role is not None
+                    else self.policy.default_escalation_assignee_role
+                ),
+            )
+            self.policy = self.policy.model_copy(update={"rules": (new_rule, *kept)})
+            return self.policy
 
     def _append_ledger(self, entry: ShadowLedgerEntry) -> None:
         self._ledger.append(entry)
@@ -373,6 +482,50 @@ class AutonomyRampController:
         with self._lock:
             params_dict = dict(params or {})
             rule = self.policy.resolve(action, actor.role)
+
+            if self.policy.emergency_halt or actor.role in self.policy.halted_roles:
+                halt_msg = self.policy.halt_reason or (
+                    f"role {actor.role!r} is halted"
+                    if actor.role in self.policy.halted_roles
+                    else "global emergency halt active"
+                )
+                self._append_ledger(
+                    ShadowLedgerEntry(
+                        timestamp=_utc_now_iso(),
+                        run_id=run_id,
+                        action=action,
+                        actor_id=actor.actor_id,
+                        actor_role=actor.role,
+                        mode=rule.mode,
+                        effective_mode=rule.mode,
+                        outcome="EMERGENCY_HALTED",
+                        valid=False,
+                        committed=False,
+                        error_code="EMERGENCY_HALTED",
+                        error_message=halt_msg,
+                        params=params_dict,
+                        diff={},
+                    )
+                )
+                return AutonomyDecision(
+                    mode=rule.mode,
+                    effective_mode=rule.mode,
+                    outcome="EMERGENCY_HALTED",
+                    action=action,
+                    run_id=run_id,
+                    committed=False,
+                    valid=False,
+                    simulated={
+                        "valid": False,
+                        "error_code": "EMERGENCY_HALTED",
+                        "error": halt_msg,
+                        "diff": {"object_changes": [], "link_changes": []},
+                    },
+                    run=None,
+                    error_code="EMERGENCY_HALTED",
+                    error_message=halt_msg,
+                )
+
             sim = runtime.simulate_action(action, params_dict, actor)
 
             if rule.mode == "SHADOW":

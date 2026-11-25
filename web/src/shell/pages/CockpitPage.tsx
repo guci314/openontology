@@ -18,6 +18,8 @@ interface CockpitPageProps {
   schema: SchemaCatalog;
   pack: DomainViewPack | null;
   refreshTick: number;
+  requireRejectReason?: boolean;
+  renderItemPreview?: (item: RecordInstance) => React.ReactNode;
   onRefresh: () => void;
   onInspectObject: (entityType: string, recordId: string) => void;
 }
@@ -35,6 +37,8 @@ export const CockpitPage: React.FC<CockpitPageProps> = ({
   schema,
   pack,
   refreshTick,
+  requireRejectReason = false,
+  renderItemPreview,
   onRefresh,
   onInspectObject,
 }) => {
@@ -260,6 +264,8 @@ export const CockpitPage: React.FC<CockpitPageProps> = ({
             workQueue={meta.work_queue || pack?.workQueueFallback || null}
             terminology={terms}
             refreshTick={refreshTick}
+            requireRejectReason={requireRejectReason}
+            renderItemPreview={renderItemPreview}
             onActionCompleted={(b) => {
               setBanner(b);
               onRefresh();

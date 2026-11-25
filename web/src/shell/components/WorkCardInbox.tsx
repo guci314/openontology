@@ -23,6 +23,8 @@ interface WorkCardInboxProps {
   workQueue: WorkQueueDescriptor | null;
   terminology?: ShellTerminology;
   refreshTick: number;
+  requireRejectReason?: boolean;
+  renderItemPreview?: (item: RecordInstance) => React.ReactNode;
   onActionCompleted: (banner: { ok: boolean; text: string }) => void;
   onInspectObject: (entityType: string, recordId: string) => void;
 }
@@ -41,6 +43,8 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
   workQueue,
   terminology,
   refreshTick,
+  requireRejectReason = false,
+  renderItemPreview,
   onActionCompleted,
   onInspectObject,
 }) => {
@@ -106,6 +110,13 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
 
   const handleResolve = async (item: RecordInstance, decision: 'approve' | 'reject') => {
     if (!effectiveQueue) return;
+    const trimmedNote = (notes[item.object_id] || '').trim();
+    if (decision === 'reject' && requireRejectReason && !trimmedNote) {
+      const msg = '请填写明确的驳回原因，系统将沉淀该反馈用于改进业务规则。';
+      setCardErrors((prev) => ({ ...prev, [item.object_id]: msg }));
+      onActionCompleted({ ok: false, text: '请先填写驳回原因后再提交驳回' });
+      return;
+    }
     setBusyId(item.object_id);
     setCardErrors((prev) => {
       if (!prev[item.object_id]) return prev;
@@ -114,7 +125,7 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
       return next;
     });
     try {
-      const note = notes[item.object_id] || (decision === 'approve' ? '同意批准执行' : '审核驳回');
+      const note = trimmedNote || (decision === 'approve' ? '同意批准执行' : '审核驳回');
       const assigneeRole = String(item.properties[effectiveQueue.assignee_role_field] || '');
       const res = await consoleApi.resolveWorkItem(item.object_id, decision, note, effectiveQueue.object_type);
       if (res.ok && res.committed) {
@@ -279,17 +290,23 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
                   )}
                 </div>
 
-                {/* Row 4: Action bar or resolution record */}
+                {/* Row 4: Preview & Action bar or resolution record */}
                 {isActive ? (
                   <div className="mt-3 space-y-2">
+                    {renderItemPreview && <div className="mb-2">{renderItemPreview(it)}</div>}
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
+                        data-testid={`note-${it.object_id}`}
                         value={notes[it.object_id] || ''}
                         onChange={(e) =>
                           setNotes((prev) => ({ ...prev, [it.object_id]: e.target.value }))
                         }
-                        placeholder="批注意见（可选，默认记录签批通过）"
+                        placeholder={
+                          requireRejectReason
+                            ? '批注意见（驳回时必填原因，将用于优化数字员工业务规则）'
+                            : '批注意见（可选，默认记录签批通过）'
+                        }
                         className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
                       />
                     </div>

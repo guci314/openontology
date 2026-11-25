@@ -42,6 +42,7 @@ from .aspects import SecurityAndAuthorityAspect
 from .autonomy import ActionAutonomyRule, AutonomyMode, AutonomyPolicy, AutonomyRampController
 from .console_surfaces import (
     VALID_SURFACES,
+    GradientLedger,
     SurfaceId,
     create_surface_guard_middleware,
     create_surfaces_router,
@@ -130,6 +131,8 @@ _ERROR_ZH: dict[str, str] = {
     "ILLEGAL_DOCUMENT_TRANSITION": "当前对象状态不允许直接跃迁到目标状态。",
     "WORK_CARD_ASSIGNEE_MISMATCH": "当前账号角色与该待办事项的指派审批角色不匹配。",
     "WORK_CARD_NOT_ACTIVE": "该待办事项已结束处理，不能重复操作。",
+    "EMERGENCY_HALTED": "已触发急停熔断策略，当前自动执行写入已被安全暂停。",
+    "REJECT_REASON_REQUIRED": "请填写明确的驳回原因，系统将沉淀该反馈用于改进业务规则。",
 }
 
 _SENSITIVE_FIELDS: frozenset[str] = frozenset({"auth_token_hash", "password", "secret"})
@@ -508,6 +511,7 @@ class _WorkQueueResolvePayload(BaseModel):
 class _AutonomyRulePayload(BaseModel):
     action: str = "*"
     roles: list[str] = Field(default_factory=list)
+    actor_role: str | None = None
     mode: AutonomyMode = "SHADOW"
     ceiling_field: str | None = None
     max_value: float | None = None
@@ -717,6 +721,9 @@ class ConsoleService:
         value_extractor: Callable[[Mapping[str, Any], SimulationResult], float | int | None]
         | None = None,
         enabled_surfaces: Sequence[SurfaceId] = VALID_SURFACES,
+        gradient_ledger_path: Path | str | None = None,
+        card_renderer: Callable[[Mapping[str, Any], list[dict[str, Any]]], dict[str, Any]]
+        | None = None,
     ) -> None:
         self.runtime = runtime
         self.org_directory = org_directory
@@ -726,6 +733,8 @@ class ConsoleService:
         self.pack_hint = str(pack_hint)
         self.enabled_surfaces = normalize_enabled_surfaces(enabled_surfaces)
         self.default_surface = resolve_default_surface(self.enabled_surfaces)
+        self.gradient_ledger = GradientLedger(path=gradient_ledger_path)
+        self.card_renderer = card_renderer
         self.sandbox_presets = [dict(item) for item in sandbox_presets]
         self.quick_prompts = [str(item) for item in quick_prompts]
         self.assistant_welcome = str(assistant_welcome)
@@ -739,6 +748,7 @@ class ConsoleService:
         self._lock = threading.RLock()
         self._sandboxes: dict[str, _SandboxSession] = {}
         self._static_check_cache: dict[str, dict[str, Any]] = {}
+        self._preview_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
 
         self._demo_profiles: dict[str, DemoActorProfile] = {}
         self._demo_order: list[str] = []
@@ -796,6 +806,7 @@ class ConsoleService:
                     pass
             self._sandboxes.clear()
             self._static_check_cache.clear()
+            self._preview_cache.clear()
 
     def _infer_work_queue_binding(self) -> WorkQueueBinding | None:
         """Purely structural M2 detection of an active queue object schema."""
@@ -2396,11 +2407,194 @@ class ConsoleService:
                 "state_fingerprint": self.runtime.state_fingerprint(),
             }
 
+    def preview_work_queue_item(self, item_id: str, actor: Actor) -> dict[str, Any]:
+        """Simulate the intended action of a work-queue item for diff preview."""
+        with self._lock:
+            wb = self.work_queue_binding
+            if wb is None:
+                raise ActionNotFoundError("no active work_queue_binding registered on this runtime")
+            cls = self.runtime.spec.get_object_type(wb.object_type)
+            item_obj = self.runtime.get_object(cls, item_id, actor)
+            fp_key = json.dumps(
+                self.runtime.state_fingerprint(),
+                sort_keys=True,
+                default=str,
+            )
+            cache_key = (fp_key, actor.actor_id, item_id)
+            cached = self._preview_cache.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+            props = item_obj.model_dump(mode="json")
+
+            intent_action = str(props.get(wb.intent_action_field, "")).strip()
+            raw_intent_json = str(props.get(wb.intent_params_field, "") or "{}").strip()
+            try:
+                intent_params = json.loads(raw_intent_json) if raw_intent_json else {}
+            except json.JSONDecodeError:
+                intent_params = {}
+            if not isinstance(intent_params, dict):
+                intent_params = {}
+
+            target_ot = str(props.get(wb.target_type_field, "")).strip()
+            target_oid = str(props.get(wb.target_id_field, "")).strip()
+            assignee_role = str(props.get(wb.assignee_role_field, "")).strip()
+            requester_id = str(props.get(wb.requester_field, "")).strip()
+            status_val = str(props.get(wb.status_field, "")).strip()
+
+            display = self._merged_display()
+            act_labels = display.get("actions") or {}
+            obj_labels = display.get("objects") or {}
+            role_labels = display.get("roles") or {}
+            action_label = str(act_labels.get(intent_action) or intent_action)
+            target_type_label = str(obj_labels.get(target_ot) or target_ot)
+            target_title = (
+                self._resolve_object_title(target_ot, target_oid)
+                if target_ot and target_oid
+                else ""
+            )
+            target_label = (
+                f"{target_type_label} · {target_title or target_oid}"
+                if (target_ot or target_oid)
+                else ""
+            )
+            status_label = str(_STATUS_ZH.get(status_val, status_val))
+            assignee_label = str(role_labels.get(assignee_role) or assignee_role)
+
+            changes: list[dict[str, Any]] = []
+            valid = False
+            error_code: str | None = None
+            hint_zh = ""
+            target_act = self.runtime.spec.actions.get(intent_action) if intent_action else None
+            if target_act is not None:
+                try:
+                    sim = self.runtime.simulate_action(intent_action, intent_params, actor)
+                    if sim.valid:
+                        valid = True
+                        changes = _diff_summary(
+                            sim.diff.to_dict(),
+                            title_resolver=self._resolve_object_title,
+                        )
+                    else:
+                        error_code = sim.error_code
+                        hint_zh = translate_customer_error(
+                            sim.error_code,
+                            sim.error or "",
+                            display=display,
+                        )
+                except (OpenOntologyError, ValidationError) as exc:
+                    error_code = getattr(exc, "code", None) or "PREVIEW_UNAVAILABLE"
+                    hint_zh = translate_customer_error(
+                        error_code,
+                        str(exc),
+                        display=display,
+                    )
+
+                preview_actor = Actor(
+                    actor_id=(
+                        actor.actor_id
+                        if actor.actor_id != requester_id
+                        else f"preview-{assignee_role or actor.role}"
+                    ),
+                    role=assignee_role or actor.role,
+                    clearance_tags=set(actor.clearance_tags),
+                )
+                if not valid and preview_actor != actor:
+                    try:
+                        direct_sim = self.runtime.simulate_action(
+                            intent_action,
+                            intent_params,
+                            preview_actor,
+                        )
+                        if direct_sim.valid:
+                            valid = True
+                            error_code = None
+                            hint_zh = ""
+                            changes = _diff_summary(
+                                direct_sim.diff.to_dict(),
+                                title_resolver=self._resolve_object_title,
+                            )
+                    except (OpenOntologyError, ValidationError):
+                        pass
+
+                if not valid and not target_act.affects_source and wb.accept_op:
+                    fork_rt = self.runtime.fork()
+                    try:
+                        fork_params: dict[str, Any] = {
+                            wb.id_param: item_id,
+                            wb.note_param: "预演",
+                        }
+                        if wb.settled_run_param:
+                            fork_params[wb.settled_run_param] = "PREVIEW"
+                        fork_rt.submit_action(
+                            f"PRV-{uuid.uuid4().hex[:10]}",
+                            wb.accept_op,
+                            fork_params,
+                            preview_actor,
+                        )
+                        fork_sim = fork_rt.simulate_action(
+                            intent_action,
+                            intent_params,
+                            preview_actor,
+                        )
+                        if fork_sim.valid:
+                            valid = True
+                            error_code = None
+                            hint_zh = ""
+                            changes = _diff_summary(
+                                fork_sim.diff.to_dict(),
+                                title_resolver=self._resolve_object_title,
+                            )
+                    except (OpenOntologyError, ValidationError):
+                        pass
+                    finally:
+                        fork_rt.close()
+
+            title_val = str(
+                props.get("external_ref")
+                or props.get("title")
+                or props.get("subject")
+                or props.get("summary")
+                or item_id
+            )
+            card_context = {
+                "item_id": item_id,
+                "title": title_val,
+                "subtitle": target_label or action_label,
+                "status": status_val,
+                "status_label": status_label,
+                "target_object_type": target_ot,
+                "target_object_id": target_oid,
+                "target_label": target_label,
+                "assignee_role": assignee_role,
+                "assignee_label": assignee_label,
+                "action": intent_action,
+                "action_label": action_label,
+                "requester_actor_id": requester_id,
+                "params": intent_params,
+            }
+            result = {
+                "ok": True,
+                "valid": valid,
+                "item_id": item_id,
+                "action": intent_action,
+                "action_label": action_label,
+                "target_object_type": target_ot,
+                "target_object_id": target_oid,
+                "changes": changes,
+                "error_code": error_code,
+                "hint_zh": hint_zh,
+                "card_context": card_context,
+            }
+            self._preview_cache[cache_key] = result
+            return dict(result)
+
     def resolve_work_queue_item(
         self,
         item_id: str,
         payload: _WorkQueueResolvePayload,
         actor: Actor,
+        *,
+        customer_surface: bool = False,
     ) -> dict[str, Any]:
         """Human work-queue signoff executing RBAC, SoD, and $t_1$ invariants."""
         with self._lock:
@@ -2416,11 +2610,16 @@ class ConsoleService:
             if decision_kind not in ("approve", "accept", "reject", "decline"):
                 raise ValueError("decision must be 'approve' or 'reject'")
             is_accept = decision_kind in ("approve", "accept")
+            if not is_accept and customer_surface and not (payload.note or "").strip():
+                raise InvariantError(
+                    "请填写明确的驳回原因，系统将沉淀该反馈用于改进业务规则。",
+                    code="REJECT_REASON_REQUIRED",
+                )
             op_name = wb.accept_op if is_accept else wb.decline_op
 
             base_params: dict[str, Any] = {
                 wb.id_param: item_id,
-                wb.note_param: payload.note or ("核准通过" if is_accept else "审核驳回"),
+                wb.note_param: (payload.note or "").strip() or ("核准通过" if is_accept else "审核驳回"),
             }
             item_kind = str(props.get(wb.kind_field, "")).strip()
             intent_action = str(props.get(wb.intent_action_field, "")).strip()
@@ -2429,6 +2628,15 @@ class ConsoleService:
                 intent_params = json.loads(raw_intent_json) if raw_intent_json else {}
             except json.JSONDecodeError:
                 intent_params = {}
+
+            preflight_changes: list[dict[str, Any]] = []
+            if not is_accept:
+                try:
+                    preflight_changes = list(
+                        self.preview_work_queue_item(item_id, actor).get("changes") or ()
+                    )
+                except Exception:
+                    preflight_changes = []
 
             run_id = f"WQ-{uuid.uuid4().hex[:12]}"
             target_act = self.runtime.spec.actions.get(intent_action) if intent_action else None
@@ -2486,7 +2694,22 @@ class ConsoleService:
                 comp_run = self.runtime.submit_action(run_id, op_name, base_params, actor)
             except InvariantError as exc:
                 return self._rejected_resolution(op_name, run_id, exc.code, str(exc))
-            return self._committed_resolution(op_name, comp_run)
+            res_payload = self._committed_resolution(op_name, comp_run)
+            if not is_accept:
+                entry = self.gradient_ledger.record(
+                    source="rejection",
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    item_id=item_id,
+                    action=intent_action or op_name,
+                    target_object_type=str(props.get(wb.target_type_field, "") or ""),
+                    target_object_id=str(props.get(wb.target_id_field, "") or ""),
+                    reason=(payload.note or "").strip() or "审核驳回",
+                    params=intent_params if isinstance(intent_params, dict) else {},
+                    diff_summary=[dict(c) for c in preflight_changes],
+                )
+                res_payload["gradient_entry_id"] = entry.entry_id
+            return res_payload
 
     def _rejected_resolution(
         self,
@@ -3316,6 +3539,7 @@ class ConsoleService:
                     ActionAutonomyRule(
                         action=r.action,
                         roles=tuple(r.roles),
+                        actor_role=r.actor_role,
                         mode=r.mode,
                         ceiling_field=r.ceiling_field,
                         max_value=r.max_value,
@@ -3325,8 +3549,11 @@ class ConsoleService:
                     for r in payload.rules
                 )
             else:
-                cur_wildcard = next((r for r in cur.rules if r.action == "*"), None)
-                other_rules = [r for r in cur.rules if r.action != "*"]
+                cur_wildcard = next(
+                    (r for r in cur.rules if r.action == "*" and not r.actor_role and not r.roles),
+                    None,
+                )
+                other_rules = [r for r in cur.rules if r is not cur_wildcard]
                 eff_max = (
                     payload.max_value
                     if payload.max_value is not None
@@ -3355,6 +3582,9 @@ class ConsoleService:
                 default_mode=new_default_mode,
                 default_escalation_action=new_esc_action,
                 default_escalation_assignee_role=new_esc_role,
+                emergency_halt=cur.emergency_halt,
+                halted_roles=cur.halted_roles,
+                halt_reason=cur.halt_reason,
                 rules=new_rules,
             )
             self.autonomy_controller.policy = updated_policy
@@ -4592,7 +4822,11 @@ def create_console_app(
         raw_msg: str,
         default_hint: str,
     ) -> dict[str, str]:
-        if is_customer_app_request(req.url.path, req.headers):
+        if is_customer_app_request(
+            req.url.path,
+            req.headers,
+            enabled_surfaces=service.enabled_surfaces,
+        ):
             clean = translate_customer_error(
                 code,
                 raw_msg,
@@ -4776,6 +5010,11 @@ def create_console_app(
             item_id,
             payload,
             _actor_from_request(req),
+            customer_surface=is_customer_app_request(
+                req.url.path,
+                req.headers,
+                enabled_surfaces=service.enabled_surfaces,
+            ),
         )
 
     def _unwrap_fn_params(body: dict[str, Any] | None) -> dict[str, Any]:

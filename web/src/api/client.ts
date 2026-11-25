@@ -638,6 +638,125 @@ export interface M1ExpertChatResponse {
   cards: Array<Record<string, unknown>>;
 }
 
+export type AutonomyModeName = 'SHADOW' | 'AUTO_UNDER_CEILING' | 'COPILOT_ESCALATE';
+export type GradientTriageStatus = 'OPEN' | 'ADOPTED_FOR_M1' | 'KEPT_AS_OVERLAY' | 'DISMISSED';
+
+export interface WorkforceRoleSnapshot {
+  role: string;
+  display_name: string;
+  mode: AutonomyModeName;
+  max_value: number | null;
+  halted: boolean;
+  allowed_action_count: number;
+  allowed_actions: string[];
+  masked_field_count: number;
+  auto_committed_count: number;
+  escalated_count: number;
+  intercepted_count: number;
+  halted_count: number;
+}
+
+export interface AppWorkforceResponse {
+  ok: boolean;
+  emergency_halt: boolean;
+  halt_reason: string;
+  halted_roles: string[];
+  default_mode: AutonomyModeName;
+  can_manage: boolean;
+  roles: WorkforceRoleSnapshot[];
+}
+
+export interface WorkforcePolicyUpdatePayload {
+  emergency_halt?: boolean;
+  halt_reason?: string;
+  role?: string;
+  halted?: boolean;
+  mode?: AutonomyModeName;
+  max_value?: number | null;
+}
+
+export interface WorkQueuePreviewResponse {
+  ok: boolean;
+  valid: boolean;
+  item_id: string;
+  action: string;
+  action_label: string;
+  target_object_type: string;
+  target_object_id: string;
+  changes: ObjectDeltaSummary[];
+  error_code?: string | null;
+  hint_zh?: string;
+  card_context?: Record<string, unknown>;
+}
+
+export interface WorkQueueCardPayloadResponse {
+  ok: boolean;
+  item_id: string;
+  card: Record<string, unknown>;
+}
+
+export interface AppRoiObjectSummary {
+  object_type: string;
+  display_label: string;
+  record_count: number;
+  metric_field?: string | null;
+  metric_total?: number | null;
+}
+
+export interface AppRoiSummaryResponse {
+  ok: boolean;
+  actor_id: string;
+  actor_role: string;
+  emergency_halt: boolean;
+  sql_queries_executed: number;
+  summary: {
+    total_visible_records: number;
+    visible_categories: number;
+    committed_count: number;
+    auto_committed_count: number;
+    escalated_count: number;
+    rejected_count: number;
+    reverted_count: number;
+    halted_count: number;
+    external_dirty_writes: number;
+  };
+  object_summaries: AppRoiObjectSummary[];
+}
+
+export interface GradientFeedbackItem {
+  entry_id: string;
+  created_at: string;
+  source: 'rejection' | 'shadow_deviation' | 'manual_override';
+  actor_id: string;
+  actor_role: string;
+  actor_role_label: string;
+  item_id: string;
+  action: string;
+  action_label: string;
+  target_object_type: string;
+  target_object_id: string;
+  target_object_label: string;
+  reason: string;
+  params: Record<string, unknown>;
+  diff_summary: ObjectDeltaSummary[];
+  triage_status: GradientTriageStatus;
+  triage_note: string;
+  triaged_by?: string | null;
+  triaged_at?: string | null;
+}
+
+export interface BuilderFeedbackResponse {
+  ok: boolean;
+  items: GradientFeedbackItem[];
+  summary: {
+    total_count: number;
+    open_count: number;
+    adopted_count: number;
+    overlay_count: number;
+    dismissed_count: number;
+  };
+}
+
 const ACTOR_STORAGE_KEY = 'oo_console_actor_id';
 
 function readStoredActorId(): string | null {
@@ -830,4 +949,32 @@ export const consoleApi = {
       body: JSON.stringify(payload),
     }),
   getAdminOrg: () => apiFetch<AdminOrgResponse>('/api/admin/org'),
+  getAppWorkforce: () => apiFetch<AppWorkforceResponse>('/api/app/workforce'),
+  updateAppWorkforcePolicy: (payload: WorkforcePolicyUpdatePayload) =>
+    apiFetch<AppWorkforceResponse>('/api/app/workforce/policy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  previewWorkQueueItem: (itemId: string) =>
+    apiFetch<WorkQueuePreviewResponse>(`/api/app/work-queue/${encodeURIComponent(itemId)}/preview`),
+  getWorkQueueCardPayload: (itemId: string) =>
+    apiFetch<WorkQueueCardPayloadResponse>(
+      `/api/app/work-queue/${encodeURIComponent(itemId)}/card-payload`
+    ),
+  getAppRoiSummary: () => apiFetch<AppRoiSummaryResponse>('/api/app/roi-summary'),
+  getBuilderFeedback: (opts?: { status?: string; source?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.status) params.set('status', opts.status);
+    if (opts?.source) params.set('source', opts.source);
+    const qs = params.toString();
+    return apiFetch<BuilderFeedbackResponse>(`/api/builder/feedback${qs ? `?${qs}` : ''}`);
+  },
+  triageBuilderFeedback: (entryId: string, status: GradientTriageStatus, note = '') =>
+    apiFetch<{ ok: boolean; item: GradientFeedbackItem }>(
+      `/api/builder/feedback/${encodeURIComponent(entryId)}/triage`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ status, note }),
+      }
+    ),
 };
