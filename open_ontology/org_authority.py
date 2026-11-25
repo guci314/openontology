@@ -1,19 +1,26 @@
 """Pure M2 organizational hierarchy, scoped RLS actor projection, and tiered authority engine.
 
 Domain-agnostic extension shell providing:
-- Tree-structured org directories (``OrgUnit``, ``OrgMember``, ``OrgDirectory``) with
-  cycle and dangling-parent invariants.
+- Thread-safe tree-structured org directories (``OrgUnit``, ``OrgMember``, ``OrgDirectory``)
+  with cycle/dangling-parent invariants, atomic ``replace_snapshot`` hot-swap, and
+  incremental ``apply_delta`` updates emitting structured ``OrgSyncDiff`` records.
 - Deterministic projection of directory positions onto standard M2 ``Actor`` identities
   with hierarchical subtree ``clearance_tags`` for native row-level security (RLS).
-- Server-side ``Bearer`` SHA-256 token verification factory for ``OntologyMCPServer``.
-- Dynamic multi-tier monetary/risk authority evaluation, strict SoD checks, and
-  optional bridge integration with ``AutonomyRampController``.
+- Server-side ``Bearer`` SHA-256 token verification factory for ``OntologyMCPServer`` that
+  reads live directory updates without restart.
+- Dynamic multi-tier monetary/risk authority evaluation, strict SoD checks,
+  persistent-capable ``CallbackReplayGuard``, and optional ``AutonomyRampController`` bridge.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
+from pathlib import Path
+import threading
+import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -39,7 +46,12 @@ __all__ = [
     "SOD_SELF_APPROVAL_FORBIDDEN",
     "AUTHORITY_TIER_INSUFFICIENT",
     "AUTHORITY_TIER_UNMATCHED",
+    "CALLBACK_SIGNATURE_INVALID",
+    "CALLBACK_TIMESTAMP_EXPIRED",
+    "CALLBACK_REPLAY_DETECTED",
     "OrgAuthorityError",
+    "OrgSyncDiff",
+    "CallbackReplayGuard",
     "hash_auth_token",
     "OrgUnit",
     "OrgMember",
@@ -63,6 +75,13 @@ AUTHORITY_ORG_SCOPE_DENIED = "AUTHORITY_ORG_SCOPE_DENIED"
 SOD_SELF_APPROVAL_FORBIDDEN = "SOD_SELF_APPROVAL_FORBIDDEN"
 AUTHORITY_TIER_INSUFFICIENT = "AUTHORITY_TIER_INSUFFICIENT"
 AUTHORITY_TIER_UNMATCHED = "AUTHORITY_TIER_UNMATCHED"
+CALLBACK_SIGNATURE_INVALID = "CALLBACK_SIGNATURE_INVALID"
+CALLBACK_TIMESTAMP_EXPIRED = "CALLBACK_TIMESTAMP_EXPIRED"
+CALLBACK_REPLAY_DETECTED = "CALLBACK_REPLAY_DETECTED"
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 class OrgAuthorityError(PermissionDeniedError):
@@ -71,6 +90,127 @@ class OrgAuthorityError(PermissionDeniedError):
     def __init__(self, message: str, *, code: str = "PERMISSION_DENIED") -> None:
         self.code = str(code)
         super().__init__(message)
+
+
+class OrgSyncDiff(BaseModel):
+    """Structured atomic diff recorded on every live ``OrgDirectory`` snapshot or delta sync."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: int
+    source: str = "manual"
+    synced_at: str
+    added_units: list[str] = Field(default_factory=list)
+    updated_units: list[str] = Field(default_factory=list)
+    removed_units: list[str] = Field(default_factory=list)
+    added_members: list[str] = Field(default_factory=list)
+    updated_members: list[str] = Field(default_factory=list)
+    deactivated_members: list[str] = Field(default_factory=list)
+    moved_members: dict[str, dict[str, str]] = Field(default_factory=dict)
+    removed_members: list[str] = Field(default_factory=list)
+    revoked_actor_ids: list[str] = Field(default_factory=list)
+
+
+class CallbackReplayGuard:
+    """Thread-safe HMAC-SHA256 + timestamp-window + anti-replay nonce guard.
+
+    Supports optional JSON-lines persistence (``store_path``) so accepted nonces
+    remain non-replayable across process restarts while bounding memory via TTL.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_clock_skew_sec: int = 300,
+        nonce_ttl_sec: int = 86_400,
+        store_path: str | Path | None = None,
+    ) -> None:
+        self.max_clock_skew_sec = int(max_clock_skew_sec)
+        self.nonce_ttl_sec = max(int(nonce_ttl_sec), self.max_clock_skew_sec * 2)
+        self.store_path = Path(store_path) if store_path is not None else None
+        self._lock = threading.RLock()
+        self._seen: dict[tuple[str, str], float] = {}
+        self._load_persisted()
+
+    def _load_persisted(self) -> None:
+        if self.store_path is None or not self.store_path.is_file():
+            return
+        for raw_line in self.store_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                ch = str(rec["channel"])
+                nonce = str(rec["nonce"])
+                ts = float(rec["ts"])
+                self._seen[(ch, nonce)] = ts
+            except Exception:
+                continue
+
+    def _append_persisted(self, channel: str, nonce: str, ts: float) -> None:
+        if self.store_path is None:
+            return
+        self.store_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.store_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"channel": channel, "nonce": nonce, "ts": ts}, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def sign(payload_bytes: bytes, timestamp: int | str, nonce: str, secret: str) -> str:
+        canonical = f"{timestamp}\n{nonce}\n".encode("utf-8") + bytes(payload_bytes)
+        return hmac.new(str(secret).encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+    def verify_and_record(
+        self,
+        *,
+        channel: str,
+        payload_bytes: bytes,
+        signature: str,
+        timestamp: int | str,
+        nonce: str,
+        secret: str,
+        now_ts: float | None = None,
+    ) -> None:
+        """Validate timestamp skew, HMAC-SHA256 digest, and non-replayed nonce atomically."""
+        cur_ts = time.time() if now_ts is None else float(now_ts)
+        try:
+            req_ts = float(timestamp)
+        except (TypeError, ValueError) as exc:
+            raise OrgAuthorityError(
+                f"invalid callback timestamp {timestamp!r}",
+                code=CALLBACK_TIMESTAMP_EXPIRED,
+            ) from exc
+        if abs(cur_ts - req_ts) > self.max_clock_skew_sec:
+            raise OrgAuthorityError(
+                f"callback timestamp {timestamp!r} outside allowed window ({self.max_clock_skew_sec}s)",
+                code=CALLBACK_TIMESTAMP_EXPIRED,
+            )
+
+        expected_sig = self.sign(payload_bytes, timestamp, nonce, secret)
+        if not hmac.compare_digest(str(signature or "").strip().lower(), expected_sig.lower()):
+            raise OrgAuthorityError(
+                "invalid callback HMAC-SHA256 signature",
+                code=CALLBACK_SIGNATURE_INVALID,
+            )
+
+        clean_nonce = str(nonce or "").strip()
+        if not clean_nonce:
+            raise OrgAuthorityError("missing callback nonce", code=CALLBACK_REPLAY_DETECTED)
+        chan = str(channel or "default").strip().lower()
+        key = (chan, clean_nonce)
+
+        with self._lock:
+            cutoff = cur_ts - self.nonce_ttl_sec
+            expired = [k for k, ts in self._seen.items() if ts < cutoff]
+            for k in expired:
+                self._seen.pop(k, None)
+            if key in self._seen:
+                raise OrgAuthorityError(
+                    f"duplicate callback nonce replayed: {clean_nonce!r}",
+                    code=CALLBACK_REPLAY_DETECTED,
+                )
+            self._seen[key] = cur_ts
+            self._append_persisted(chan, clean_nonce, cur_ts)
 
 
 def hash_auth_token(raw_token: str) -> str:
@@ -110,15 +250,19 @@ class OrgMember(BaseModel):
 
 
 class OrgDirectory:
-    """In-memory M2 organizational tree supporting RLS projection and token authentication."""
+    """Thread-safe M2 organizational tree supporting live hot-swap, RLS projection, and auth."""
 
     def __init__(
         self,
         units: Sequence[OrgUnit] = (),
         participants: Sequence[OrgMember] = (),
     ) -> None:
+        self._lock = threading.RLock()
         self._units: dict[str, OrgUnit] = {}
         self._entries: dict[str, OrgMember] = {}
+        self._version: int = 1
+        self._sync_history: list[OrgSyncDiff] = []
+        self._sync_listeners: list[Callable[[OrgSyncDiff, "OrgDirectory"], None]] = []
         for unit in units:
             self.register_unit(unit)
         for participant in participants:
@@ -126,46 +270,72 @@ class OrgDirectory:
         if self._units or self._entries:
             self.validate()
 
+    @property
+    def snapshot_version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def sync_history(self) -> list[OrgSyncDiff]:
+        with self._lock:
+            return list(self._sync_history)
+
+    def add_sync_listener(
+        self,
+        listener: Callable[[OrgSyncDiff, "OrgDirectory"], None],
+    ) -> None:
+        with self._lock:
+            self._sync_listeners.append(listener)
+
     def register_unit(self, unit: OrgUnit) -> None:
-        self._units[unit.unit_id] = unit
+        with self._lock:
+            self._units[unit.unit_id] = unit
 
     def register_member(self, participant: OrgMember) -> None:
-        self._entries[participant.user_id] = participant
+        with self._lock:
+            self._entries[participant.user_id] = participant
 
     def get_unit(self, unit_id: str) -> OrgUnit:
-        unit = self._units.get(unit_id)
-        if unit is None:
-            raise OrgAuthorityError(
-                f"unknown org unit {unit_id!r}",
-                code=ORG_UNIT_NOT_FOUND,
-            )
-        return unit
+        with self._lock:
+            unit = self._units.get(unit_id)
+            if unit is None:
+                raise OrgAuthorityError(
+                    f"unknown org unit {unit_id!r}",
+                    code=ORG_UNIT_NOT_FOUND,
+                )
+            return unit
 
     def get_member(self, user_id: str) -> OrgMember:
-        participant = self._entries.get(user_id)
-        if participant is None:
-            raise OrgAuthorityError(
-                f"unknown org participant {user_id!r}",
-                code=ORG_MEMBER_NOT_FOUND,
-            )
-        return participant
+        with self._lock:
+            participant = self._entries.get(user_id)
+            if participant is None:
+                raise OrgAuthorityError(
+                    f"unknown org participant {user_id!r}",
+                    code=ORG_MEMBER_NOT_FOUND,
+                )
+            return participant
 
     def list_units(self) -> list[OrgUnit]:
-        return list(self._units.values())
+        with self._lock:
+            return list(self._units.values())
 
     def list_members(self) -> list[OrgMember]:
-        return list(self._entries.values())
+        with self._lock:
+            return list(self._entries.values())
 
-    def validate(self) -> None:
+    @staticmethod
+    def _validate_maps(
+        units_map: Mapping[str, OrgUnit],
+        entries_map: Mapping[str, OrgMember],
+    ) -> None:
         """Enforce tree acyclicity, valid parent references, and valid unit bindings."""
-        for unit in self._units.values():
+        for unit in units_map.values():
             if unit.parent_id is not None and unit.parent_id != "":
-                if unit.parent_id not in self._units:
+                if unit.parent_id not in units_map:
                     raise InvariantError(
                         f"org unit {unit.unit_id!r} references missing parent {unit.parent_id!r}",
                         code=ORG_PARENT_NOT_FOUND,
                     )
-        for uid in self._units:
+        for uid in units_map:
             seen: set[str] = set()
             cur: str | None = uid
             while cur is not None and cur != "":
@@ -175,65 +345,218 @@ class OrgDirectory:
                         code=ORG_CYCLE_DETECTED,
                     )
                 seen.add(cur)
-                unit = self._units.get(cur)
+                unit = units_map.get(cur)
                 if unit is None:
                     raise InvariantError(
                         f"missing ancestor unit {cur!r}",
                         code=ORG_PARENT_NOT_FOUND,
                     )
                 cur = unit.parent_id
-        for participant in self._entries.values():
-            if participant.unit_id not in self._units:
+        for participant in entries_map.values():
+            if participant.unit_id not in units_map:
                 raise InvariantError(
                     f"org participant {participant.user_id!r} bound to missing unit {participant.unit_id!r}",
                     code=ORG_UNIT_NOT_FOUND,
                 )
 
+    def validate(self) -> None:
+        """Enforce tree acyclicity, valid parent references, and valid unit bindings."""
+        with self._lock:
+            self._validate_maps(self._units, self._entries)
+
+    def _commit_candidate(
+        self,
+        new_units: dict[str, OrgUnit],
+        new_entries: dict[str, OrgMember],
+        *,
+        source: str,
+    ) -> OrgSyncDiff:
+        # Validate candidate before mutating live state (atomic fail-closed rollback)
+        self._validate_maps(new_units, new_entries)
+
+        listeners: list[Callable[[OrgSyncDiff, "OrgDirectory"], None]] = []
+        with self._lock:
+            old_units = self._units
+            old_entries = self._entries
+
+            added_units = sorted(uid for uid in new_units if uid not in old_units)
+            removed_units = sorted(uid for uid in old_units if uid not in new_units)
+            updated_units = sorted(
+                uid
+                for uid in new_units
+                if uid in old_units and new_units[uid] != old_units[uid]
+            )
+
+            added_members = sorted(mid for mid in new_entries if mid not in old_entries)
+            removed_members = sorted(mid for mid in old_entries if mid not in new_entries)
+            updated_members: list[str] = []
+            deactivated_members: list[str] = []
+            moved_members: dict[str, dict[str, str]] = {}
+            revoked_actors: list[str] = []
+
+            for mid in sorted(new_entries):
+                if mid not in old_entries:
+                    if not new_entries[mid].active:
+                        deactivated_members.append(mid)
+                        revoked_actors.append(mid)
+                    continue
+                prev = old_entries[mid]
+                curr = new_entries[mid]
+                if prev != curr:
+                    updated_members.append(mid)
+                if prev.active and not curr.active:
+                    deactivated_members.append(mid)
+                    revoked_actors.append(mid)
+                if prev.unit_id != curr.unit_id:
+                    moved_members[mid] = {"from": prev.unit_id, "to": curr.unit_id}
+
+            for mid in removed_members:
+                if old_entries[mid].active:
+                    revoked_actors.append(mid)
+
+            self._units = new_units
+            self._entries = new_entries
+            self._version += 1
+            diff = OrgSyncDiff(
+                version=self._version,
+                source=str(source or "sync"),
+                synced_at=_utcnow(),
+                added_units=added_units,
+                updated_units=updated_units,
+                removed_units=removed_units,
+                added_members=added_members,
+                updated_members=updated_members,
+                deactivated_members=sorted(set(deactivated_members)),
+                moved_members=moved_members,
+                removed_members=removed_members,
+                revoked_actor_ids=sorted(set(revoked_actors)),
+            )
+            self._sync_history.append(diff)
+            if len(self._sync_history) > 200:
+                self._sync_history = self._sync_history[-200:]
+            listeners = list(self._sync_listeners)
+
+        for listener in listeners:
+            listener(diff, self)
+        return diff
+
+    def replace_snapshot(
+        self,
+        units: Sequence[OrgUnit],
+        participants: Sequence[OrgMember],
+        *,
+        source: str = "snapshot",
+        preserve_existing_tokens: bool = True,
+    ) -> OrgSyncDiff:
+        """Atomically replace the entire org tree after full structural validation."""
+        with self._lock:
+            existing_entries = dict(self._entries)
+        new_units = {u.unit_id: u for u in units}
+        new_entries: dict[str, OrgMember] = {}
+        for p in participants:
+            if (
+                preserve_existing_tokens
+                and not p.auth_token_hash
+                and p.user_id in existing_entries
+                and existing_entries[p.user_id].auth_token_hash
+            ):
+                p = p.model_copy(
+                    update={"auth_token_hash": existing_entries[p.user_id].auth_token_hash}
+                )
+            new_entries[p.user_id] = p
+        return self._commit_candidate(new_units, new_entries, source=source)
+
+    def apply_delta(
+        self,
+        *,
+        upsert_units: Sequence[OrgUnit] = (),
+        remove_unit_ids: Sequence[str] = (),
+        upsert_members: Sequence[OrgMember] = (),
+        deactivate_user_ids: Sequence[str] = (),
+        remove_user_ids: Sequence[str] = (),
+        source: str = "delta",
+        preserve_existing_tokens: bool = True,
+    ) -> OrgSyncDiff:
+        """Atomically apply an incremental org-tree delta with full pre-commit validation."""
+        with self._lock:
+            cand_units = dict(self._units)
+            cand_entries = dict(self._entries)
+
+        for uid in remove_unit_ids:
+            cand_units.pop(str(uid), None)
+        for unit in upsert_units:
+            cand_units[unit.unit_id] = unit
+
+        for mid in remove_user_ids:
+            cand_entries.pop(str(mid), None)
+        for member in upsert_members:
+            if (
+                preserve_existing_tokens
+                and not member.auth_token_hash
+                and member.user_id in cand_entries
+                and cand_entries[member.user_id].auth_token_hash
+            ):
+                member = member.model_copy(
+                    update={"auth_token_hash": cand_entries[member.user_id].auth_token_hash}
+                )
+            cand_entries[member.user_id] = member
+        for mid in deactivate_user_ids:
+            mid_str = str(mid)
+            if mid_str in cand_entries:
+                cand_entries[mid_str] = cand_entries[mid_str].model_copy(
+                    update={"active": False}
+                )
+
+        return self._commit_candidate(cand_units, cand_entries, source=source)
+
     def ancestors(self, unit_id: str, *, include_self: bool = False) -> list[str]:
         """Return ordered ancestor IDs from nearest parent (or self) upward to root."""
-        self.validate()
-        self.get_unit(unit_id)
-        chain: list[str] = []
-        seen: set[str] = set()
-        cur: str | None = unit_id if include_self else self._units[unit_id].parent_id
-        while cur is not None and cur != "":
-            if cur in seen:
-                raise InvariantError(
-                    f"cycle detected in org directory at {cur!r}",
-                    code=ORG_CYCLE_DETECTED,
-                )
-            seen.add(cur)
-            chain.append(cur)
-            cur = self._units[cur].parent_id
-        return chain
+        with self._lock:
+            self.validate()
+            self.get_unit(unit_id)
+            chain: list[str] = []
+            seen: set[str] = set()
+            cur: str | None = unit_id if include_self else self._units[unit_id].parent_id
+            while cur is not None and cur != "":
+                if cur in seen:
+                    raise InvariantError(
+                        f"cycle detected in org directory at {cur!r}",
+                        code=ORG_CYCLE_DETECTED,
+                    )
+                seen.add(cur)
+                chain.append(cur)
+                cur = self._units[cur].parent_id
+            return chain
 
     def subtree_ids(self, unit_id: str, *, include_self: bool = True) -> set[str]:
         """Return all unit IDs in the hierarchy rooted at ``unit_id``."""
-        self.validate()
-        self.get_unit(unit_id)
-        children_by_parent: dict[str | None, list[str]] = {}
-        for unit in self._units.values():
-            children_by_parent.setdefault(unit.parent_id, []).append(unit.unit_id)
+        with self._lock:
+            self.validate()
+            self.get_unit(unit_id)
+            children_by_parent: dict[str | None, list[str]] = {}
+            for unit in self._units.values():
+                children_by_parent.setdefault(unit.parent_id, []).append(unit.unit_id)
 
-        visited: set[str] = set()
-        stack: list[str] = [unit_id]
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            for child_id in children_by_parent.get(cur, ()):
-                stack.append(child_id)
-        if not include_self:
-            visited.discard(unit_id)
-        return visited
+            visited: set[str] = set()
+            stack: list[str] = [unit_id]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                for child_id in children_by_parent.get(cur, ()):
+                    stack.append(child_id)
+            if not include_self:
+                visited.discard(unit_id)
+            return visited
 
     def covers(self, supervisor_unit_id: str, target_unit_id: str) -> bool:
         """Return ``True`` iff ``supervisor_unit_id`` equals or is an ancestor of ``target_unit_id``."""
-        self.validate()
-        self.get_unit(supervisor_unit_id)
-        self.get_unit(target_unit_id)
-        return target_unit_id in self.subtree_ids(supervisor_unit_id, include_self=True)
+        with self._lock:
+            self.validate()
+            self.get_unit(supervisor_unit_id)
+            self.get_unit(target_unit_id)
+            return target_unit_id in self.subtree_ids(supervisor_unit_id, include_self=True)
 
     def resolve_actor(
         self,
@@ -242,29 +565,30 @@ class OrgDirectory:
         include_subtree_tags: bool = True,
     ) -> Actor:
         """Project an active directory participant onto an M2 ``Actor`` with scoped RLS grants."""
-        self.validate()
-        participant = self.get_member(user_id)
-        if not participant.active:
-            raise OrgAuthorityError(
-                f"org participant {user_id!r} is inactive",
-                code=ORG_MEMBER_INACTIVE,
+        with self._lock:
+            self.validate()
+            participant = self.get_member(user_id)
+            if not participant.active:
+                raise OrgAuthorityError(
+                    f"org participant {user_id!r} is inactive",
+                    code=ORG_MEMBER_INACTIVE,
+                )
+            scoped_units = (
+                self.subtree_ids(participant.unit_id, include_self=True)
+                if include_subtree_tags
+                else {participant.unit_id}
             )
-        scoped_units = (
-            self.subtree_ids(participant.unit_id, include_self=True)
-            if include_subtree_tags
-            else {participant.unit_id}
-        )
-        tags: set[str] = {
-            self._units[uid].scope_tag
-            for uid in scoped_units
-            if self._units[uid].scope_tag
-        }
-        tags.update(t for t in participant.extra_clearance_tags if t)
-        return Actor(
-            actor_id=participant.user_id,
-            role=participant.role,
-            clearance_tags=tags,
-        )
+            tags: set[str] = {
+                self._units[uid].scope_tag
+                for uid in scoped_units
+                if self._units[uid].scope_tag
+            }
+            tags.update(t for t in participant.extra_clearance_tags if t)
+            return Actor(
+                actor_id=participant.user_id,
+                role=participant.role,
+                clearance_tags=tags,
+            )
 
     def authenticate_token(
         self,
@@ -280,21 +604,22 @@ class OrgDirectory:
                 code=AUTH_TOKEN_MISSING,
             )
         presented_digest = hash_auth_token(token).lower()
-        matched: OrgMember | None = None
-        for participant in self._entries.values():
-            expected_digest = (participant.auth_token_hash or "").strip().lower()
-            if expected_digest and hmac.compare_digest(presented_digest, expected_digest):
-                matched = participant
-                break
-        if matched is None:
-            raise OrgAuthorityError(
-                "invalid authentication bearer token",
-                code=AUTH_TOKEN_INVALID,
+        with self._lock:
+            matched: OrgMember | None = None
+            for participant in self._entries.values():
+                expected_digest = (participant.auth_token_hash or "").strip().lower()
+                if expected_digest and hmac.compare_digest(presented_digest, expected_digest):
+                    matched = participant
+                    break
+            if matched is None:
+                raise OrgAuthorityError(
+                    "invalid authentication bearer token",
+                    code=AUTH_TOKEN_INVALID,
+                )
+            return self.resolve_actor(
+                matched.user_id,
+                include_subtree_tags=include_subtree_tags,
             )
-        return self.resolve_actor(
-            matched.user_id,
-            include_subtree_tags=include_subtree_tags,
-        )
 
     def build_mcp_actor_resolver(
         self,
@@ -302,7 +627,7 @@ class OrgDirectory:
         *,
         include_subtree_tags: bool = True,
     ) -> Callable[[Mapping[str, str]], Actor]:
-        """Build a server-side ``actor_resolver`` ignoring spoofing headers like ``X-Role``."""
+        """Build a server-side ``actor_resolver`` reading live directory updates without restart."""
         target_header = str(token_header or "Authorization").lower()
 
         def _resolve(headers: Mapping[str, str]) -> Actor:

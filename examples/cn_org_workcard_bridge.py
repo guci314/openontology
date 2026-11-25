@@ -16,16 +16,22 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from pathlib import Path
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+import urllib.parse
+import urllib.request
 import uuid
 
 from open_ontology import Actor, InvariantError, OntologyRuntime, OntologySpec, PermissionDeniedError
 from open_ontology.overlay import OverlayBuilder
 from open_ontology.org_authority import (
     AuthorityEvaluation,
+    CallbackReplayGuard,
+    OrgAuthorityError,
     OrgDirectory,
     OrgMember,
+    OrgSyncDiff,
     OrgUnit,
     TieredAuthorityPolicy,
     evaluate_action_authority,
@@ -45,6 +51,10 @@ __all__ = [
     "build_org_scoped_p2p_spec",
     "sync_wecom_org_directory",
     "sync_feishu_org_directory",
+    "apply_wecom_contact_event",
+    "apply_feishu_contact_event",
+    "WeComOrgApiClient",
+    "FeishuOrgApiClient",
     "render_feishu_work_card",
     "render_wecom_work_card",
     "sign_callback",
@@ -282,6 +292,344 @@ def sync_feishu_org_directory(
     return directory
 
 
+# ---------------------------------------------------------------------------
+# Incremental WeCom / Feishu contact-change webhook event processors
+# ---------------------------------------------------------------------------
+def apply_wecom_contact_event(
+    directory: OrgDirectory,
+    event: Mapping[str, Any],
+    *,
+    role_mapping: Mapping[str, str],
+    scope_tag_overrides: Mapping[str, str] | None = None,
+    token_hashes: Mapping[str, str] | None = None,
+    default_role: str = "buyer",
+) -> OrgSyncDiff:
+    """Apply one WeCom ``change_contact`` webhook event atomically onto ``directory``."""
+    change_type = str(event.get("ChangeType") or event.get("change_type") or "").strip().lower()
+    if change_type in ("create_party", "update_party"):
+        uid = str(event.get("Id") or event.get("id"))
+        raw_parent = event.get("ParentId", event.get("parentid"))
+        existing_units = {u.unit_id for u in directory.list_units()}
+        parent_str = None if raw_parent is None else str(raw_parent).strip()
+        if parent_str in ("", "0") and parent_str not in existing_units:
+            parent_str = None
+        prev_unit = next((u for u in directory.list_units() if u.unit_id == uid), None)
+        name = str(event.get("Name") or event.get("name") or (prev_unit.name if prev_unit else uid))
+        unit = OrgUnit(
+            unit_id=uid,
+            name=name,
+            parent_id=parent_str if "ParentId" in event or "parentid" in event else (prev_unit.parent_id if prev_unit else None),
+            unit_kind=str(event.get("unit_kind") or (prev_unit.unit_kind if prev_unit else ("group" if parent_str is None else "department"))),
+            scope_tag=_default_scope_tag(uid, scope_tag_overrides) if (prev_unit is None or (scope_tag_overrides and uid in scope_tag_overrides)) else prev_unit.scope_tag,
+            metadata={"platform": "wecom", "event": change_type},
+        )
+        return directory.apply_delta(upsert_units=(unit,), source=f"wecom:{change_type}")
+
+    if change_type == "delete_party":
+        uid = str(event.get("Id") or event.get("id"))
+        return directory.apply_delta(remove_unit_ids=(uid,), source="wecom:delete_party")
+
+    if change_type == "delete_user":
+        user_id = str(event.get("UserID") or event.get("userid"))
+        return directory.apply_delta(deactivate_user_ids=(user_id,), source="wecom:delete_user")
+
+    if change_type in ("create_user", "update_user"):
+        user_id = str(event.get("UserID") or event.get("userid"))
+        prev = next((m for m in directory.list_members() if m.user_id == user_id), None)
+        raw_depts = event.get("Department", event.get("department"))
+        if raw_depts is None:
+            dept_list = [prev.unit_id] if prev is not None else []
+        elif isinstance(raw_depts, str):
+            dept_list = [d.strip() for d in raw_depts.split(",") if d.strip()]
+        elif isinstance(raw_depts, (list, tuple)):
+            dept_list = [str(d) for d in raw_depts]
+        else:
+            dept_list = [str(raw_depts)]
+        primary_unit = str(dept_list[0]) if dept_list else (prev.unit_id if prev else "")
+        position = str(event.get("Position") or event.get("position") or (prev.title if prev else ""))
+        role = (
+            _resolve_mapped_role(position, role_mapping, prev.role if prev else default_role)
+            if ("Position" in event or "position" in event or prev is None)
+            else prev.role
+        )
+        extra_tags = [
+            _default_scope_tag(str(extra_u), scope_tag_overrides)
+            for extra_u in dept_list[1:]
+        ]
+        if "Status" in event or "status" in event:
+            active = int(event.get("Status", event.get("status", 1))) == 1
+        else:
+            active = prev.active if prev is not None else True
+        tok_hash = (
+            (token_hashes or {}).get(user_id)
+            or str(event.get("auth_token_hash") or "")
+        )
+        member = OrgMember(
+            user_id=user_id,
+            display_name=str(event.get("Name") or event.get("name") or (prev.display_name if prev else user_id)),
+            role=role,
+            unit_id=primary_unit,
+            title=position,
+            extra_clearance_tags=extra_tags,
+            active=active,
+            auth_token_hash=tok_hash,
+        )
+        return directory.apply_delta(upsert_members=(member,), source=f"wecom:{change_type}")
+
+    raise ValueError(f"unsupported WeCom contact change event: {change_type!r}")
+
+
+def apply_feishu_contact_event(
+    directory: OrgDirectory,
+    event_envelope: Mapping[str, Any],
+    *,
+    role_mapping: Mapping[str, str],
+    scope_tag_overrides: Mapping[str, str] | None = None,
+    token_hashes: Mapping[str, str] | None = None,
+    default_role: str = "buyer",
+) -> OrgSyncDiff:
+    """Apply one Feishu Contact v3 event envelope atomically onto ``directory``."""
+    header = event_envelope.get("header") if isinstance(event_envelope.get("header"), Mapping) else {}
+    event_type = str(header.get("event_type") or event_envelope.get("event_type") or "").strip().lower()
+    body = event_envelope.get("event") if isinstance(event_envelope.get("event"), Mapping) else event_envelope
+    obj = body.get("object") if isinstance(body.get("object"), Mapping) else body
+
+    if event_type in ("contact.department.created_v3", "contact.department.updated_v3"):
+        uid = str(obj.get("open_department_id") or obj.get("department_id"))
+        existing_units = {u.unit_id for u in directory.list_units()}
+        raw_parent = obj.get("parent_department_id")
+        parent_str = None if raw_parent is None else str(raw_parent).strip()
+        if parent_str in ("", "0") and parent_str not in existing_units:
+            parent_str = None
+        prev_unit = next((u for u in directory.list_units() if u.unit_id == uid), None)
+        unit = OrgUnit(
+            unit_id=uid,
+            name=str(obj.get("name") or (prev_unit.name if prev_unit else uid)),
+            parent_id=parent_str if "parent_department_id" in obj else (prev_unit.parent_id if prev_unit else None),
+            unit_kind=str(obj.get("unit_kind") or (prev_unit.unit_kind if prev_unit else ("group" if parent_str is None else "department"))),
+            scope_tag=_default_scope_tag(uid, scope_tag_overrides) if (prev_unit is None or (scope_tag_overrides and uid in scope_tag_overrides)) else prev_unit.scope_tag,
+            metadata={"platform": "feishu", "event": event_type},
+        )
+        return directory.apply_delta(upsert_units=(unit,), source=f"feishu:{event_type}")
+
+    if event_type == "contact.department.deleted_v3":
+        uid = str(obj.get("open_department_id") or obj.get("department_id"))
+        return directory.apply_delta(remove_unit_ids=(uid,), source=f"feishu:{event_type}")
+
+    if event_type == "contact.user.deleted_v3":
+        user_id = str(obj.get("open_id") or obj.get("user_id"))
+        return directory.apply_delta(deactivate_user_ids=(user_id,), source=f"feishu:{event_type}")
+
+    if event_type in ("contact.user.created_v3", "contact.user.updated_v3"):
+        user_id = str(obj.get("open_id") or obj.get("user_id"))
+        prev = next((m for m in directory.list_members() if m.user_id == user_id), None)
+        raw_depts = obj.get("department_ids") or obj.get("department_id")
+        if raw_depts is None:
+            dept_list = [prev.unit_id] if prev is not None else []
+        elif isinstance(raw_depts, (list, tuple)):
+            dept_list = [str(d) for d in raw_depts]
+        else:
+            dept_list = [str(raw_depts)]
+        primary_unit = str(dept_list[0]) if dept_list else (prev.unit_id if prev else "")
+        job_title = str(obj.get("job_title") or obj.get("position") or (prev.title if prev else ""))
+        role = (
+            _resolve_mapped_role(job_title, role_mapping, prev.role if prev else default_role)
+            if ("job_title" in obj or "position" in obj or prev is None)
+            else prev.role
+        )
+        extra_tags = [
+            _default_scope_tag(str(extra_u), scope_tag_overrides)
+            for extra_u in dept_list[1:]
+        ]
+        active = (
+            _feishu_user_is_active(obj.get("status", True))
+            if "status" in obj
+            else (prev.active if prev is not None else True)
+        )
+        tok_hash = (
+            (token_hashes or {}).get(user_id)
+            or str(obj.get("auth_token_hash") or "")
+        )
+        member = OrgMember(
+            user_id=user_id,
+            display_name=str(obj.get("name") or (prev.display_name if prev else user_id)),
+            role=role,
+            unit_id=primary_unit,
+            title=job_title,
+            extra_clearance_tags=extra_tags,
+            active=active,
+            auth_token_hash=tok_hash,
+        )
+        return directory.apply_delta(upsert_members=(member,), source=f"feishu:{event_type}")
+
+    raise ValueError(f"unsupported Feishu contact event: {event_type!r}")
+
+
+# ---------------------------------------------------------------------------
+# Real HTTP Contact API clients for live WeCom & Feishu directory sync
+# ---------------------------------------------------------------------------
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    hdrs = {"Accept": "application/json", **dict(headers or {})}
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json; charset=utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+    parsed = json.loads(raw) if raw else {}
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object from {url}, got {type(parsed).__name__}")
+    return parsed
+
+
+class WeComOrgApiClient:
+    """Live HTTP client for Enterprise WeChat (企微) Contact API full-tree sync."""
+
+    def __init__(
+        self,
+        *,
+        corp_id: str,
+        corp_secret: str,
+        base_url: str = "https://qyapi.weixin.qq.com",
+        timeout: float = 10.0,
+    ) -> None:
+        self.corp_id = str(corp_id)
+        self.corp_secret = str(corp_secret)
+        self.base_url = str(base_url).rstrip("/")
+        self.timeout = float(timeout)
+        self._access_token: str | None = None
+
+    def fetch_access_token(self) -> str:
+        qs = urllib.parse.urlencode({"corpid": self.corp_id, "corpsecret": self.corp_secret})
+        data = _http_json(f"{self.base_url}/cgi-bin/gettoken?{qs}", timeout=self.timeout)
+        if int(data.get("errcode", 0)) != 0 or not data.get("access_token"):
+            raise RuntimeError(f"WeCom gettoken failed: {data}")
+        self._access_token = str(data["access_token"])
+        return self._access_token
+
+    def fetch_departments_and_users(
+        self, *, root_department_id: int = 1
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        token = self._access_token or self.fetch_access_token()
+        qs_dept = urllib.parse.urlencode({"access_token": token})
+        depts = _http_json(f"{self.base_url}/cgi-bin/department/list?{qs_dept}", timeout=self.timeout)
+        if int(depts.get("errcode", 0)) != 0:
+            raise RuntimeError(f"WeCom department/list failed: {depts}")
+        qs_users = urllib.parse.urlencode(
+            {"access_token": token, "department_id": root_department_id, "fetch_child": 1}
+        )
+        users = _http_json(f"{self.base_url}/cgi-bin/user/list?{qs_users}", timeout=self.timeout)
+        if int(users.get("errcode", 0)) != 0:
+            raise RuntimeError(f"WeCom user/list failed: {users}")
+        return depts, users
+
+    def sync_into(
+        self,
+        directory: OrgDirectory,
+        *,
+        role_mapping: Mapping[str, str],
+        scope_tag_overrides: Mapping[str, str] | None = None,
+        token_hashes: Mapping[str, str] | None = None,
+        default_role: str = "buyer",
+        root_department_id: int = 1,
+    ) -> OrgSyncDiff:
+        depts, users = self.fetch_departments_and_users(root_department_id=root_department_id)
+        parsed = sync_wecom_org_directory(
+            depts,
+            users,
+            role_mapping=role_mapping,
+            scope_tag_overrides=scope_tag_overrides,
+            token_hashes=token_hashes,
+            default_role=default_role,
+        )
+        return directory.replace_snapshot(
+            parsed.list_units(),
+            parsed.list_members(),
+            source="wecom:http_pull",
+        )
+
+
+class FeishuOrgApiClient:
+    """Live HTTP client for Feishu (飞书) Contact v3 API full-tree sync."""
+
+    def __init__(
+        self,
+        *,
+        app_id: str,
+        app_secret: str,
+        base_url: str = "https://open.feishu.cn",
+        timeout: float = 10.0,
+    ) -> None:
+        self.app_id = str(app_id)
+        self.app_secret = str(app_secret)
+        self.base_url = str(base_url).rstrip("/")
+        self.timeout = float(timeout)
+        self._tenant_token: str | None = None
+
+    def fetch_tenant_access_token(self) -> str:
+        data = _http_json(
+            f"{self.base_url}/open-apis/auth/v3/tenant_access_token/internal",
+            method="POST",
+            payload={"app_id": self.app_id, "app_secret": self.app_secret},
+            timeout=self.timeout,
+        )
+        if int(data.get("code", 0)) != 0 or not data.get("tenant_access_token"):
+            raise RuntimeError(f"Feishu tenant_access_token failed: {data}")
+        self._tenant_token = str(data["tenant_access_token"])
+        return self._tenant_token
+
+    def fetch_departments_and_users(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        token = self._tenant_token or self.fetch_tenant_access_token()
+        hdrs = {"Authorization": f"Bearer {token}"}
+        depts = _http_json(
+            f"{self.base_url}/open-apis/contact/v3/departments?fetch_child=true",
+            headers=hdrs,
+            timeout=self.timeout,
+        )
+        if int(depts.get("code", 0)) != 0:
+            raise RuntimeError(f"Feishu departments failed: {depts}")
+        users = _http_json(
+            f"{self.base_url}/open-apis/contact/v3/users?page_size=200",
+            headers=hdrs,
+            timeout=self.timeout,
+        )
+        if int(users.get("code", 0)) != 0:
+            raise RuntimeError(f"Feishu users failed: {users}")
+        return depts, users
+
+    def sync_into(
+        self,
+        directory: OrgDirectory,
+        *,
+        role_mapping: Mapping[str, str],
+        scope_tag_overrides: Mapping[str, str] | None = None,
+        token_hashes: Mapping[str, str] | None = None,
+        default_role: str = "buyer",
+    ) -> OrgSyncDiff:
+        depts, users = self.fetch_departments_and_users()
+        parsed = sync_feishu_org_directory(
+            depts,
+            users,
+            role_mapping=role_mapping,
+            scope_tag_overrides=scope_tag_overrides,
+            token_hashes=token_hashes,
+            default_role=default_role,
+        )
+        return directory.replace_snapshot(
+            parsed.list_units(),
+            parsed.list_members(),
+            source="feishu:http_pull",
+        )
+
+
 def render_feishu_work_card(
     *,
     card_id: str,
@@ -406,7 +754,7 @@ def sign_callback(
 
 
 class CnOrgWorkCardBridge:
-    """Coordinates org-scoped tiered evaluation, card rendering, and signed $t_1$ settlement."""
+    """Coordinates org-scoped tiered evaluation, card dispatch, live org sync, and signed $t_1$ settlement."""
 
     def __init__(
         self,
@@ -415,13 +763,46 @@ class CnOrgWorkCardBridge:
         directory: OrgDirectory,
         policy: TieredAuthorityPolicy,
         max_clock_skew_sec: int = 300,
+        nonce_store_path: str | Path | None = None,
+        replay_guard: CallbackReplayGuard | None = None,
+        card_dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
+        on_settled: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.runtime = runtime
         self.directory = directory
         self.policy = policy
         self.max_clock_skew_sec = int(max_clock_skew_sec)
-        self._seen_nonces: set[tuple[str, str]] = set()
+        self._replay_guard = replay_guard or CallbackReplayGuard(
+            max_clock_skew_sec=self.max_clock_skew_sec,
+            store_path=nonce_store_path,
+        )
+        self.card_dispatcher = card_dispatcher
+        self.on_settled = on_settled
         self._card_contexts: dict[str, dict[str, Any]] = {}
+
+    def _verify_signed_request(
+        self,
+        *,
+        channel: str,
+        payload_bytes: bytes,
+        signature: str,
+        timestamp: int | str,
+        nonce: str,
+        secret: str,
+        now_ts: float | None = None,
+    ) -> None:
+        try:
+            self._replay_guard.verify_and_record(
+                channel=channel,
+                payload_bytes=payload_bytes,
+                signature=signature,
+                timestamp=timestamp,
+                nonce=nonce,
+                secret=secret,
+                now_ts=now_ts,
+            )
+        except OrgAuthorityError as exc:
+            raise CallbackSecurityError(str(exc), code=exc.code) from exc
 
     def submit_or_escalate_with_org_authority(
         self,
@@ -466,12 +847,15 @@ class CnOrgWorkCardBridge:
 
         if evaluation.decision == "AUTO":
             run = self.runtime.submit_action(run_id, action, params_dict, requester_actor)
-            return {
+            res = {
                 "outcome": "AUTO_COMMITTED",
                 "committed": True,
                 "evaluation": evaluation.model_dump(mode="json"),
                 "run": run,
             }
+            if self.on_settled is not None:
+                res["post_settlement"] = self.on_settled(res)
+            return res
 
         cid = (card_id or f"WC-{target_object_id}-{uuid.uuid4().hex[:6].upper()}").strip()
         required_role = evaluation.required_approver_role or "steward"
@@ -528,6 +912,11 @@ class CnOrgWorkCardBridge:
             eligible_approver_ids=evaluation.eligible_approver_ids,
             tier_id=evaluation.tier_id,
         )
+        dispatched: dict[str, Any] = {}
+        if self.card_dispatcher is not None:
+            dispatched["feishu"] = self.card_dispatcher("feishu", feishu_card)
+            dispatched["wecom"] = self.card_dispatcher("wecom", wecom_card)
+
         return {
             "outcome": "ESCALATED_WORK_CARD",
             "committed": False,
@@ -536,6 +925,7 @@ class CnOrgWorkCardBridge:
             "work_card_run": card_run,
             "feishu_card": feishu_card,
             "wecom_card": wecom_card,
+            "dispatched": dispatched,
         }
 
     def _parse_platform_payload(
@@ -569,6 +959,53 @@ class CnOrgWorkCardBridge:
             return approver_id, card_id, decision, note
         raise ValueError(f"unsupported callback platform {platform!r}")
 
+    def handle_org_change_webhook(
+        self,
+        platform: str,
+        payload_bytes: bytes,
+        *,
+        signature: str,
+        timestamp: int | str,
+        nonce: str,
+        secret: str,
+        role_mapping: Mapping[str, str],
+        scope_tag_overrides: Mapping[str, str] | None = None,
+        token_hashes: Mapping[str, str] | None = None,
+        default_role: str = "buyer",
+        now_ts: float | None = None,
+    ) -> OrgSyncDiff:
+        """Verify HMAC/replay and atomically apply an incremental WeCom/Feishu org-tree webhook."""
+        plat_key = platform.strip().lower()
+        self._verify_signed_request(
+            channel=f"org_sync:{plat_key}",
+            payload_bytes=payload_bytes,
+            signature=signature,
+            timestamp=timestamp,
+            nonce=nonce,
+            secret=secret,
+            now_ts=now_ts,
+        )
+        event_data = json.loads(payload_bytes.decode("utf-8"))
+        if plat_key == "wecom":
+            return apply_wecom_contact_event(
+                self.directory,
+                event_data,
+                role_mapping=role_mapping,
+                scope_tag_overrides=scope_tag_overrides,
+                token_hashes=token_hashes,
+                default_role=default_role,
+            )
+        if plat_key == "feishu":
+            return apply_feishu_contact_event(
+                self.directory,
+                event_data,
+                role_mapping=role_mapping,
+                scope_tag_overrides=scope_tag_overrides,
+                token_hashes=token_hashes,
+                default_role=default_role,
+            )
+        raise ValueError(f"unsupported org-sync platform {platform!r}")
+
     def handle_card_callback(
         self,
         platform: str,
@@ -581,37 +1018,16 @@ class CnOrgWorkCardBridge:
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         """Verify HMAC, timestamp, replay nonce, org scope, SoD, tier rank, and run $t_1$ checks."""
-        cur_ts = time.time() if now_ts is None else float(now_ts)
-        try:
-            req_ts = float(timestamp)
-        except (TypeError, ValueError) as exc:
-            raise CallbackSecurityError(
-                f"invalid callback timestamp {timestamp!r}",
-                code=CALLBACK_TIMESTAMP_EXPIRED,
-            ) from exc
-        if abs(cur_ts - req_ts) > self.max_clock_skew_sec:
-            raise CallbackSecurityError(
-                f"callback timestamp {timestamp!r} outside allowed window ({self.max_clock_skew_sec}s)",
-                code=CALLBACK_TIMESTAMP_EXPIRED,
-            )
-
-        expected_sig = sign_callback(payload_bytes, timestamp, nonce, secret)
-        if not hmac.compare_digest(str(signature or "").strip().lower(), expected_sig.lower()):
-            raise CallbackSecurityError(
-                "invalid callback HMAC-SHA256 signature",
-                code=CALLBACK_SIGNATURE_INVALID,
-            )
-
         plat_key = platform.strip().lower()
-        nonce_key = (plat_key, str(nonce))
-        if not str(nonce or "").strip():
-            raise CallbackSecurityError("missing callback nonce", code=CALLBACK_REPLAY_DETECTED)
-        if nonce_key in self._seen_nonces:
-            raise CallbackSecurityError(
-                f"duplicate callback nonce replayed: {nonce!r}",
-                code=CALLBACK_REPLAY_DETECTED,
-            )
-        self._seen_nonces.add(nonce_key)
+        self._verify_signed_request(
+            channel=plat_key,
+            payload_bytes=payload_bytes,
+            signature=signature,
+            timestamp=timestamp,
+            nonce=nonce,
+            secret=secret,
+            now_ts=now_ts,
+        )
 
         approver_user_id, card_id, decision, note = self._parse_platform_payload(platform, payload_bytes)
         reader_admin = Actor(actor_id="bridge-meta-reader", role="admin", clearance_tags={"*"})
@@ -689,7 +1105,7 @@ class CnOrgWorkCardBridge:
             },
             approver_actor,
         )
-        return {
+        res = {
             "outcome": "APPROVED_AND_SETTLED",
             "card_id": card_id,
             "platform": plat_key,
@@ -697,3 +1113,6 @@ class CnOrgWorkCardBridge:
             "action_run": action_run,
             "work_card_run": comp_run,
         }
+        if self.on_settled is not None:
+            res["post_settlement"] = self.on_settled(res)
+        return res

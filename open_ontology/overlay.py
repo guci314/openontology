@@ -31,6 +31,8 @@ def _clone_object_type(
     extra_non_negative: Sequence[str] = (),
     extra_security_tags: Sequence[str] = (),
     extra_owned_fields: Sequence[str] = (),
+    extra_masked_fields: Mapping[str, Sequence[str]] | None = None,
+    extra_indexed_fields: Sequence[str] = (),
     initial_statuses: tuple[str, ...] | None = None,
     transitions: dict[str, tuple[str, ...]] | None = None,
 ) -> type[ObjectType]:
@@ -61,6 +63,11 @@ def _clone_object_type(
     cloned.__transitions__ = dict(transitions) if transitions is not None else dict(getattr(base_cls, "__transitions__", {}) or {})
     cloned.__non_negative_fields__ = tuple(dict.fromkeys([*(getattr(base_cls, "__non_negative_fields__", ()) or ()), *extra_non_negative]))
     cloned.__security_tag_fields__ = tuple(dict.fromkeys([*(getattr(base_cls, "__security_tag_fields__", ()) or ()), *extra_security_tags]))
+    if extra_masked_fields:
+        cloned.__masked_fields__.update({k: tuple(v) for k, v in extra_masked_fields.items()})
+    cloned.__indexed_fields__ = tuple(dict.fromkeys([*(getattr(base_cls, "__indexed_fields__", ()) or ()), *extra_indexed_fields]))
+    if set(cloned.__indexed_fields__) & set(cloned.__masked_fields__):
+        raise InvariantError(f"{base_cls.__name__} masked fields cannot be indexed: {sorted(set(cloned.__indexed_fields__) & set(cloned.__masked_fields__))}", code="MASKED_FIELD_INDEX_FORBIDDEN")
     return cloned
 
 
@@ -185,6 +192,8 @@ class OverlayBuilder:
         owned_fields: Sequence[str] = (),
         non_negative_fields: Sequence[str] = (),
         security_tag_fields: Sequence[str] = (),
+        masked_fields: Mapping[str, Sequence[str]] | None = None,
+        indexed_fields: Sequence[str] = (),
         require_x_prefix: bool | None = None,
     ) -> type[ObjectType]:
         ot_name = self._ot_name(base_cls_or_name)
@@ -202,6 +211,8 @@ class OverlayBuilder:
             extra_non_negative=non_negative_fields,
             extra_security_tags=security_tag_fields,
             extra_owned_fields=owned_fields,
+            extra_masked_fields=masked_fields,
+            extra_indexed_fields=indexed_fields,
         )
         self._spec.object_types[ot_name] = extended
         owned_set = set(owned_fields)

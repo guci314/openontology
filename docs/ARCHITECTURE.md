@@ -250,6 +250,7 @@ sequenceDiagram
 │     open_ontology.autonomy          AutonomyRampController（三级影子爬坡）│
 │     open_ontology.reconciliation    SagaReconciler（写后失联先回读对账）│
 │     open_ontology.postgres_backend + schema_pg.sql（PG16 跨进程持久底座）│
+│     open_ontology.org_authority     OrgDirectory 线程安全动态热切换 + 分级行权 + CallbackReplayGuard │
 │     open_ontology.mdm_plugin        MDMSidecarPlugin（L0-L4 外挂协调插件）│
 │     open_ontology.console_server    四视角现代化交互指挥台服务端壳层   │
 │   规划、指挥台与目录扩展：                                            │
