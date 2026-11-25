@@ -1,14 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  Bot,
   Building2,
   CheckCircle2,
   FolderTree,
+  MessageSquare,
   Plus,
   RefreshCw,
   ShieldAlert,
+  User,
   UserCheck,
   UserX,
+  Users,
 } from 'lucide-react';
 import type {
   ConsoleMeta,
@@ -58,6 +63,7 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
   refreshTick,
   onChanged,
 }) => {
+  const navigate = useNavigate();
   const [orgData, setOrgData] = useState<FdeOrgResponse | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -170,6 +176,7 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
   };
 
   const members = orgData?.members || [];
+  const roleRoster = orgData?.role_roster || [];
   const activeCount = members.filter((m) => m.active).length;
   const inactiveCount = members.length - activeCount;
   const sod = orgData?.sod_diagnostics;
@@ -226,6 +233,139 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
       {errMsg && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-800">
           {errMsg}
+        </div>
+      )}
+
+      {/* Role -> Humans + Agents Assignment Matrix */}
+      {roleRoster.length > 0 && (
+        <div
+          data-testid="fde-org-role-roster"
+          className="rounded-xl border border-indigo-200/80 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+        >
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <Users className="h-4 w-4 text-indigo-600" />
+              <span>岗位上岗编组总览（Role → 人类成员 + 岗位 Agent）</span>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              同岗位人类成员与数字员工协同共享该岗位权限，点击「对话调试 →」即可直接测试对应 Agent
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {roleRoster.map((rr) => {
+              const noPersonnel = rr.humans.length === 0 && rr.agents.length === 0;
+              return (
+                <div
+                  key={rr.role}
+                  data-testid={`fde-roster-role-${rr.role}`}
+                  className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 text-xs ${
+                    noPersonnel
+                      ? 'border-amber-200 bg-amber-50/40'
+                      : 'border-slate-200/90 bg-slate-50/50'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-slate-900">{rr.role_label}</span>
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                          {rr.role}
+                        </span>
+                      </div>
+                      <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200">
+                        {rr.humans.length} 人 · {rr.agents.length} Agent
+                      </span>
+                    </div>
+                    {rr.description && (
+                      <p className="mt-1 line-clamp-2 text-[11px] text-slate-500">
+                        {rr.description}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {rr.humans.map((hm) => (
+                      <div
+                        key={hm.user_id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <User className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+                          <span className="truncate font-semibold text-slate-800">
+                            {hm.display_name}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            ({hm.user_id})
+                          </span>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                            hm.active
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {hm.active ? '在岗' : '停用'}
+                        </span>
+                      </div>
+                    ))}
+
+                    {rr.agents.map((ag) => (
+                      <div
+                        key={ag.actor_id}
+                        data-testid={`fde-roster-agent-${ag.actor_id}`}
+                        className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/40 px-2.5 py-1.5"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <Bot className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                          <span className="truncate font-semibold text-indigo-950">
+                            {ag.display_name}
+                          </span>
+                          <span className="truncate font-mono text-[10px] text-indigo-600">
+                            ({ag.actor_id})
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                              ag.status === 'ONLINE'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : ag.status === 'HALTED'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {ag.status === 'ONLINE'
+                              ? '在线'
+                              : ag.status === 'HALTED'
+                                ? '熔断'
+                                : '暂停'}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid={`fde-roster-chat-btn-${ag.actor_id}`}
+                            onClick={() =>
+                              navigate(`/fde/agents?chat=${encodeURIComponent(ag.actor_id)}`)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-indigo-700"
+                          >
+                            <MessageSquare className="h-2.5 w-2.5" />
+                            <span>对话调试 →</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {noPersonnel && (
+                      <div className="rounded-lg border border-dashed border-amber-300 bg-white/70 px-2.5 py-1.5 text-[11px] text-amber-800">
+                        暂无人类成员与岗位 Agent 上岗
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -362,7 +502,19 @@ export const FdeOrgView: React.FC<FdeOrgViewProps> = ({
                       className={m.active ? '' : 'bg-rose-50/30'}
                     >
                       <td className="px-3 py-2.5">
-                        <div className="font-semibold text-slate-900">{m.display_name}</div>
+                        <div className="flex items-center gap-1.5">
+                          {m.participant_kind === 'agent' ? (
+                            <Bot className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                          ) : (
+                            <User className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+                          )}
+                          <span className="font-semibold text-slate-900">{m.display_name}</span>
+                          {m.participant_kind === 'agent' && (
+                            <span className="rounded bg-indigo-50 px-1.5 py-0 text-[10px] font-semibold text-indigo-700">
+                              Agent
+                            </span>
+                          )}
+                        </div>
                         <div className="font-mono text-[10px] text-slate-400">{m.user_id}</div>
                       </td>
                       <td className="px-3 py-2.5">

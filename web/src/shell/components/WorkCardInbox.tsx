@@ -7,6 +7,7 @@ import {
   Clock,
   Eye,
   Link2,
+  MessageSquare,
   RefreshCw,
   ShieldAlert,
   XCircle,
@@ -40,6 +41,7 @@ interface WorkCardInboxProps {
   renderItemPreview?: (item: RecordInstance) => React.ReactNode;
   onActionCompleted: (banner: { ok: boolean; text: string }) => void;
   onInspectObject: (entityType: string, recordId: string) => void;
+  onOpenAgentChat?: (actorId: string, opts?: { focusItemId?: string; autoAsk?: boolean }) => void;
 }
 
 const TONE_CLASSES: Record<string, string> = {
@@ -60,6 +62,7 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
   renderItemPreview,
   onActionCompleted,
   onInspectObject,
+  onOpenAgentChat,
 }) => {
   const terms = resolveShellTerminology(null, terminology);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -463,13 +466,25 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
         >
           <span className="shrink-0 font-medium text-slate-500">本岗位值守成员：</span>
           {roleRoster.map((member) => (
-            <ActorBadge
-              key={member.actor_id}
-              meta={meta}
-              actorId={member.actor_id}
-              compact
-              showStatus
-            />
+            <span key={member.actor_id} className="inline-flex items-center gap-1">
+              <ActorBadge
+                meta={meta}
+                actorId={member.actor_id}
+                compact
+                showStatus
+              />
+              {onOpenAgentChat && member.actor_kind === 'agent' && (
+                <button
+                  type="button"
+                  data-testid={`roster-agent-chat-${member.actor_id}`}
+                  onClick={() => onOpenAgentChat(member.actor_id, { autoAsk: true })}
+                  className="inline-flex items-center gap-0.5 rounded-md bg-indigo-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-700"
+                >
+                  <MessageSquare className="h-2.5 w-2.5" />
+                  <span>对话</span>
+                </button>
+              )}
+            </span>
           ))}
         </div>
       )}
@@ -510,6 +525,17 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
             const roleAgents = directoryEntries.filter(
               (m) => m.role === assigneeRole && m.actor_kind === 'agent'
             );
+            const agentDirectoryMap = new Map(
+              directoryEntries
+                .filter((m) => m.actor_kind === 'agent')
+                .map((m) => [m.actor_id, m])
+            );
+            const cardAgentId =
+              (claimedById && agentDirectoryMap.has(claimedById) && claimedById) ||
+              (requesterId && agentDirectoryMap.has(requesterId) && requesterId) ||
+              (resolvedById && agentDirectoryMap.has(resolvedById) && resolvedById) ||
+              roleAgents[0]?.actor_id ||
+              '';
 
             return (
               <div
@@ -608,6 +634,22 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
                     <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-400">
                       <Clock className="h-3 w-3" /> {slaDue}
                     </span>
+                  )}
+                  {onOpenAgentChat && cardAgentId && (
+                    <button
+                      type="button"
+                      data-testid={`workcard-ask-why-${it.object_id}`}
+                      onClick={() =>
+                        onOpenAgentChat(cardAgentId, {
+                          focusItemId: it.object_id,
+                          autoAsk: true,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                    >
+                      <MessageSquare className="h-3 w-3" />
+                      <span>问他为什么</span>
+                    </button>
                   )}
                 </div>
 

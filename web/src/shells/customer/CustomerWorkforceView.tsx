@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Bot,
+  MessageSquare,
   PauseCircle,
   PlayCircle,
   RefreshCw,
@@ -53,6 +54,7 @@ export interface CustomerWorkforceViewProps {
   refreshTick: number;
   onExecuted: () => void;
   onInspectObject: (entityType: string, recordId: string) => void;
+  onOpenAgentChat?: (actorId: string, opts?: { focusItemId?: string; autoAsk?: boolean }) => void;
 }
 
 export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
@@ -61,6 +63,7 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
   refreshTick,
   onExecuted,
   onInspectObject,
+  onOpenAgentChat,
 }) => {
   const navigate = useNavigate();
   const [workforce, setWorkforce] = useState<AppWorkforceResponse | null>(null);
@@ -447,17 +450,30 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
                       <span className="text-[11px] font-semibold text-slate-700">
                         关联协同清单 ({queueItems.length})
                       </span>
-                      <button
-                        type="button"
-                        data-testid={`worker-open-inbox-${w.worker_id}`}
-                        onClick={() =>
-                          navigate(`/app/inbox?role=${encodeURIComponent(w.role)}`)
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900"
-                      >
-                        <span>进入该岗位收件箱</span>
-                        <ArrowRight className="h-3 w-3" />
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {onOpenAgentChat && (
+                          <button
+                            type="button"
+                            data-testid={`worker-chat-btn-${w.worker_id}`}
+                            onClick={() => onOpenAgentChat(w.actor_id, { autoAsk: true })}
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-indigo-200 hover:bg-indigo-100"
+                          >
+                            <MessageSquare className="h-3 w-3" />
+                            <span>对话问询</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-testid={`worker-open-inbox-${w.worker_id}`}
+                          onClick={() =>
+                            navigate(`/app/inbox?role=${encodeURIComponent(w.role)}`)
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900"
+                        >
+                          <span>进入该岗位收件箱</span>
+                          <ArrowRight className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
                     {queueItems.length === 0 ? (
                       <div className="py-1 text-[11px] text-slate-400">

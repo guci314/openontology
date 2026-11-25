@@ -23,8 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .autonomy import AutonomyMode
 from .builder_workspace import BUILDER_LIVE_EDIT_DISABLED
-from .inbox import discover_work_item_types, infer_work_item_descriptor
-from .spec import ObjectNotFoundError, OpenOntologyError, PermissionDeniedError
+from .inbox import RoleInbox, discover_work_item_types, infer_work_item_descriptor
+from .spec import Actor, ObjectNotFoundError, OpenOntologyError, PermissionDeniedError
 from .sql_shell import OntologySqlShell
 
 SurfaceId = Literal["app", "builder", "fde"]
@@ -407,6 +407,133 @@ class _QuickOrderDispatchPayload(BaseModel):
     run_id: str | None = None
 
 
+def _caller_can_access_work_item_entry(
+    service: Any,
+    caller_actor: Actor,
+    entry: Mapping[str, Any],
+) -> bool:
+    """Enforce caller RLS on both the WorkItem record and its target record."""
+    if not caller_actor.has_access(entry.get("security_tags") or ()):
+        return False
+    obj_type = str(entry.get("object_type") or "").strip()
+    item_id = str(entry.get("item_id") or "").strip()
+    if obj_type and item_id:
+        loaded = service.runtime.load_object(obj_type, item_id)
+        if loaded is not None and not caller_actor.has_access(loaded.security_tags):
+            return False
+    target_type = str(entry.get("target_object_type") or "").strip()
+    target_id = str(entry.get("target_object_id") or "").strip()
+    if target_type and target_id:
+        t_loaded = service.runtime.load_object(target_type, target_id)
+        if t_loaded is not None and not caller_actor.has_access(t_loaded.security_tags):
+            return False
+    return True
+
+
+def _caller_can_access_item_id(
+    service: Any,
+    caller_actor: Actor,
+    item_id: str | None,
+) -> bool:
+    """Return True if ``item_id`` is empty or visible (along with its target) to ``caller_actor``."""
+    clean_id = str(item_id or "").strip()
+    if not clean_id:
+        return True
+    for cls in discover_work_item_types(service.runtime.spec):
+        loaded = service.runtime.load_object(cls.__name__, clean_id)
+        if loaded is None:
+            continue
+        if not caller_actor.has_access(loaded.security_tags):
+            return False
+        desc = infer_work_item_descriptor(service.runtime.spec, object_type=cls.__name__)
+        if desc is not None:
+            props = loaded.data or {}
+            t_type = str(props.get(desc.target_type_field) or "").strip()
+            t_id = str(props.get(desc.target_id_field) or "").strip()
+            if t_type and t_id:
+                t_loaded = service.runtime.load_object(t_type, t_id)
+                if t_loaded is not None and not caller_actor.has_access(t_loaded.security_tags):
+                    return False
+        return True
+    return True
+
+
+def _filter_workers_payload_for_caller(
+    payload: Mapping[str, Any],
+    service: Any,
+    caller_actor: Actor,
+) -> dict[str, Any]:
+    """Filter worker snapshots & execution steps strictly through ``caller_actor`` RLS."""
+    from .console_server import _intersect_clearance_tags
+
+    out = dict(payload)
+    filtered_workers: list[dict[str, Any]] = []
+    for raw_w in payload.get("workers") or ():
+        w = dict(raw_w)
+        visible_items: list[dict[str, Any]] = []
+        for entry in w.get("work_items") or ():
+            if not _caller_can_access_work_item_entry(service, caller_actor, entry):
+                continue
+            clean_entry = dict(entry)
+            clean_entry.pop("security_tags", None)
+            visible_items.append(clean_entry)
+        w["work_items"] = visible_items
+        w["active_item_count"] = sum(1 for it in visible_items if it.get("is_active"))
+        w["completed_item_count"] = sum(
+            1 for it in visible_items if not it.get("is_active") and it.get("status") == "COMPLETED"
+        )
+
+        w_actor_id = str(w.get("actor_id") or "")
+        w_role = str(w.get("role") or "")
+        scoped_actor = Actor(
+            actor_id=w_actor_id,
+            role=w_role,
+            clearance_tags=_intersect_clearance_tags(
+                caller_actor.clearance_tags,
+                w.get("clearance_tags") or (),
+            ),
+        )
+        raw_pending = RoleInbox.poll_inbox(
+            service.runtime,
+            scoped_actor,
+            include_completed=False,
+            assigned_only=True,
+        )
+        caller_pending = [
+            it
+            for it in raw_pending
+            if _caller_can_access_work_item_entry(service, caller_actor, it)
+        ]
+        w["total_inbox_count"] = len(caller_pending)
+        w["pending_count"] = sum(
+            1
+            for it in caller_pending
+            if it.get("card_kind") != "APPROVAL"
+            and (
+                not str(it.get("claimed_by_actor_id") or "").strip()
+                or str(it.get("claimed_by_actor_id") or "").strip() == w_actor_id
+            )
+        )
+        filtered_workers.append(w)
+
+    out["workers"] = filtered_workers
+    if "recent_runs" in out:
+        out["recent_runs"] = [
+            dict(s)
+            for s in (out.get("recent_runs") or ())
+            if _caller_can_access_item_id(service, caller_actor, s.get("item_id"))
+            and _caller_can_access_item_id(service, caller_actor, s.get("spawned_item_id"))
+        ]
+    if "steps" in out:
+        out["steps"] = [
+            dict(s)
+            for s in (out.get("steps") or ())
+            if _caller_can_access_item_id(service, caller_actor, s.get("item_id"))
+            and _caller_can_access_item_id(service, caller_actor, s.get("spawned_item_id"))
+        ]
+    return out
+
+
 def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
     reg = getattr(service, "role_agent_registry", None)
     display = service._merged_display()
@@ -439,11 +566,15 @@ def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
         service.autonomy_controller,
         display=display,
     )
-    return {
-        **snap,
-        "can_dispatch": True,
-        "quick_orders": quick_orders,
-    }
+    return _filter_workers_payload_for_caller(
+        {
+            **snap,
+            "can_dispatch": True,
+            "quick_orders": quick_orders,
+        },
+        service,
+        actor,
+    )
 
 
 def _build_workforce_snapshot(service: Any, actor: Any) -> dict[str, Any]:
@@ -756,11 +887,15 @@ def create_surfaces_router(service: Any) -> APIRouter:
                 worker_id=payload.worker_id,
                 display=service._merged_display(),
             )
-            return {
-                **res,
-                "can_dispatch": True,
-                "quick_orders": [dict(q) for q in (getattr(service, "quick_orders", None) or ())],
-            }
+            return _filter_workers_payload_for_caller(
+                {
+                    **res,
+                    "can_dispatch": True,
+                    "quick_orders": [dict(q) for q in (getattr(service, "quick_orders", None) or ())],
+                },
+                service,
+                actor,
+            )
 
     @router.post("/api/app/agents/autopilot")
     def api_app_toggle_workers_autopilot(
@@ -1045,9 +1180,11 @@ def create_surfaces_router(service: Any) -> APIRouter:
 
     from .fde_copilot import create_fde_copilot_router
     from .fde_surfaces import create_fde_router
+    from .role_agent_chat import create_role_agent_chat_router
 
     router.include_router(create_fde_router(service))
     router.include_router(create_fde_copilot_router(service))
+    router.include_router(create_role_agent_chat_router(service))
     return router
 
 

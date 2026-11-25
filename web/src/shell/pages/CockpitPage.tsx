@@ -22,6 +22,7 @@ interface CockpitPageProps {
   renderItemPreview?: (item: RecordInstance) => React.ReactNode;
   onRefresh: () => void;
   onInspectObject: (entityType: string, recordId: string) => void;
+  onOpenAgentChat?: (actorId: string, opts?: { focusItemId?: string; autoAsk?: boolean }) => void;
 }
 
 const BADGE_CLS: Record<string, string> = {
@@ -41,6 +42,7 @@ export const CockpitPage: React.FC<CockpitPageProps> = ({
   renderItemPreview,
   onRefresh,
   onInspectObject,
+  onOpenAgentChat,
 }) => {
   const terms = resolveShellTerminology(pack);
   const orderedEntityTypes = useMemo(() => {
@@ -272,6 +274,7 @@ export const CockpitPage: React.FC<CockpitPageProps> = ({
               onRefresh();
             }}
             onInspectObject={onInspectObject}
+            onOpenAgentChat={onOpenAgentChat}
           />
         </div>
 

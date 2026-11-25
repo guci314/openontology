@@ -29,6 +29,7 @@ import { AuditPage } from '../shell/pages/AuditPage';
 import { CockpitPage } from '../shell/pages/CockpitPage';
 import { CustomerRoiView } from './customer/CustomerRoiView';
 import { CustomerWorkforceView } from './customer/CustomerWorkforceView';
+import { RoleAgentChatDrawer } from './customer/RoleAgentChatDrawer';
 import { WorkQueueDiffPreview } from './customer/WorkQueueDiffPreview';
 
 export interface CustomerShellProps {
@@ -195,10 +196,26 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
   const [recentChanges, setRecentChanges] = useState<ObjectDeltaSummary[]>([]);
   const [actionOpen, setActionOpen] = useState(false);
   const [liveSyncTick, setLiveSyncTick] = useState(0);
+  const [agentChatOpen, setAgentChatOpen] = useState(false);
+  const [agentChatActorId, setAgentChatActorId] = useState<string>('');
+  const [agentChatFocusId, setAgentChatFocusId] = useState<string>('');
+  const [agentChatAutoAsk, setAgentChatAutoAsk] = useState<boolean>(false);
+  const [agentChatTriggerSeq, setAgentChatTriggerSeq] = useState<number>(0);
   const [autopilotRunning, setAutopilotRunning] = useState<boolean>(
     Boolean(meta.autopilot?.running)
   );
   const lastWorkerSigRef = useRef<string>('');
+
+  const openAgentChat = (
+    actorId: string,
+    opts?: { focusItemId?: string; autoAsk?: boolean }
+  ) => {
+    setAgentChatActorId(actorId);
+    setAgentChatFocusId(opts?.focusItemId || '');
+    setAgentChatAutoAsk(Boolean(opts?.autoAsk));
+    setAgentChatTriggerSeq((s) => s + 1);
+    setAgentChatOpen(true);
+  };
 
   useEffect(() => {
     setAutopilotRunning(Boolean(meta.autopilot?.running));
@@ -372,6 +389,7 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
                   )}
                   onRefresh={onRefresh}
                   onInspectObject={onInspectObject}
+                  onOpenAgentChat={openAgentChat}
                 />
 
                 <div className="rounded-xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -432,6 +450,7 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
                 refreshTick={effectiveTick}
                 onExecuted={onRefresh}
                 onInspectObject={onInspectObject}
+                onOpenAgentChat={openAgentChat}
               />
             }
           />
@@ -461,6 +480,16 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
           <Route path="*" element={<Navigate to="/app/inbox" replace />} />
         </Routes>
       </main>
+
+      <RoleAgentChatDrawer
+        open={agentChatOpen}
+        meta={meta}
+        initialActorId={agentChatActorId}
+        focusItemId={agentChatFocusId}
+        autoAsk={agentChatAutoAsk}
+        triggerSeq={agentChatTriggerSeq}
+        onClose={() => setAgentChatOpen(false)}
+      />
     </div>
   );
 };

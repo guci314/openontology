@@ -834,6 +834,7 @@ def _collect_worker_work_items(
 
         status_val = str(it.get("status") or "").strip()
         intent_act = str(it.get("intent_action") or "").strip()
+        wi_loaded = runtime.load_object(str(it["object_type"]), str(it["item_id"]))
         entry = {
             "item_id": str(it["item_id"]),
             "object_type": str(it["object_type"]),
@@ -854,6 +855,7 @@ def _collect_worker_work_items(
             "resolution_note": str(it.get("resolution_note") or ""),
             "relation": relation,
             "is_active": is_active,
+            "security_tags": list(wi_loaded.security_tags) if wi_loaded is not None else [],
         }
         if is_active:
             active_rows.append(entry)

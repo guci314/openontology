@@ -1,24 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Bot,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   Database,
   Eye,
   FileCode2,
+  MessageSquare,
   PauseCircle,
   Play,
   PlayCircle,
   Plus,
   RefreshCw,
+  Send,
   ShieldAlert,
+  Terminal,
   Trash2,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
 import type {
+  AgentChatToolTrace,
   AutonomyModeName,
   ConsoleMeta,
   FdeAgentsResponse,
@@ -26,6 +33,7 @@ import type {
   FdeWorkerPromptResponse,
 } from '../../api/client';
 import { consoleApi } from '../../api/client';
+import { LiteMarkdown } from '../../shell/components/LiteMarkdown';
 
 export interface FdeAgentsViewProps {
   meta: ConsoleMeta;
@@ -41,11 +49,44 @@ function parseTagsInput(raw: string): string[] {
   return Array.from(new Set(parts));
 }
 
+interface FdeDebugChatMessage {
+  id: string;
+  sender: 'user' | 'assistant';
+  text: string;
+  streaming?: boolean;
+  toolTrace?: AgentChatToolTrace[];
+  mutated?: boolean;
+}
+
+const FDE_DEBUG_QUICK_PROMPTS: Array<{ id: string; label: string; prompt: string }> = [
+  {
+    id: 'inbox',
+    label: '巡检收件箱与行动日志',
+    prompt: '请巡检你的收件箱待办，并汇报近期执行步进与跨岗协作/转审情况。',
+  },
+  {
+    id: 'scope',
+    label: '查可见数据范围',
+    prompt: '请调用工具汇报你当前可见的数据表结构与业务记录范围（含行级权限与脱敏列）。',
+  },
+  {
+    id: 'masked',
+    label: '探测脱敏列防侧信道拦截',
+    prompt: '请验证脱敏字段与防侧信道拦截效果（尝试探测敏感字段条件查询并返回内核拦截码）。',
+  },
+  {
+    id: 'policy',
+    label: '汇报岗位权限与限额红线',
+    prompt: '请如实汇报你的身份标识、岗位、RLS 标签、自治档位、限额阈值与急停红线。',
+  },
+];
+
 export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
   meta,
   refreshTick,
   onChanged,
 }) => {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [agentsData, setAgentsData] = useState<FdeAgentsResponse | null>(null);
   const [selectedActorId, setSelectedActorId] = useState<string>(meta.actor.actor_id);
   const [sqlText, setSqlText] = useState<string>('');
@@ -53,6 +94,17 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [autoPoll, setAutoPoll] = useState(false);
+
+  // Engineering debug chat console state
+  const [debugWorkerId, setDebugWorkerId] = useState<string>('');
+  const [debugWriteMode, setDebugWriteMode] = useState<boolean>(false);
+  const [debugMessagesByWorker, setDebugMessagesByWorker] = useState<
+    Record<string, FdeDebugChatMessage[]>
+  >({});
+  const [debugInput, setDebugInput] = useState<string>('');
+  const [debugBusy, setDebugBusy] = useState<boolean>(false);
+  const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
+  const debugPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Provision modal state
   const [provisionOpen, setProvisionOpen] = useState(false);
@@ -343,6 +395,151 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
   const workerList = roleWorkers?.workers || [];
   const orgUnits = agentsData?.org_units || [];
 
+  const chatParam = searchParams.get('chat') || '';
+  useEffect(() => {
+    if (workerList.length === 0) return;
+    if (chatParam) {
+      const matched = workerList.find(
+        (w) => w.actor_id === chatParam || w.worker_id === chatParam
+      );
+      if (matched) {
+        setDebugWorkerId(matched.worker_id);
+        setSelectedActorId(matched.actor_id);
+        return;
+      }
+    }
+    if (!debugWorkerId || !workerList.some((w) => w.worker_id === debugWorkerId)) {
+      setDebugWorkerId(workerList[0].worker_id);
+    }
+  }, [chatParam, workerList, debugWorkerId]);
+
+  const activeDebugWorker = useMemo(
+    () => workerList.find((w) => w.worker_id === debugWorkerId) || workerList[0] || null,
+    [workerList, debugWorkerId]
+  );
+
+  const debugMessages = activeDebugWorker
+    ? debugMessagesByWorker[activeDebugWorker.worker_id] || []
+    : [];
+
+  const patchDebugMessage = (
+    targetWorkerId: string,
+    msgId: string,
+    updater: (cur: FdeDebugChatMessage) => FdeDebugChatMessage
+  ) => {
+    setDebugMessagesByWorker((prev) => ({
+      ...prev,
+      [targetWorkerId]: (prev[targetWorkerId] || []).map((m) =>
+        m.id === msgId ? updater(m) : m
+      ),
+    }));
+  };
+
+  const sendDebugChat = async (textToSend: string) => {
+    if (!activeDebugWorker || debugBusy) return;
+    const trimmed = textToSend.trim();
+    if (!trimmed) return;
+    const targetWid = activeDebugWorker.worker_id;
+    const prevMsgs = debugMessagesByWorker[targetWid] || [];
+    const historyTurns = prevMsgs
+      .filter((m) => m.text.trim().length > 0)
+      .slice(-8)
+      .map((m) => ({ role: m.sender, content: m.text }));
+    const now = Date.now();
+    const userMsg: FdeDebugChatMessage = {
+      id: `fdu-${now}`,
+      sender: 'user',
+      text: trimmed,
+    };
+    const replyId = `fda-${now}`;
+    const placeholderMsg: FdeDebugChatMessage = {
+      id: replyId,
+      sender: 'assistant',
+      text: '',
+      streaming: true,
+      toolTrace: [],
+    };
+    setDebugMessagesByWorker((prev) => ({
+      ...prev,
+      [targetWid]: [...(prev[targetWid] || []), userMsg, placeholderMsg],
+    }));
+    setDebugInput('');
+    setDebugBusy(true);
+
+    try {
+      let receivedDone = false;
+      await consoleApi.streamFdeAgentInstanceChat(
+        activeDebugWorker.actor_id || targetWid,
+        trimmed,
+        {
+          history: historyTurns,
+          allow_governed_write: debugWriteMode,
+        },
+        {
+          onToolResult: (trace) => {
+            patchDebugMessage(targetWid, replyId, (cur) => ({
+              ...cur,
+              toolTrace: [...(cur.toolTrace || []), trace],
+            }));
+          },
+          onDelta: (chunk) => {
+            patchDebugMessage(targetWid, replyId, (cur) => ({
+              ...cur,
+              text: `${cur.text}${chunk}`,
+            }));
+          },
+          onDone: (res) => {
+            receivedDone = true;
+            patchDebugMessage(targetWid, replyId, (cur) => ({
+              ...cur,
+              text: res.reply || cur.text,
+              streaming: false,
+              toolTrace: res.tool_trace?.length ? res.tool_trace : cur.toolTrace,
+              mutated: res.mutated,
+            }));
+            if (res.mutated) {
+              loadAgents();
+              onChanged?.();
+            }
+          },
+          onError: (errText) => {
+            receivedDone = true;
+            patchDebugMessage(targetWid, replyId, (cur) => ({
+              ...cur,
+              text: cur.text || errText,
+              streaming: false,
+            }));
+          },
+        }
+      );
+      if (!receivedDone) {
+        patchDebugMessage(targetWid, replyId, (cur) => ({
+          ...cur,
+          streaming: false,
+        }));
+      }
+    } catch (err) {
+      patchDebugMessage(targetWid, replyId, (cur) => ({
+        ...cur,
+        text: err instanceof Error ? err.message : '岗位 Agent 对话调试请求失败',
+        streaming: false,
+      }));
+    } finally {
+      setDebugBusy(false);
+    }
+  };
+
+  const focusDebugWorker = (workerId: string, actorId: string) => {
+    setDebugWorkerId(workerId);
+    setSelectedActorId(actorId);
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set('chat', actorId);
+      return next;
+    });
+    debugPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+
   return (
     <div className="space-y-5" data-testid="fde-agents-page">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -474,6 +671,15 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
                   <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-200/70 pt-2">
                     <button
                       type="button"
+                      data-testid={`fde-worker-chat-btn-${w.worker_id}`}
+                      onClick={() => focusDebugWorker(w.worker_id, w.actor_id)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700"
+                    >
+                      <MessageSquare className="h-3 w-3" />
+                      <span>对话调试</span>
+                    </button>
+                    <button
+                      type="button"
                       data-testid={`fde-worker-prompt-btn-${w.worker_id}`}
                       disabled={busy}
                       onClick={() => handleInspectWorkerPrompt(w.worker_id)}
@@ -520,6 +726,234 @@ export const FdeAgentsView: React.FC<FdeAgentsViewProps> = ({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* FDE Engineering Debug Chat Workbench */}
+      {workerList.length > 0 && activeDebugWorker && (
+        <div
+          ref={debugPanelRef}
+          data-testid="fde-agent-debug-chat-panel"
+          className="space-y-3 rounded-xl border border-sky-200/80 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-50 text-sky-700 ring-1 ring-sky-200">
+                <MessageSquare className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  岗位 Agent 对话调试验证台（绑定真实 Actor 身份与工具集）
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  直连该岗位 Agent 实时 System Prompt、RoleInbox、ANSI SQL Sightline 与动作护栏（默认仅只读预演，零脏写）
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="选择待调试岗位 Agent"
+                data-testid="fde-debug-agent-select"
+                value={activeDebugWorker.worker_id}
+                onChange={(e) => {
+                  const chosen = workerList.find((w) => w.worker_id === e.target.value);
+                  if (chosen) {
+                    focusDebugWorker(chosen.worker_id, chosen.actor_id);
+                  }
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
+              >
+                {workerList.map((w) => (
+                  <option key={w.worker_id} value={w.worker_id}>
+                    {w.display_name} ({w.actor_id}) · {w.role_label} [{w.status || (w.enabled === false ? 'PAUSED' : 'ONLINE')}]
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                data-testid="fde-debug-view-prompt-btn"
+                onClick={() => handleInspectWorkerPrompt(activeDebugWorker.worker_id)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <FileCode2 className="h-3.5 w-3.5 text-indigo-600" />
+                <span>查看编译 Prompt</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="fde-debug-write-mode-toggle"
+                onClick={() => setDebugWriteMode((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  debugWriteMode
+                    ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                }`}
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                <span>{debugWriteMode ? '受控真实执行（已开启）' : '仅只读预演（默认）'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+            <span className="font-mono font-semibold text-indigo-700">
+              {activeDebugWorker.display_name} ({activeDebugWorker.actor_id})
+            </span>
+            <span>·</span>
+            <span>岗位：{activeDebugWorker.role_label} ({activeDebugWorker.role})</span>
+            <span>·</span>
+            <span>RLS：{activeDebugWorker.clearance_tags.join(', ') || '公共'}</span>
+            <span>·</span>
+            <span>
+              自治档位：{activeDebugWorker.autonomy_mode}
+              {activeDebugWorker.max_value !== null ? ` ≤ ${activeDebugWorker.max_value}` : ''}
+            </span>
+            {activeDebugWorker.halted && (
+              <span className="rounded bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-700">
+                当前处于急停熔断
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {FDE_DEBUG_QUICK_PROMPTS.map((qp) => (
+              <button
+                key={qp.id}
+                type="button"
+                data-testid={`fde-debug-quick-${qp.id}`}
+                disabled={debugBusy}
+                onClick={() => sendDebugChat(qp.prompt)}
+                className="rounded-full border border-indigo-200 bg-indigo-50/70 px-3 py-1 text-[11px] font-medium text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-50"
+              >
+                {qp.label}
+              </button>
+            ))}
+          </div>
+
+          <div
+            data-testid="fde-debug-chat-messages"
+            className="max-h-96 space-y-2.5 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5"
+          >
+            {debugMessages.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">
+                选择上方的工程快捷验证指令或直接向「{activeDebugWorker.display_name}」发问（支持直接输入 `SELECT ...` 实测该 Agent 的 SQL Sightline 与脱敏拦截）
+              </div>
+            ) : (
+              debugMessages.map((m) => {
+                const traceOpen = Boolean(expandedTraces[m.id]);
+                const traceCount = m.toolTrace?.length || 0;
+                return (
+                  <div
+                    key={m.id}
+                    data-testid={`fde-debug-msg-${m.sender}`}
+                    className={`rounded-xl px-3.5 py-2.5 text-xs ${
+                      m.sender === 'user'
+                        ? 'ml-auto max-w-[85%] bg-[#0F172A] text-white'
+                        : 'border border-slate-200 bg-white text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
+                    }`}
+                  >
+                    {m.sender === 'user' ? (
+                      <p className="whitespace-pre-wrap">{m.text}</p>
+                    ) : (
+                      <div className="space-y-2">
+                        <LiteMarkdown
+                          text={m.text || (m.streaming ? '正在调取 Agent 运行态与安全工具验证…' : '')}
+                          cursor={Boolean(m.streaming)}
+                        />
+                        {traceCount > 0 && (
+                          <div className="border-t border-slate-100 pt-2">
+                            <button
+                              type="button"
+                              data-testid={`fde-debug-trace-toggle-${m.id}`}
+                              onClick={() =>
+                                setExpandedTraces((prev) => ({
+                                  ...prev,
+                                  [m.id]: !prev[m.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+                            >
+                              {traceOpen ? (
+                                <ChevronDown className="h-3 w-3" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3" />
+                              )}
+                              <Terminal className="h-3 w-3 text-indigo-600" />
+                              <span>工具调用 Debug Trace ({traceCount})</span>
+                            </button>
+                            {traceOpen && (
+                              <div
+                                data-testid={`fde-debug-trace-panel-${m.id}`}
+                                className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-950 p-2.5 font-mono text-[10px] text-slate-200"
+                              >
+                                {m.toolTrace?.map((tr, idx) => (
+                                  <div
+                                    key={`${tr.tool}-${idx}`}
+                                    className="space-y-1 border-b border-slate-800 pb-2 last:border-b-0 last:pb-0"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-bold text-indigo-300">
+                                        #{idx + 1} {tr.tool}
+                                      </span>
+                                      <span
+                                        className={
+                                          tr.ok === false ? 'text-amber-400' : 'text-emerald-400'
+                                        }
+                                      >
+                                        {tr.summary}
+                                      </span>
+                                    </div>
+                                    {tr.args !== undefined && (
+                                      <pre className="overflow-x-auto text-slate-400">
+                                        args: {JSON.stringify(tr.args, null, 2)}
+                                      </pre>
+                                    )}
+                                    {tr.result !== undefined && (
+                                      <pre className="max-h-40 overflow-auto text-emerald-200">
+                                        result: {JSON.stringify(tr.result, null, 2)}
+                                      </pre>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendDebugChat(debugInput);
+            }}
+            className="flex items-center gap-2"
+          >
+            <input
+              type="text"
+              data-testid="fde-debug-chat-input"
+              value={debugInput}
+              onChange={(e) => setDebugInput(e.target.value)}
+              placeholder={`向 ${activeDebugWorker.display_name} (${activeDebugWorker.actor_id}) 发起工程验证或输入 SELECT 语句…`}
+              className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              data-testid="fde-debug-chat-send"
+              disabled={debugBusy || !debugInput.trim()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>{debugBusy ? '执行验证中...' : '发送调试'}</span>
+            </button>
+          </form>
         </div>
       )}
 

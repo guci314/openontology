@@ -733,7 +733,10 @@ export interface M1ExpertChatResponse {
 }
 
 export interface SseStreamCallbacks<TDone> {
+  onMeta?: (payload: Record<string, unknown>) => void;
   onTool?: (trace: AssistantToolTraceItem) => void;
+  onToolStart?: (trace: AgentChatToolTrace) => void;
+  onToolResult?: (trace: AgentChatToolTrace) => void;
   onDelta?: (text: string) => void;
   onDone?: (payload: TDone) => void;
   onError?: (message: string) => void;
@@ -965,6 +968,9 @@ export interface FdeOrgUnit {
 export interface FdeOrgMember {
   user_id: string;
   display_name: string;
+  participant_kind?: ParticipantKind;
+  worker_id?: string | null;
+  agent_status?: string | null;
   role: string;
   role_label: string;
   unit_id: string;
@@ -972,6 +978,60 @@ export interface FdeOrgMember {
   title: string;
   active: boolean;
   clearance_tags: string[];
+}
+
+export interface FdeRoleRosterAgent {
+  worker_id: string;
+  actor_id: string;
+  display_name: string;
+  status: string;
+  enabled: boolean;
+  autonomy_mode: AutonomyModeName;
+  max_value: number | null;
+  pending_count: number;
+  clearance_tags: string[];
+}
+
+export interface FdeRoleRosterItem {
+  role: string;
+  role_label: string;
+  description: string;
+  humans: FdeOrgMember[];
+  agents: FdeRoleRosterAgent[];
+}
+
+export interface AgentChatToolTrace {
+  tool: string;
+  args?: Record<string, unknown>;
+  result?: unknown;
+  ok?: boolean;
+  summary: string;
+}
+
+export interface FdeAgentDebugChatDone {
+  ok: boolean;
+  reply: string;
+  assistant_mode: 'llm_sandbox' | 'offline_fallback';
+  assistant_model: string | null;
+  tool_trace: AgentChatToolTrace[];
+  mutated: boolean;
+  allow_governed_write: boolean;
+}
+
+export interface AppWorkerActivityBasis {
+  item_id: string;
+  outcome: string;
+  summary: string;
+}
+
+export interface AppWorkerChatDone {
+  ok: boolean;
+  reply: string;
+  assistant_mode: 'llm_sandbox' | 'offline_fallback';
+  assistant_model: string | null;
+  tool_trace: AgentChatToolTrace[];
+  activity_basis: AppWorkerActivityBasis[];
+  focus_item_id?: string;
 }
 
 export interface FdeOrgSyncDiff {
@@ -996,6 +1056,7 @@ export interface FdeOrgResponse {
   sync_history: FdeOrgSyncDiff[];
   units: FdeOrgUnit[];
   members: FdeOrgMember[];
+  role_roster?: FdeRoleRosterItem[];
   sod_diagnostics: {
     healthy: boolean;
     inactive_requester_items: Array<{
@@ -1388,7 +1449,19 @@ async function apiStreamSse<TDone>(
     } catch {
       return;
     }
-    if (eventName === 'tool') {
+    if (eventName === 'meta') {
+      callbacks.onMeta?.(parsed);
+    } else if (eventName === 'tool_start') {
+      callbacks.onToolStart?.(parsed as unknown as AgentChatToolTrace);
+    } else if (eventName === 'tool_result') {
+      const traceItem = parsed as unknown as AgentChatToolTrace;
+      callbacks.onToolResult?.(traceItem);
+      callbacks.onTool?.({
+        tool: traceItem.tool,
+        summary: traceItem.summary,
+        ok: Boolean(traceItem.ok ?? true),
+      });
+    } else if (eventName === 'tool') {
       callbacks.onTool?.(parsed as unknown as AssistantToolTraceItem);
     } else if (eventName === 'delta') {
       if (typeof parsed.text === 'string' && parsed.text.length > 0) {
@@ -1696,6 +1769,42 @@ export const consoleApi = {
   getFdeAgentPrompt: (workerId: string) =>
     apiFetch<FdeWorkerPromptResponse>(
       `/api/fde/agents/instances/${encodeURIComponent(workerId)}/prompt`
+    ),
+  streamFdeAgentInstanceChat: (
+    workerOrActorId: string,
+    message: string,
+    opts: {
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      allow_governed_write?: boolean;
+    },
+    callbacks: SseStreamCallbacks<FdeAgentDebugChatDone>
+  ) =>
+    apiStreamSse<FdeAgentDebugChatDone>(
+      `/api/fde/agents/instances/${encodeURIComponent(workerOrActorId)}/chat/stream`,
+      {
+        message,
+        allow_governed_write: Boolean(opts?.allow_governed_write),
+        ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
+      },
+      callbacks
+    ),
+  streamAppWorkerChat: (
+    workerOrActorId: string,
+    message: string,
+    opts: {
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      focus_item_id?: string;
+    },
+    callbacks: SseStreamCallbacks<AppWorkerChatDone>
+  ) =>
+    apiStreamSse<AppWorkerChatDone>(
+      `/api/app/agents/workers/${encodeURIComponent(workerOrActorId)}/chat/stream`,
+      {
+        message,
+        focus_item_id: opts?.focus_item_id || '',
+        ...(opts?.history && opts.history.length > 0 ? { history: opts.history } : {}),
+      },
+      callbacks
     ),
   generateFdeDriverScaffold: (payload: FdeDriverScaffoldPayload) =>
     apiFetch<FdeDriverScaffoldResponse>('/api/fde/software/driver-scaffold', {

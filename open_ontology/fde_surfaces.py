@@ -421,11 +421,132 @@ def _extract_device_registry(service: Any) -> Any | None:
     return None
 
 
+def _collect_role_roster(
+    service: Any,
+    members_out: Sequence[Mapping[str, Any]],
+    workers_snap: Sequence[Mapping[str, Any]],
+    role_labels: Mapping[str, Any],
+    *,
+    org_bound: bool,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Build deterministic ``Role -> humans + agents`` roster and active-role set."""
+    by_role_humans: dict[str, list[dict[str, Any]]] = {}
+    by_role_agents: dict[str, list[dict[str, Any]]] = {}
+    seen_agent_ids: dict[str, set[str]] = {}
+    active_roles: set[str] = set()
+
+    for w in workers_snap:
+        rname = str(w.get("role") or "").strip()
+        aid = str(w.get("actor_id") or "").strip()
+        if not rname:
+            continue
+        if w.get("enabled", True):
+            active_roles.add(rname)
+        seen_agent_ids.setdefault(rname, set()).add(aid)
+        by_role_agents.setdefault(rname, []).append(
+            {
+                "worker_id": str(w.get("worker_id") or ""),
+                "actor_id": aid,
+                "display_name": str(w.get("display_name") or aid),
+                "status": str(w.get("status") or ("ONLINE" if w.get("enabled", True) else "PAUSED")),
+                "enabled": bool(w.get("enabled", True)),
+                "autonomy_mode": str(w.get("autonomy_mode") or "SHADOW"),
+                "max_value": w.get("max_value"),
+                "pending_count": int(w.get("pending_count") or 0),
+                "clearance_tags": list(w.get("clearance_tags") or ()),
+            }
+        )
+
+    worker_actor_ids = {
+        str(w.get("actor_id") or "").strip() for w in workers_snap if w.get("actor_id")
+    }
+    if org_bound:
+        for m in members_out:
+            rname = str(m.get("role") or "").strip()
+            uid = str(m.get("user_id") or "").strip()
+            if not rname or not uid:
+                continue
+            pkind = str(m.get("participant_kind") or "human")
+            is_agent = pkind == "agent" or uid in worker_actor_ids
+            if is_agent:
+                if m.get("active"):
+                    active_roles.add(rname)
+                if uid not in seen_agent_ids.get(rname, set()):
+                    seen_agent_ids.setdefault(rname, set()).add(uid)
+                    by_role_agents.setdefault(rname, []).append(
+                        {
+                            "worker_id": m.get("worker_id") or "",
+                            "actor_id": uid,
+                            "display_name": str(m.get("display_name") or uid),
+                            "status": str(m.get("agent_status") or ("ONLINE" if m.get("active") else "INACTIVE")),
+                            "enabled": bool(m.get("active")),
+                            "autonomy_mode": "SHADOW",
+                            "max_value": None,
+                            "pending_count": 0,
+                            "clearance_tags": list(m.get("clearance_tags") or ()),
+                        }
+                    )
+            else:
+                if m.get("active"):
+                    active_roles.add(rname)
+                by_role_humans.setdefault(rname, []).append(dict(m))
+    else:
+        for aid in getattr(service, "_demo_order", ()):
+            prof = service._demo_profiles.get(aid)
+            if prof is None:
+                continue
+            resolved = prof.to_actor(None)
+            rname = resolved.role
+            if resolved.actor_id in worker_actor_ids or resolved.actor_kind == "agent":
+                continue
+            active_roles.add(rname)
+            by_role_humans.setdefault(rname, []).append(
+                {
+                    "user_id": resolved.actor_id,
+                    "display_name": prof.display_name or resolved.actor_id,
+                    "role": rname,
+                    "role_label": str(role_labels.get(rname) or rname),
+                    "unit_id": prof.unit_id,
+                    "unit_name": prof.unit_name,
+                    "title": prof.title,
+                    "participant_kind": resolved.actor_kind,
+                    "active": True,
+                    "clearance_tags": sorted(resolved.clearance_tags),
+                }
+            )
+
+    roster: list[dict[str, Any]] = []
+    for rname in sorted(r for r in service.runtime.spec.roles if r != "system"):
+        rdef = service.runtime.spec.roles.get(rname)
+        roster.append(
+            {
+                "role": rname,
+                "role_label": str(role_labels.get(rname) or rname),
+                "description": str(getattr(rdef, "description", "") or ""),
+                "humans": by_role_humans.get(rname, []),
+                "agents": by_role_agents.get(rname, []),
+            }
+        )
+    return roster, active_roles
+
+
 def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
     org = service.org_directory
     display = service._merged_display()
     role_labels = display.get("roles") or {}
+    reg = getattr(service, "role_agent_registry", None)
+    workers_snap = (
+        reg.snapshot(service.runtime, service.autonomy_controller, display=display)["workers"]
+        if reg is not None
+        else []
+    )
+    worker_by_actor_id = {
+        str(w.get("actor_id") or ""): w for w in workers_snap if w.get("actor_id")
+    }
     if org is None:
+        role_roster, _ = _collect_role_roster(
+            service, [], workers_snap, role_labels, org_bound=False
+        )
         return {
             "ok": True,
             "org_bound": False,
@@ -433,6 +554,7 @@ def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
             "sync_history": [],
             "units": [],
             "members": [],
+            "role_roster": role_roster,
             "sod_diagnostics": {
                 "healthy": True,
                 "inactive_requester_items": [],
@@ -446,10 +568,8 @@ def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
     member_by_id = {m.user_id: m for m in members}
 
     members_out: list[dict[str, Any]] = []
-    active_roles: set[str] = set()
     for m in members:
         if m.active:
-            active_roles.add(m.role)
             try:
                 tags = sorted(org.resolve_actor(m.user_id).clearance_tags)
             except OpenOntologyError:
@@ -457,10 +577,15 @@ def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
         else:
             tags = sorted(t for t in m.extra_clearance_tags if t)
         unit = unit_map.get(m.unit_id)
+        linked_w = worker_by_actor_id.get(m.user_id)
+        pkind = "agent" if linked_w is not None else str(getattr(m, "participant_kind", "human") or "human")
         members_out.append(
             {
                 "user_id": m.user_id,
                 "display_name": m.display_name,
+                "participant_kind": pkind,
+                "worker_id": str(linked_w["worker_id"]) if linked_w is not None else None,
+                "agent_status": str(linked_w["status"]) if linked_w is not None else None,
                 "role": m.role,
                 "role_label": str(role_labels.get(m.role) or m.role),
                 "unit_id": m.unit_id,
@@ -470,6 +595,10 @@ def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
                 "clearance_tags": tags,
             }
         )
+
+    role_roster, active_roles = _collect_role_roster(
+        service, members_out, workers_snap, role_labels, org_bound=True
+    )
 
     inactive_requester_items: list[dict[str, Any]] = []
     wb = service.work_queue_binding
@@ -514,6 +643,7 @@ def _build_fde_org_snapshot(service: Any) -> dict[str, Any]:
         "sync_history": history,
         "units": [u.model_dump(mode="json") for u in units],
         "members": members_out,
+        "role_roster": role_roster,
         "sod_diagnostics": {
             "healthy": (not inactive_requester_items and not unmanned_roles),
             "inactive_requester_items": inactive_requester_items,
