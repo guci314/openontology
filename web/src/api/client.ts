@@ -757,6 +757,212 @@ export interface BuilderFeedbackResponse {
   };
 }
 
+export interface FdeOrgUnit {
+  unit_id: string;
+  name: string;
+  parent_id: string | null;
+  unit_kind: string;
+  scope_tag: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface FdeOrgMember {
+  user_id: string;
+  display_name: string;
+  role: string;
+  role_label: string;
+  unit_id: string;
+  unit_name: string;
+  title: string;
+  active: boolean;
+  clearance_tags: string[];
+}
+
+export interface FdeOrgSyncDiff {
+  version: number;
+  source: string;
+  synced_at: string;
+  added_units: string[];
+  updated_units: string[];
+  removed_units: string[];
+  added_members: string[];
+  updated_members: string[];
+  deactivated_members: string[];
+  moved_members: Record<string, { from: string; to: string }>;
+  removed_members: string[];
+  revoked_actor_ids: string[];
+}
+
+export interface FdeOrgResponse {
+  ok: boolean;
+  org_bound: boolean;
+  snapshot_version: number;
+  sync_history: FdeOrgSyncDiff[];
+  units: FdeOrgUnit[];
+  members: FdeOrgMember[];
+  sod_diagnostics: {
+    healthy: boolean;
+    inactive_requester_items: Array<{
+      item_id: string;
+      requester_actor_id: string;
+      requester_name: string;
+      status: string;
+    }>;
+    unmanned_roles: Array<{ role: string; display_label: string }>;
+  };
+  diff?: FdeOrgSyncDiff;
+}
+
+export interface FdeOrgSyncDeltaPayload {
+  upsert_units?: Array<{
+    unit_id: string;
+    name: string;
+    parent_id?: string | null;
+    unit_kind?: string;
+    scope_tag?: string;
+  }>;
+  upsert_members?: Array<{
+    user_id: string;
+    display_name: string;
+    role: string;
+    unit_id: string;
+    title?: string;
+    extra_clearance_tags?: string[];
+    active?: boolean;
+  }>;
+  deactivate_member_ids?: string[];
+  source?: string;
+}
+
+export interface FdeAgentRoleSummary {
+  role: string;
+  display_name: string;
+  autonomy_mode: AutonomyModeName;
+  max_value: number | null;
+  halted: boolean;
+  emergency_halt: boolean;
+  allowed_actions: Array<{ name: string; label: string }>;
+  allowed_action_count: number;
+  masked_fields: string[];
+  masked_field_count: number;
+  visible_table_count: number;
+  visible_record_count: number;
+  probe_actor: {
+    actor_id: string;
+    role: string;
+    clearance_tags: string[];
+  };
+  mcp_tools: Array<{ name: string; mode: string; summary: string }>;
+}
+
+export interface FdeAgentSampleActor {
+  actor_id: string;
+  display_name: string;
+  role: string;
+  role_label: string;
+  clearance_tags: string[];
+}
+
+export interface FdeAgentTableHint {
+  table: string;
+  display_label: string;
+  row_count: number;
+  masked_columns: string[];
+  sample_columns: string[];
+}
+
+export interface FdeAgentsResponse {
+  ok: boolean;
+  emergency_halt: boolean;
+  agents: FdeAgentRoleSummary[];
+  sample_actors: FdeAgentSampleActor[];
+  table_hints: FdeAgentTableHint[];
+}
+
+export interface FdeSightlineSqlResponse {
+  ok: boolean;
+  actor: {
+    actor_id: string;
+    role: string;
+    clearance_tags: string[];
+  };
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  masked_columns: string[];
+  truncated: boolean;
+  error_code?: string;
+  message?: string;
+}
+
+export type FdeDeviceLifecycleStatus = 'MOUNTED' | 'DRAINING' | 'DETACHED';
+
+export interface FdeSoftwareDevice {
+  device_id: string;
+  name: string;
+  kind: string;
+  endpoint: string;
+  status: FdeDeviceLifecycleStatus;
+  driver_status: string;
+  owned_object_types: string[];
+  shared_object_types: string[];
+  handled_actions: string[];
+  allow_source_revert: boolean;
+}
+
+export interface FdeSoftwareObjectRoute {
+  object_type: string;
+  display_label: string;
+  owner_mode: 'native' | 'coupled';
+  device_id: string | null;
+  device_name: string;
+}
+
+export interface FdeSoftwareResponse {
+  ok: boolean;
+  world_mode: 'standalone' | 'coupled' | 'counterfactual';
+  registry_bound: boolean;
+  devices: FdeSoftwareDevice[];
+  object_routing: FdeSoftwareObjectRoute[];
+  unbound_coupled_actions: Array<{ action: string; label: string }>;
+}
+
+export interface FdeRuntimeDeviation {
+  entry_id: string;
+  run_id: string;
+  source: string;
+  recorded_at: string;
+  action: string;
+  action_label: string;
+  actor_id: string;
+  actor_role: string;
+  actor_role_label: string;
+  outcome: string;
+  error_code: string | null;
+  error: string;
+  params: Record<string, unknown>;
+  diff_summary: ObjectDeltaSummary[];
+}
+
+export interface FdeGradientsResponse {
+  ok: boolean;
+  feedback_entries: GradientFeedbackItem[];
+  runtime_deviations: FdeRuntimeDeviation[];
+  summary: {
+    total_count: number;
+    open_feedback_count: number;
+    adopted_count: number;
+    runtime_intercept_count: number;
+  };
+}
+
+export interface FdePytestFixtureResponse {
+  ok: boolean;
+  entry_id: string;
+  filename: string;
+  code: string;
+}
+
 const ACTOR_STORAGE_KEY = 'oo_console_actor_id';
 
 function readStoredActorId(): string | null {
@@ -976,5 +1182,36 @@ export const consoleApi = {
         method: 'POST',
         body: JSON.stringify({ status, note }),
       }
+    ),
+  getFdeOrg: () => apiFetch<FdeOrgResponse>('/api/fde/org'),
+  syncFdeOrgDelta: (payload: FdeOrgSyncDeltaPayload) =>
+    apiFetch<FdeOrgResponse>('/api/fde/org/sync-delta', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFdeAgents: () => apiFetch<FdeAgentsResponse>('/api/fde/agents'),
+  runFdeSightlineSql: (payload: {
+    role: string;
+    sql: string;
+    actor_id?: string | null;
+    clearance_tags?: string[];
+  }) =>
+    apiFetch<FdeSightlineSqlResponse>('/api/fde/agents/sightline-sql', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFdeSoftware: () => apiFetch<FdeSoftwareResponse>('/api/fde/software'),
+  setFdeSoftwareStatus: (deviceId: string, status: FdeDeviceLifecycleStatus) =>
+    apiFetch<FdeSoftwareResponse>(
+      `/api/fde/software/${encodeURIComponent(deviceId)}/status`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      }
+    ),
+  getFdeGradients: () => apiFetch<FdeGradientsResponse>('/api/fde/gradients'),
+  getFdePytestFixture: (entryId: string) =>
+    apiFetch<FdePytestFixtureResponse>(
+      `/api/fde/gradients/${encodeURIComponent(entryId)}/pytest-fixture`
     ),
 };

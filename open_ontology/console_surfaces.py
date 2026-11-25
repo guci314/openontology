@@ -745,6 +745,9 @@ def create_surfaces_router(service: Any) -> APIRouter:
                 "item": dumped,
             }
 
+    from .fde_surfaces import create_fde_router
+
+    router.include_router(create_fde_router(service))
     return router
 
 

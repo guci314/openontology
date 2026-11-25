@@ -127,7 +127,27 @@ export function displayYuanFieldLabel(rawLabel: string, fieldName: string): stri
   return rawLabel;
 }
 
+export function formatScopeTag(rawTag: string, display?: DisplayDictionary): string {
+  const cleaned = String(rawTag || '').trim();
+  if (!cleaned) return '—';
+  if (cleaned === '*' || cleaned === 'org:*') return '全局作用域';
+  if (display?.statuses?.[cleaned]) return display.statuses[cleaned];
+  if (cleaned.startsWith('org:')) {
+    const suffix = cleaned.slice(4);
+    return (
+      display?.statuses?.[suffix] ||
+      display?.roles?.[suffix] ||
+      GENERIC_STATUS_LABELS[suffix]?.label ||
+      suffix
+    );
+  }
+  return display?.statuses?.[cleaned] || GENERIC_STATUS_LABELS[cleaned]?.label || cleaned;
+}
+
 export function displayEnumValue(rawVal: string, display?: DisplayDictionary): string {
+  if (rawVal === '*' || rawVal.startsWith('org:')) {
+    return formatScopeTag(rawVal, display);
+  }
   return display?.statuses?.[rawVal] || GENERIC_STATUS_LABELS[rawVal]?.label || rawVal;
 }
 

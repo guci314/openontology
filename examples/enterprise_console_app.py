@@ -441,6 +441,8 @@ def _merge_std_display(spec: OntologySpec) -> None:
                 "plant_south": "华南厂",
                 "hq_fin": "集团财务",
                 "hq": "集团总部",
+                "sales": "销售中心",
+                "proc": "采购中心",
                 "draft": "草稿",
                 "confirmed": "已确认",
                 "released": "已下达",

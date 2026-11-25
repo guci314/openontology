@@ -178,12 +178,12 @@ export const CustomerWorkforceView: React.FC<CustomerWorkforceViewProps> = ({
                     <div className="flex items-center gap-1.5">
                       <span
                         className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          r.halted
+                          emergencyHalt || r.halted
                             ? 'bg-rose-100 text-rose-700'
                             : 'bg-blue-50 text-blue-700'
                         }`}
                       >
-                        {r.halted ? '已单岗暂停' : '在岗值守'}
+                        {emergencyHalt ? '全局急停暂停' : r.halted ? '已单岗暂停' : '在岗值守'}
                       </span>
                       <button
                         type="button"

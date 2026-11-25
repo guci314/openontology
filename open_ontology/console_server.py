@@ -2488,6 +2488,7 @@ class ConsoleService:
 
             target_ot = str(props.get(wb.target_type_field, "")).strip()
             target_oid = str(props.get(wb.target_id_field, "")).strip()
+            item_kind = str(props.get(wb.kind_field, "")).strip()
             assignee_role = str(props.get(wb.assignee_role_field, "")).strip()
             requester_id = str(props.get(wb.requester_field, "")).strip()
             status_val = str(props.get(wb.status_field, "")).strip()
@@ -2593,14 +2594,14 @@ class ConsoleService:
                         except (OpenOntologyError, ValidationError):
                             pass
 
-                    if not valid and not target_act.affects_source and wb.accept_op:
+                    if not valid and wb.accept_op:
                         fork_rt = self.runtime.fork()
                         try:
                             fork_params: dict[str, Any] = {
                                 wb.id_param: item_id,
                                 wb.note_param: "预演",
                             }
-                            if wb.settled_run_param:
+                            if item_kind == "APPROVAL" and wb.settled_run_param:
                                 fork_params[wb.settled_run_param] = "PREVIEW"
                             fork_rt.submit_action(
                                 f"PRV-{uuid.uuid4().hex[:10]}",

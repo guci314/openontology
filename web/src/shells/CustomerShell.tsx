@@ -50,12 +50,22 @@ const AppLedgerView: React.FC<{
   schema: SchemaCatalog;
   pack: DomainViewPack | null;
   refreshTick: number;
-  onSelectObject: (entityType: string, recordId: string) => void;
-}> = ({ meta, schema, pack, refreshTick, onSelectObject }) => {
-  const populatedTypes = useMemo(
-    () => schema.object_types.filter((t) => t.visible_count > 0),
-    [schema]
-  );
+}> = ({ meta, schema, pack, refreshTick }) => {
+  const populatedTypes = useMemo(() => {
+    const preferred = pack?.preferredTypes || [];
+    const prefRank = new Map(preferred.map((n, i) => [n, i]));
+    return schema.object_types
+      .filter((t) => t.visible_count > 0)
+      .sort((a, b) => {
+        const ra = prefRank.get(a.name) ?? 999;
+        const rb = prefRank.get(b.name) ?? 999;
+        if (ra !== rb) return ra - rb;
+        const aIsTx = a.fields.some((f) => f.name === 'status' || f.name === 'stage') ? 0 : 1;
+        const bIsTx = b.fields.some((f) => f.name === 'status' || f.name === 'stage') ? 0 : 1;
+        if (aIsTx !== bIsTx) return aIsTx - bIsTx;
+        return b.visible_count - a.visible_count;
+      });
+  }, [schema, pack]);
   const [selectedType, setSelectedType] = useState<string>(populatedTypes[0]?.name || '');
   const [records, setRecords] = useState<RecordInstance[]>([]);
   const [selectedRecordId, setSelectedRecordId] = useState<string>('');
@@ -104,7 +114,6 @@ const AppLedgerView: React.FC<{
             onInspectObject={(et, rid) => {
               setSelectedType(et);
               setSelectedRecordId(rid);
-              onSelectObject(et, rid);
             }}
           />
         </div>
@@ -371,7 +380,6 @@ export const CustomerShell: React.FC<CustomerShellProps> = ({
                 schema={schema}
                 pack={pack}
                 refreshTick={refreshTick}
-                onSelectObject={onInspectObject}
               />
             }
           />

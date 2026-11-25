@@ -3,6 +3,7 @@ import { CheckCircle2, RefreshCw, Search, ShieldAlert, ShieldCheck, UserCheck } 
 import type { AuditResponse, AuditRunEntry, ConsoleMeta } from '../../api/client';
 import { consoleApi } from '../../api/client';
 import {
+  displayActionName,
   displayFieldName,
   displayRoleName,
   displayYuanFieldLabel,
@@ -197,7 +198,7 @@ export const AuditPage: React.FC<AuditPageProps> = ({
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-slate-900">
-                            {run.action_label || run.action_type}
+                            {run.action_label || displayActionName(run.action_type, meta.display)}
                           </span>
                           <span
                             className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${

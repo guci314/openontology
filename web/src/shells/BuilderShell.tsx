@@ -4,7 +4,6 @@ import {
   Activity,
   Archive,
   ArrowRight,
-  Bot,
   CheckCircle2,
   ChevronDown,
   FlaskConical,
@@ -23,8 +22,8 @@ import type {
   SurfaceId,
 } from '../api/client';
 import { consoleApi } from '../api/client';
-import { AutoActionForm } from '../primitives/AutoActionForm';
 import { AutoDiffCard } from '../primitives/AutoDiffCard';
+import { formatLocalTime } from '../shell/i18nErrorMap';
 import type { DomainViewPack } from '../shell/packRegistry';
 import { BlueprintPage } from '../shell/pages/BlueprintPage';
 import { SandboxPage } from '../shell/pages/SandboxPage';
@@ -227,6 +226,19 @@ const BuilderFeedbackView: React.FC<{
                   </div>
                 )}
 
+                {item.triage_status !== 'OPEN' && (
+                  <div
+                    data-testid={`feedback-triage-summary-${item.entry_id}`}
+                    className="mt-3 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3.5 py-2 text-xs text-emerald-950"
+                  >
+                    <span className="font-semibold">
+                      架构分诊结论（{item.triaged_by || 'architect'} ·{' '}
+                      {formatLocalTime(item.triaged_at)}）：
+                    </span>
+                    <span>{item.triage_note || '已确认分诊结论'}</span>
+                  </div>
+                )}
+
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
                   <input
                     type="text"
@@ -387,7 +399,7 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
 
             {hasFde && (
               <Link
-                to="/fde/devices"
+                to="/fde/org"
                 data-testid="builder-switch-fde-btn"
                 className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
               >
@@ -404,17 +416,17 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
                 className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-violet-200 bg-violet-50/80 px-2.5 py-1.5 text-xs font-semibold text-violet-800 transition hover:bg-violet-100"
               >
                 <Sparkles className="h-4 w-4 shrink-0" />
-                <span>AI 本体顾问</span>
+                <span>AI 建模顾问</span>
               </button>
             ) : (
               <button
                 type="button"
                 data-testid="open-assistant-btn"
                 onClick={onOpenAssistant}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-blue-200 bg-blue-50/70 px-2.5 py-1.5 text-xs font-semibold text-blue-800 transition hover:bg-blue-100"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-violet-200 bg-violet-50/80 px-2.5 py-1.5 text-xs font-semibold text-violet-800 transition hover:bg-violet-100"
               >
-                <Bot className="h-4 w-4 shrink-0" />
-                <span>AI 数字管家</span>
+                <Sparkles className="h-4 w-4 shrink-0" />
+                <span>AI 建模顾问</span>
               </button>
             )}
 
@@ -472,29 +484,6 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
                   onConsumePendingSandbox={onConsumePendingSandbox}
                   onPromotedToPrimary={onPromotedToPrimary}
                 />
-
-                <div className="rounded-xl border border-violet-200/70 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-                  <div className="mb-3 flex items-center justify-between">
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-900">
-                        思想实验共享元数据试驾台（基于 AutoActionForm + AutoDiffCard 原语）
-                      </h3>
-                      <p className="text-xs text-slate-500">
-                        在隔离沙盘分叉上直接预演任意动作参数、审阅状态与字段级 Diff
-                      </p>
-                    </div>
-                  </div>
-                  <AutoActionForm
-                    meta={meta}
-                    schema={schema}
-                    allowActionSwitch
-                    mode="sandbox"
-                    sandboxId={activeSandboxId}
-                    onSandboxCreated={onActiveSandboxChange}
-                    onExecuted={() => onPromotedToPrimary()}
-                    onInspectObject={onInspectObject}
-                  />
-                </div>
               </div>
             }
           />

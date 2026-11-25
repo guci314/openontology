@@ -274,7 +274,7 @@ export const CockpitPage: React.FC<CockpitPageProps> = ({
           />
         </div>
 
-        <div className="lg:col-span-7">
+        <div className="lg:col-span-7 lg:sticky lg:top-20 lg:self-start">
           <div className="flex flex-col rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
               <div className="flex items-center gap-2.5">

@@ -446,9 +446,11 @@ export const AutoActionForm: React.FC<AutoActionFormProps> = ({
                     setPreviewReady(false);
                   }}
                   placeholder={
-                    pschema.default !== undefined && pschema.default !== null
+                    pschema.default !== undefined &&
+                    pschema.default !== null &&
+                    String(pschema.default) !== ''
                       ? `默认：${String(pschema.default)}`
-                      : `请输入${label}`
+                      : `请输入${label}...`
                   }
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none"
                 />

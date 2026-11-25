@@ -608,7 +608,10 @@ export const SandboxPage: React.FC<SandboxPageProps> = ({
           )}
 
           {/* Custom manual action trial */}
-          <div className="rounded-xl border border-slate-200/80 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div
+            data-testid="auto-action-form"
+            className="rounded-xl border border-slate-200/80 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+          >
             <h2 className="text-sm font-semibold text-slate-900">手动单步假设试演</h2>
             <p className="mt-0.5 text-xs text-slate-500">
               {terms.sandboxManualSubtitle}

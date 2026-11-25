@@ -14,6 +14,7 @@ import {
   displayEnumValue,
   displayFieldName,
   displayYuanFieldLabel,
+  formatScopeTag,
   formatSmartFieldValue,
   getStatusBadgeMeta,
 } from '../shell/i18nErrorMap';
@@ -276,7 +277,7 @@ export const AutoObjectView: React.FC<AutoObjectViewProps> = ({
                 {record && record.security_tags.length > 0 && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
                     <Shield className="h-3 w-3 text-emerald-600" />
-                    数据权限：{record.security_tags.join(', ')}
+                    数据范围：{record.security_tags.map((t) => formatScopeTag(t, meta.display)).join('、')}
                   </span>
                 )}
               </div>
