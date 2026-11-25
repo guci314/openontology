@@ -430,7 +430,7 @@ def test_5_playwright_e2e_assistant_to_sandbox_handoff() -> None:
                 else None,
             )
 
-            page.goto(handle.base_url, wait_until="networkidle")
+            page.goto(f"{handle.base_url}/legacy", wait_until="networkidle")
             page.get_by_test_id("open-assistant-btn").click()
             page.wait_for_selector('[data-testid="assistant-drawer"]')
             badge = page.get_by_test_id("assistant-mode-badge").inner_text()

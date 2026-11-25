@@ -1,5 +1,5 @@
 import React from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
   Activity,
   Bot,
@@ -55,9 +55,13 @@ export const ShellLayout: React.FC<ShellLayoutProps> = ({
         <div className="mx-auto flex max-w-[1440px] flex-nowrap items-center justify-between gap-2 px-3 lg:px-5 py-2.5">
           {/* Left: Brand & world badge */}
           <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#0F172A] text-white shadow-sm">
+            <Link
+              to="/"
+              title="返回三界面入口"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#0F172A] text-white shadow-sm transition hover:bg-slate-800"
+            >
               <Activity className="h-4 w-4" />
-            </div>
+            </Link>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="max-w-[175px] truncate text-sm font-bold tracking-tight text-slate-900 min-[1400px]:max-w-none">
@@ -77,7 +81,7 @@ export const ShellLayout: React.FC<ShellLayoutProps> = ({
 
           {/* Center: Core model tabs + role-gated Admin entry */}
           <nav className="flex shrink-0 items-center gap-0.5 xl:gap-1 rounded-xl bg-slate-100/80 p-1">
-            <NavLink to="/" end className={navCls} data-testid="nav-cockpit">
+            <NavLink to="/legacy" end className={navCls} data-testid="nav-cockpit">
               <LayoutDashboard className="h-3.5 w-3.5 shrink-0 xl:h-4 xl:w-4" />
               <span>{terms.cockpitNavLabel}</span>
             </NavLink>

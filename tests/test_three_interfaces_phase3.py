@@ -593,8 +593,13 @@ def test_playwright_phase3_fde_workbench_and_responsive_headers(tmp_path: Path) 
 
             masked_btn = page.locator('[data-testid="fde-sql-preset-masked"]')
             assert masked_btn.count() > 0
-            masked_btn.click()
-            page.wait_for_selector('[data-testid="fde-sightline-results"]')
+            with page.expect_response(
+                lambda r: "/api/fde/agents/sightline-sql" in r.url and r.status == 200
+            ):
+                masked_btn.click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"fde-sightline-results\"]')?.textContent?.includes('***')"
+            )
             masked_txt = page.inner_text('[data-testid="fde-sightline-results"]')
             assert "***" in masked_txt
 

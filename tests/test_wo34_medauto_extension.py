@@ -412,6 +412,10 @@ def test_medauto_pure_l1_console_playwright_e2e() -> None:
             assert meta_payload["pack_hint"] == "none"
 
             page.goto(f"{srv.base_url}/", wait_until="networkidle")
+            page.get_by_test_id("surface-portal-page").wait_for(state="visible", timeout=15000)
+            assert page.locator("text=经营驾驶舱").count() == 0
+
+            page.goto(f"{srv.base_url}/legacy", wait_until="networkidle")
             page.get_by_test_id("cockpit-page").wait_for(state="visible", timeout=15000)
             body_text = page.locator("body").inner_text()
             assert "总览工作台" in body_text

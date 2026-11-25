@@ -53,9 +53,14 @@ export const FdeShell: React.FC<FdeShellProps> = ({
       <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1440px] flex-nowrap items-center justify-between gap-2 px-4 py-2.5 lg:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-700 text-white shadow-sm">
+            <Link
+              to="/"
+              title="返回三界面入口"
+              data-testid="fde-portal-home-link"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-700 text-white shadow-sm transition hover:bg-sky-800"
+            >
               <Activity className="h-4 w-4" />
-            </div>
+            </Link>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="max-w-[165px] truncate text-sm font-bold tracking-tight text-slate-900 min-[1400px]:max-w-none">

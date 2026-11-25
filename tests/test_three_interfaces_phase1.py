@@ -379,8 +379,39 @@ def test_playwright_three_interfaces_smoke_and_app_only_fallback() -> None:
             page.wait_for_selector('[data-testid="fde-shell"]')
             page.wait_for_selector('[data-testid="admin-page"]')
 
-            # 4) Verify legacy `/` route still mounts legacy ShellLayout cleanly
+            # 4) Verify root `/` renders SurfacePortalPage with all 3 surface links and roundtrip navigation, while `/legacy` preserves legacy ShellLayout
             page.goto(f"{handle.base_url}/", wait_until="networkidle")
+            page.wait_for_selector('[data-testid="surface-portal-page"]')
+            for card_id in ("portal-card-app", "portal-card-builder", "portal-card-fde"):
+                assert page.locator(f'[data-testid="{card_id}"]').is_visible()
+            for width, height in ((1440, 900), (1280, 800)):
+                page.set_viewport_size({"width": width, "height": height})
+                overflow = page.evaluate(
+                    "() => ({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })"
+                )
+                assert overflow["sw"] <= overflow["iw"], f"portal@{width}: {overflow}"
+            page.set_viewport_size({"width": 1440, "height": 900})
+
+            page.click('[data-testid="portal-enter-app"]')
+            page.wait_for_selector('[data-testid="customer-shell"]')
+            assert "/app/inbox" in page.url
+            assert page.locator('[data-testid="customer-shell"] a[href="/"]').count() == 0
+
+            page.goto(f"{handle.base_url}/", wait_until="networkidle")
+            page.wait_for_selector('[data-testid="surface-portal-page"]')
+            page.click('[data-testid="portal-enter-builder"]')
+            page.wait_for_selector('[data-testid="builder-shell"]')
+            assert "/builder/model" in page.url
+            page.click('[data-testid="builder-portal-home-link"]')
+            page.wait_for_selector('[data-testid="surface-portal-page"]')
+
+            page.click('[data-testid="portal-enter-fde"]')
+            page.wait_for_selector('[data-testid="fde-shell"]')
+            assert "/fde/org" in page.url
+            page.click('[data-testid="fde-portal-home-link"]')
+            page.wait_for_selector('[data-testid="surface-portal-page"]')
+
+            page.goto(f"{handle.base_url}/legacy", wait_until="networkidle")
             page.wait_for_selector('[data-testid="enterprise-kpi-bar"]')
             page.wait_for_selector('[data-testid="nav-blueprint"]')
 
@@ -392,7 +423,7 @@ def test_playwright_three_interfaces_smoke_and_app_only_fallback() -> None:
     finally:
         handle.stop()
 
-    # 5) Pure Customer Mode enabled_surfaces=("app",): `/`, `/builder/model`, `/fde/devices` MUST fall back to `/app/inbox`
+    # 5) Pure Customer Mode enabled_surfaces=("app",): `/`, `/legacy`, `/builder/model`, `/fde/devices` MUST fall back to `/app/inbox`
     svc_cust = build_console_service(
         mode="standalone",
         demo_actor_switch=True,
@@ -409,7 +440,7 @@ def test_playwright_three_interfaces_smoke_and_app_only_fallback() -> None:
             page.on("console", lambda m: c_errs.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda e: p_errs.append(str(e)))
 
-            for route in ("/", "/builder/model", "/fde/devices"):
+            for route in ("/", "/legacy", "/builder/model", "/fde/devices"):
                 page.goto(f"{cust_handle.base_url}{route}", wait_until="networkidle")
                 page.wait_for_selector('[data-testid="customer-shell"]')
                 page.wait_for_selector('[data-testid="app-inbox-page"]')

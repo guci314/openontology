@@ -159,7 +159,7 @@ def test_3_playwright_m0_m1_dual_agent_route_isolation_and_static_check() -> Non
             )
 
             # M0 view shows Assistant button, hides M1 Ontology Advisor
-            page.goto(f"{handle.base_url}/", wait_until="networkidle")
+            page.goto(f"{handle.base_url}/legacy", wait_until="networkidle")
             page.wait_for_selector('[data-testid="open-assistant-btn"]')
             assert page.locator('[data-testid="open-ontology-expert-btn"]').count() == 0
 

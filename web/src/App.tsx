@@ -21,6 +21,7 @@ import { AutoObjectView } from './primitives/AutoObjectView';
 import { CustomerShell } from './shells/CustomerShell';
 import { BuilderShell } from './shells/BuilderShell';
 import { FdeShell } from './shells/FdeShell';
+import { SurfacePortalPage } from './shells/SurfacePortalPage';
 import { DomainViewPack, resolveActivePack } from './shell/packRegistry';
 import { registerEnterprisePack } from './packs/enterprise';
 
@@ -231,7 +232,7 @@ const AppShell: React.FC = () => {
     >
       <Routes>
         <Route
-          path="/"
+          path="/legacy"
           element={
             <CockpitPage
               key={meta.actor.actor_id}
@@ -368,6 +369,20 @@ const AppShell: React.FC = () => {
               />
             ) : (
               <Navigate to={fallbackPath} replace />
+            )
+          }
+        />
+        <Route
+          path="/"
+          element={
+            onlyAppEnabled ? (
+              <Navigate to="/app/inbox" replace />
+            ) : (
+              <SurfacePortalPage
+                meta={meta}
+                schema={schema}
+                enabledSurfaces={enabledSurfaces}
+              />
             )
           }
         />

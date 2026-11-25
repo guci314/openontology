@@ -882,8 +882,8 @@ def test_group_d_playwright_e2e_and_four_screenshots() -> None:
                 else None,
             )
 
-            # 1. Visit Cockpit `/`
-            page.goto(f"{handle.base_url}/", wait_until="networkidle")
+            # 1. Visit Legacy Cockpit `/legacy`
+            page.goto(f"{handle.base_url}/legacy", wait_until="networkidle")
             page.wait_for_selector('[data-testid="enterprise-kpi-bar"]')
             page.wait_for_selector('[data-testid="workcard-WC-JE-BONUS-50K"]')
             page.wait_for_timeout(300)
@@ -1061,6 +1061,13 @@ def test_group_d_playwright_e2e_and_four_screenshots() -> None:
                     else None,
                 )
                 star_page.goto(f"{star_handle.base_url}/", wait_until="networkidle")
+                star_page.wait_for_selector('[data-testid="surface-portal-page"]')
+                star_portal_body = star_page.inner_text("body")
+                for forbidden in ("经营驾驶舱", "业务台账", "单据", "客户", "ERP", "采购", "订单", "财务"):
+                    assert forbidden not in star_portal_body, (
+                        f"Starship Portal 泄漏企业文案：{forbidden}"
+                    )
+                star_page.goto(f"{star_handle.base_url}/legacy", wait_until="networkidle")
                 star_page.wait_for_selector('[data-testid="record-row-SS-01"]')
                 assert "总览工作台" in star_page.inner_text('[data-testid="nav-cockpit"]')
                 star_body = star_page.inner_text("body")
