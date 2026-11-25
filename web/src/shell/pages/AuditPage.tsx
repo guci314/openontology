@@ -16,11 +16,17 @@ interface AuditPageProps {
   meta: ConsoleMeta;
   pack?: DomainViewPack | null;
   refreshTick: number;
+  onInspectObject?: (entityType: string, recordId: string) => void;
 }
 
 type AuditFilter = 'ALL' | 'AUTO' | 'HUMAN' | 'SHADOW' | 'REJECTED' | 'REVERTED';
 
-export const AuditPage: React.FC<AuditPageProps> = ({ meta, pack, refreshTick }) => {
+export const AuditPage: React.FC<AuditPageProps> = ({
+  meta,
+  pack,
+  refreshTick,
+  onInspectObject,
+}) => {
   const terms = resolveShellTerminology(pack);
   const [data, setData] = useState<AuditResponse | null>(null);
   const [filter, setFilter] = useState<AuditFilter>('ALL');
@@ -240,7 +246,17 @@ export const AuditPage: React.FC<AuditPageProps> = ({ meta, pack, refreshTick })
                         <div key={`${run.run_id}-${chg.object_type}:${chg.object_id}`} className="text-xs">
                           <div className="font-semibold text-slate-700">
                             {meta.display?.objects?.[chg.object_type] || chg.object_type} ·{' '}
-                            <span className="font-mono">{chg.object_id}</span>
+                            {onInspectObject ? (
+                              <button
+                                type="button"
+                                onClick={() => onInspectObject(chg.object_type, chg.object_id)}
+                                className="font-mono text-blue-700 underline decoration-blue-200 underline-offset-2 hover:text-blue-900"
+                              >
+                                {chg.object_id}
+                              </button>
+                            ) : (
+                              <span className="font-mono">{chg.object_id}</span>
+                            )}
                             {chg.object_title && chg.object_title !== chg.object_id && (
                               <span className="ml-1.5 font-normal text-slate-500">
                                 {chg.object_title}

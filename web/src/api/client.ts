@@ -66,9 +66,13 @@ export interface SandboxPreset {
   steps: SandboxPresetStep[];
 }
 
+export type SurfaceId = 'app' | 'builder' | 'fde';
+
 export interface ConsoleMeta {
   ok: boolean;
   world_mode: string;
+  enabled_surfaces?: SurfaceId[];
+  default_surface?: SurfaceId;
   app_title: string;
   app_subtitle: string;
   pack_hint: string;
@@ -677,6 +681,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (activeActorHeader) {
     headers.set('X-Actor-Id', activeActorHeader);
   }
+  if (
+    !headers.has('X-Surface') &&
+    typeof window !== 'undefined' &&
+    (window.location.pathname === '/app' || window.location.pathname.startsWith('/app/'))
+  ) {
+    headers.set('X-Surface', 'app');
+  }
   const resp = await fetch(path, { ...init, headers });
   const text = await resp.text();
   let data: unknown = {};
@@ -686,8 +697,8 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     data = { ok: false, error: text || `HTTP ${resp.status}` };
   }
   if (!resp.ok) {
-    const errObj = data as { error?: string; hint_zh?: string };
-    throw new Error(errObj.hint_zh || errObj.error || `请求失败 (${resp.status})`);
+    const errObj = data as { error?: string; hint_zh?: string; message?: string };
+    throw new Error(errObj.message || errObj.hint_zh || errObj.error || `请求失败 (${resp.status})`);
   }
   return data as T;
 }
@@ -727,19 +738,28 @@ export const consoleApi = {
     apiFetch<LineageResponse>(
       `/api/objects/${encodeURIComponent(typeName)}/${encodeURIComponent(objectId)}/lineage`
     ),
-  simulateAction: (action: string, params: Record<string, unknown>) =>
+  simulateAction: (action: string, params: Record<string, unknown>, opts?: { surface?: SurfaceId }) =>
     apiFetch<ActionSubmitResponse>('/api/actions/simulate', {
       method: 'POST',
+      ...(opts?.surface ? { headers: { 'X-Surface': opts.surface } } : {}),
       body: JSON.stringify({ action, params }),
     }),
-  submitAction: (action: string, params: Record<string, unknown>) =>
+  submitAction: (action: string, params: Record<string, unknown>, opts?: { surface?: SurfaceId }) =>
     apiFetch<ActionSubmitResponse>('/api/actions/submit', {
       method: 'POST',
+      ...(opts?.surface ? { headers: { 'X-Surface': opts.surface } } : {}),
       body: JSON.stringify({ action, params }),
     }),
-  resolveWorkItem: (itemId: string, decision: 'approve' | 'reject', note: string, itemType?: string) =>
+  resolveWorkItem: (
+    itemId: string,
+    decision: 'approve' | 'reject',
+    note: string,
+    itemType?: string,
+    opts?: { surface?: SurfaceId }
+  ) =>
     apiFetch<ActionSubmitResponse>(`/api/work-queue/${encodeURIComponent(itemId)}/resolve`, {
       method: 'POST',
+      ...(opts?.surface ? { headers: { 'X-Surface': opts.surface } } : {}),
       body: JSON.stringify({ decision, note, item_type: itemType }),
     }),
   callFunction: <R = Record<string, unknown>>(fnName: string, params: Record<string, unknown> = {}) =>

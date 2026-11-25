@@ -40,6 +40,16 @@ import uvicorn
 
 from .aspects import SecurityAndAuthorityAspect
 from .autonomy import ActionAutonomyRule, AutonomyMode, AutonomyPolicy, AutonomyRampController
+from .console_surfaces import (
+    VALID_SURFACES,
+    SurfaceId,
+    create_surface_guard_middleware,
+    create_surfaces_router,
+    is_customer_app_request,
+    normalize_enabled_surfaces,
+    resolve_default_surface,
+    translate_customer_error,
+)
 from .drivers import DeviceDriverRegistry
 from .model_views import describe_behavior, describe_tbox
 from .org_authority import ORG_MEMBER_INACTIVE, ORG_MEMBER_NOT_FOUND, OrgAuthorityError, OrgDirectory
@@ -706,6 +716,7 @@ class ConsoleService:
         escalation_payload_builder: Callable[..., dict[str, Any]] | None = None,
         value_extractor: Callable[[Mapping[str, Any], SimulationResult], float | int | None]
         | None = None,
+        enabled_surfaces: Sequence[SurfaceId] = VALID_SURFACES,
     ) -> None:
         self.runtime = runtime
         self.org_directory = org_directory
@@ -713,6 +724,8 @@ class ConsoleService:
         self.app_title = str(app_title)
         self.app_subtitle = str(app_subtitle)
         self.pack_hint = str(pack_hint)
+        self.enabled_surfaces = normalize_enabled_surfaces(enabled_surfaces)
+        self.default_surface = resolve_default_surface(self.enabled_surfaces)
         self.sandbox_presets = [dict(item) for item in sandbox_presets]
         self.quick_prompts = [str(item) for item in quick_prompts]
         self.assistant_welcome = str(assistant_welcome)
@@ -1049,6 +1062,8 @@ class ConsoleService:
             return {
                 "ok": True,
                 "world_mode": self.runtime.world_mode,
+                "enabled_surfaces": list(self.enabled_surfaces),
+                "default_surface": self.default_surface,
                 "app_title": self.app_title,
                 "app_subtitle": self.app_subtitle,
                 "pack_hint": self.pack_hint,
@@ -4558,8 +4573,12 @@ def create_console_app(
     service: ConsoleService,
     *,
     static_dir: Path | str | None = None,
+    enabled_surfaces: Sequence[SurfaceId] | None = None,
 ) -> FastAPI:
     """Create a FastAPI ASGI application wrapping ``ConsoleService`` + optional SPA bundle."""
+    if enabled_surfaces is not None:
+        service.enabled_surfaces = normalize_enabled_surfaces(enabled_surfaces)
+        service.default_surface = resolve_default_surface(service.enabled_surfaces)
     app = FastAPI(title=service.app_title, docs_url=None, redoc_url=None)
     resolved_static = (
         Path(static_dir)
@@ -4567,87 +4586,107 @@ def create_console_app(
         else (Path(__file__).resolve().parent.parent / "web" / "dist")
     )
 
+    def _safe_error_fields(
+        req: Request,
+        code: str,
+        raw_msg: str,
+        default_hint: str,
+    ) -> dict[str, str]:
+        if is_customer_app_request(req.url.path, req.headers):
+            clean = translate_customer_error(
+                code,
+                raw_msg,
+                display=service._merged_display(),
+            )
+            return {"error": clean, "message": clean, "hint_zh": clean}
+        return {"error": raw_msg, "message": default_hint or raw_msg, "hint_zh": default_hint}
+
     @app.exception_handler(PermissionDeniedError)
-    def _handle_perm(_req: Request, exc: PermissionDeniedError) -> JSONResponse:
+    def _handle_perm(req: Request, exc: PermissionDeniedError) -> JSONResponse:
         code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+        raw_hint = _translate_error_hint(
+            code,
+            str(exc),
+            display=service._merged_display(),
+        )
+        msg_fields = _safe_error_fields(req, code, str(exc), raw_hint)
         return JSONResponse(
             status_code=403,
             content={
                 "ok": False,
                 "status": "REJECTED",
                 "error_code": code,
-                "error": str(exc),
-                "hint_zh": _translate_error_hint(
-                    code,
-                    str(exc),
-                    display=service._merged_display(),
-                ),
+                **msg_fields,
                 "zero_external_dirty_write": True,
             },
         )
 
     @app.exception_handler(OpenOntologyError)
-    def _handle_ontology_err(_req: Request, exc: OpenOntologyError) -> JSONResponse:
+    def _handle_ontology_err(req: Request, exc: OpenOntologyError) -> JSONResponse:
         code = getattr(exc, "code", None) or "ONTOLOGY_ERROR"
+        raw_hint = _translate_error_hint(
+            code,
+            str(exc),
+            display=service._merged_display(),
+        )
+        msg_fields = _safe_error_fields(req, code, str(exc), raw_hint)
         return JSONResponse(
             status_code=_status_for_error(exc),
             content={
                 "ok": False,
                 "status": "REJECTED",
                 "error_code": code,
-                "error": str(exc),
-                "hint_zh": _translate_error_hint(
-                    code,
-                    str(exc),
-                    display=service._merged_display(),
-                ),
+                **msg_fields,
                 "zero_external_dirty_write": True,
             },
         )
 
     @app.exception_handler(RequestValidationError)
-    def _handle_req_validation(_req: Request, exc: RequestValidationError) -> JSONResponse:
+    def _handle_req_validation(req: Request, exc: RequestValidationError) -> JSONResponse:
         hint = _format_validation_error_zh(exc, service._merged_display())
+        msg_fields = _safe_error_fields(req, "INVALID_PARAMETER", hint, hint)
         return JSONResponse(
             status_code=400,
             content={
                 "ok": False,
                 "status": "REJECTED",
                 "error_code": "INVALID_PARAMETER",
-                "error": hint,
-                "hint_zh": hint,
+                **msg_fields,
                 "zero_external_dirty_write": True,
             },
         )
 
     @app.exception_handler(ValidationError)
-    def _handle_pydantic_validation(_req: Request, exc: ValidationError) -> JSONResponse:
+    def _handle_pydantic_validation(req: Request, exc: ValidationError) -> JSONResponse:
         hint = _format_validation_error_zh(exc, service._merged_display())
+        msg_fields = _safe_error_fields(req, "INVALID_PARAMETER", hint, hint)
         return JSONResponse(
             status_code=400,
             content={
                 "ok": False,
                 "status": "REJECTED",
                 "error_code": "INVALID_PARAMETER",
-                "error": hint,
-                "hint_zh": hint,
+                **msg_fields,
                 "zero_external_dirty_write": True,
             },
         )
 
     @app.exception_handler(ValueError)
-    def _handle_val_err(_req: Request, exc: ValueError) -> JSONResponse:
+    def _handle_val_err(req: Request, exc: ValueError) -> JSONResponse:
+        msg_fields = _safe_error_fields(req, "INVALID_PARAMETER", str(exc), str(exc))
         return JSONResponse(
             status_code=400,
             content={
                 "ok": False,
                 "status": "REJECTED",
                 "error_code": "INVALID_PARAMETER",
-                "error": str(exc),
-                "hint_zh": str(exc),
+                **msg_fields,
                 "zero_external_dirty_write": True,
             },
         )
+
+    create_surface_guard_middleware(app, service)
+    app.include_router(create_surfaces_router(service))
 
     def _actor_from_request(req: Request) -> Actor:
         return service.resolve_request_actor(
@@ -4907,9 +4946,14 @@ def start_console_server(
     host: str = "127.0.0.1",
     port: int = 0,
     static_dir: Path | str | None = None,
+    enabled_surfaces: Sequence[SurfaceId] | None = None,
 ) -> ConsoleServerHandle:
     """Start the pure M2 console ASGI server on a background thread and wait until ready."""
-    app = create_console_app(service, static_dir=static_dir)
+    app = create_console_app(
+        service,
+        static_dir=static_dir,
+        enabled_surfaces=enabled_surfaces,
+    )
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))

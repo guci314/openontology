@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import {
   ConsoleMeta,
   SchemaCatalog,
+  SurfaceId,
   consoleApi,
   getActiveActorId,
   setActiveActorId,
@@ -16,10 +17,27 @@ import { AdminPage } from './shell/pages/AdminPage';
 import { DynamicObjectDrawer } from './shell/components/DynamicObjectDrawer';
 import { AssistantDrawer } from './shell/components/AssistantDrawer';
 import { OntologyExpertDrawer } from './shell/components/blueprint/OntologyExpertDrawer';
+import { AutoObjectView } from './primitives/AutoObjectView';
+import { CustomerShell } from './shells/CustomerShell';
+import { BuilderShell } from './shells/BuilderShell';
+import { FdeShell } from './shells/FdeShell';
 import { DomainViewPack, resolveActivePack } from './shell/packRegistry';
 import { registerEnterprisePack } from './packs/enterprise';
 
 registerEnterprisePack();
+
+function sanitizeCustomerTitle(raw: string | undefined, fallback: string): string {
+  const txt = String(raw || '').trim();
+  if (
+    !txt ||
+    /(OpenOntology|Ontology|本体|M0|M1|M2|TBox|ABox|Overlay|不变量|状态机|沙盘内核|耦合模式|模型蓝图)/i.test(
+      txt
+    )
+  ) {
+    return fallback;
+  }
+  return txt;
+}
 
 const AppShell: React.FC = () => {
   const location = useLocation();
@@ -51,13 +69,19 @@ const AppShell: React.FC = () => {
     }
   }, []);
 
+  const isCustomerRoute =
+    location.pathname === '/app' || location.pathname.startsWith('/app/');
+  const isModelRoute =
+    location.pathname.startsWith('/blueprint') ||
+    location.pathname.startsWith('/builder/model');
+
   useEffect(() => {
-    if (location.pathname.startsWith('/blueprint')) {
+    if (isModelRoute) {
       setAssistantOpen(false);
     } else {
       setExpertOpen(false);
     }
-  }, [location.pathname]);
+  }, [isModelRoute]);
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -76,7 +100,16 @@ const AppShell: React.FC = () => {
       if (m.demo_actor_switch && m.actor?.actor_id) {
         setActiveActorId(m.actor.actor_id);
       }
-      document.title = m.app_title || 'OpenOntology Digital Twin Console';
+      const isAppOnly =
+        Array.isArray(m.enabled_surfaces) &&
+        m.enabled_surfaces.length === 1 &&
+        m.enabled_surfaces[0] === 'app';
+      const onCustomerPath =
+        window.location.pathname === '/app' || window.location.pathname.startsWith('/app/');
+      document.title =
+        isAppOnly || onCustomerPath
+          ? sanitizeCustomerTitle(m.app_title, '企业智能运营工作台')
+          : m.app_title || 'OpenOntology Digital Twin Console';
       const s = await consoleApi.getSchema();
       setMeta(m);
       setSchema(s);
@@ -157,12 +190,38 @@ const AppShell: React.FC = () => {
   if (!meta || !schema) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F6F8FB] text-sm text-slate-500">
-        正在加载数字孪生运营台...
+        正在加载运营工作台...
       </div>
     );
   }
 
-  return (
+  const enabledSurfaces: SurfaceId[] =
+    meta.enabled_surfaces && meta.enabled_surfaces.length > 0
+      ? meta.enabled_surfaces
+      : ['app', 'builder', 'fde'];
+  const hasApp = enabledSurfaces.includes('app');
+  const hasBuilder = enabledSurfaces.includes('builder');
+  const hasFde = enabledSurfaces.includes('fde');
+  const allThreeEnabled = hasApp && hasBuilder && hasFde;
+  const onlyAppEnabled = enabledSurfaces.length === 1 && enabledSurfaces[0] === 'app';
+
+  const fallbackPath = onlyAppEnabled
+    ? '/app/inbox'
+    : hasApp && !hasBuilder && !hasFde
+    ? '/app/inbox'
+    : hasBuilder
+    ? '/builder/model'
+    : hasFde
+    ? '/fde/devices'
+    : '/app/inbox';
+
+  const customerBrandTitle = sanitizeCustomerTitle(meta.app_title, '企业智能运营工作台');
+  const customerBrandSubtitle = sanitizeCustomerTitle(
+    meta.app_subtitle,
+    '全岗位业务协同 · 实时审批与风控记账中心'
+  );
+
+  const legacyShellContent = (
     <ShellLayout
       meta={meta}
       pack={activePack}
@@ -223,6 +282,7 @@ const AppShell: React.FC = () => {
               meta={meta}
               pack={activePack}
               refreshTick={refreshTick}
+              onInspectObject={openRootObject}
             />
           }
         />
@@ -239,20 +299,124 @@ const AppShell: React.FC = () => {
         />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+    </ShellLayout>
+  );
 
-      <DynamicObjectDrawer
-        meta={meta}
-        schema={schema}
-        pack={activePack}
-        target={drawerTarget}
-        canGoBack={drawerHistory.length > 0}
-        onBack={popDrawerHistory}
-        onClose={() => {
-          setDrawerTarget(null);
-          setDrawerHistory([]);
-        }}
-        onSelectObject={pushObjectDrilldown}
-      />
+  return (
+    <>
+      <Routes>
+        <Route
+          path="/app/*"
+          element={
+            hasApp ? (
+              <CustomerShell
+                meta={meta}
+                schema={schema}
+                pack={activePack}
+                brandTitle={customerBrandTitle}
+                brandSubtitle={customerBrandSubtitle}
+                enabledSurfaces={enabledSurfaces}
+                refreshTick={refreshTick}
+                onRefresh={handleRefresh}
+                onSwitchActor={handleSwitchActor}
+                onOpenAssistant={() => setAssistantOpen(true)}
+                onInspectObject={openRootObject}
+              />
+            ) : (
+              <Navigate to={fallbackPath} replace />
+            )
+          }
+        />
+        <Route
+          path="/builder/*"
+          element={
+            hasBuilder ? (
+              <BuilderShell
+                meta={meta}
+                schema={schema}
+                pack={activePack}
+                enabledSurfaces={enabledSurfaces}
+                refreshTick={refreshTick}
+                activeSandboxId={activeSandboxId}
+                sandboxSyncTick={sandboxSyncTick}
+                pendingPresetId={pendingPresetId}
+                pendingSandboxId={pendingSandboxId}
+                onActiveSandboxChange={setActiveSandboxId}
+                onConsumePendingPreset={consumePendingPreset}
+                onConsumePendingSandbox={consumePendingSandbox}
+                onPromotedToPrimary={handleRefresh}
+                onSwitchActor={handleSwitchActor}
+                onOpenOntologyExpert={() => setExpertOpen(true)}
+                onOpenAssistant={() => setAssistantOpen(true)}
+                onInspectObject={openRootObject}
+              />
+            ) : (
+              <Navigate to={fallbackPath} replace />
+            )
+          }
+        />
+        <Route
+          path="/fde/*"
+          element={
+            hasFde ? (
+              <FdeShell
+                meta={meta}
+                schema={schema}
+                enabledSurfaces={enabledSurfaces}
+                onRefresh={handleRefresh}
+                onSwitchActor={handleSwitchActor}
+              />
+            ) : (
+              <Navigate to={fallbackPath} replace />
+            )
+          }
+        />
+        <Route
+          path="/*"
+          element={
+            onlyAppEnabled ? (
+              <Navigate to="/app/inbox" replace />
+            ) : allThreeEnabled ? (
+              legacyShellContent
+            ) : (
+              <Navigate to={fallbackPath} replace />
+            )
+          }
+        />
+      </Routes>
+
+      {isCustomerRoute || onlyAppEnabled ? (
+        drawerTarget && (
+          <AutoObjectView
+            meta={meta}
+            schema={schema}
+            entityType={drawerTarget.entityType}
+            recordId={drawerTarget.recordId}
+            variant="drawer"
+            canGoBack={drawerHistory.length > 0}
+            onBack={popDrawerHistory}
+            onClose={() => {
+              setDrawerTarget(null);
+              setDrawerHistory([]);
+            }}
+            onSelectObject={pushObjectDrilldown}
+          />
+        )
+      ) : (
+        <DynamicObjectDrawer
+          meta={meta}
+          schema={schema}
+          pack={activePack}
+          target={drawerTarget}
+          canGoBack={drawerHistory.length > 0}
+          onBack={popDrawerHistory}
+          onClose={() => {
+            setDrawerTarget(null);
+            setDrawerHistory([]);
+          }}
+          onSelectObject={pushObjectDrilldown}
+        />
+      )}
 
       <AssistantDrawer
         key={`m0-${meta.actor.actor_id}`}
@@ -269,13 +433,15 @@ const AppShell: React.FC = () => {
         onSandboxUpdated={handleAssistantSandboxUpdated}
       />
 
-      <OntologyExpertDrawer
-        key={`m1-${meta.actor.actor_id}`}
-        open={expertOpen}
-        meta={meta}
-        onClose={() => setExpertOpen(false)}
-      />
-    </ShellLayout>
+      {hasBuilder && (
+        <OntologyExpertDrawer
+          key={`m1-${meta.actor.actor_id}`}
+          open={expertOpen}
+          meta={meta}
+          onClose={() => setExpertOpen(false)}
+        />
+      )}
+    </>
   );
 };
 
