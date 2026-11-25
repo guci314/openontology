@@ -322,6 +322,15 @@ def test_fde_software_registry_hot_swap_and_routing() -> None:
         assert r_remount.status_code == 200
         assert r_remount.json()["devices"][0]["status"] == "MOUNTED"
         assert r_remount.json()["devices"][0]["driver_status"] == "MOUNTED"
+
+        # Unknown device_id must return clean 404 OBJECT_NOT_FOUND (not 500 KeyError)
+        r_unknown_dev = client.post(
+            "/api/fde/software/UNKNOWN/status",
+            headers=cfo_hdr,
+            json={"status": "DRAINING"},
+        )
+        assert r_unknown_dev.status_code == 404
+        assert r_unknown_dev.json()["error_code"] == "OBJECT_NOT_FOUND"
     finally:
         svc.close()
 
@@ -394,6 +403,48 @@ def test_fde_gradients_pytest_fixture_surface_gate_and_p1_1_preview() -> None:
             assert jf["filename"].endswith(".py")
             ast.parse(jf["code"])
             assert "def test_regression_" in jf["code"]
+
+        # Audit Fix 1: unknown device/entry MUST return 404 OBJECT_NOT_FOUND (not 500)
+        r_404_sw = client.post(
+            "/api/fde/software/UNKNOWN/status",
+            headers=cfo_hdr,
+            json={"status": "DETACHED"},
+        )
+        assert r_404_sw.status_code == 404
+        assert r_404_sw.json()["error_code"] == "OBJECT_NOT_FOUND"
+
+        r_404_fix = client.get("/api/fde/gradients/UNKNOWN/pytest-fixture", headers=cfo_hdr)
+        assert r_404_fix.status_code == 404
+        assert r_404_fix.json()["error_code"] == "OBJECT_NOT_FOUND"
+
+        # Audit Fix 2 & 3: newest feedback entry first + multiline injection sanitization
+        e_multiline = svc.gradient_ledger.record(
+            source="rejection",
+            actor_id="act-cfo",
+            actor_role="finance_director",
+            item_id="WC-PO-101-DISP",
+            action="resolve_p2p_dispute",
+            reason="第一行\nassert False  # injected",
+            params={"po_id": "PO-101"},
+        )
+        r_grad_ordered = client.get("/api/fde/gradients", headers=cfo_hdr)
+        assert r_grad_ordered.status_code == 200
+        fb_list = r_grad_ordered.json()["feedback_entries"]
+        assert len(fb_list) >= 2
+        assert fb_list[0]["entry_id"] == e_multiline.entry_id
+        assert fb_list[1]["entry_id"] == fb_id
+
+        r_safe_fix = client.get(
+            f"/api/fde/gradients/{e_multiline.entry_id}/pytest-fixture",
+            headers=cfo_hdr,
+        )
+        assert r_safe_fix.status_code == 200
+        safe_code = r_safe_fix.json()["code"]
+        ast.parse(safe_code)
+        assert all(
+            not line.lstrip().startswith("assert False")
+            for line in safe_code.splitlines()
+        )
 
         # Surface physical gate: pure ("app",) rejects all /api/fde/* with 404 SURFACE_DISABLED
         app_only_client = TestClient(create_console_app(svc, enabled_surfaces=("app",)))

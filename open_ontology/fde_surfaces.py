@@ -17,10 +17,16 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .org_authority import OrgMember, OrgUnit
-from .spec import Actor, OpenOntologyError
+from .spec import Actor, ObjectNotFoundError, OpenOntologyError
 from .sql_shell import OntologySqlShell
 
 __all__ = ["create_fde_router"]
+
+
+def _not_found(message: str) -> ObjectNotFoundError:
+    exc = ObjectNotFoundError(message)
+    exc.code = "OBJECT_NOT_FOUND"  # type: ignore[attr-defined]
+    return exc
 
 _FDE_TO_DRIVER_STATUS: dict[str, str] = {
     "MOUNTED": "MOUNTED",
@@ -537,7 +543,7 @@ def _collect_fde_gradients(service: Any) -> dict[str, Any]:
             "target_object_label": str(obj_labels.get(e.target_object_type) or e.target_object_type),
             "actor_role_label": str(role_labels.get(e.actor_role) or e.actor_role),
         }
-        for e in reversed(fb_raw)
+        for e in fb_raw
     ]
 
     deviations_by_run: dict[str, dict[str, Any]] = {}
@@ -617,10 +623,12 @@ def _render_pytest_fixture(record: dict[str, Any], *, is_feedback: bool) -> dict
     params = dict(record.get("params") or {})
     error_code = record.get("error_code")
     reason = str(record.get("reason") or record.get("error") or "").strip()
+    safe_reason = " ".join(reason.splitlines())
+    safe_entry_id = " ".join(entry_id.replace('"""', "'''").splitlines())
 
     if is_feedback:
         assertion_block = (
-            f"    # App rejection triage ({record.get('triage_status', 'OPEN')}): {reason}\n"
+            f"    # App rejection triage ({record.get('triage_status', 'OPEN')}): {safe_reason}\n"
             f"    assert sim is not None\n"
             f"    assert isinstance(sim.valid, bool)\n"
         )
@@ -630,7 +638,7 @@ def _render_pytest_fixture(record: dict[str, Any], *, is_feedback: bool) -> dict
             assertion_block += f"    assert sim.error_code == {error_code!r}\n"
 
     code = (
-        f'"""Auto-generated deterministic regression fixture for {entry_id}."""\n\n'
+        f'"""Auto-generated deterministic regression fixture for {safe_entry_id}."""\n\n'
         f"from __future__ import annotations\n\n"
         f"from open_ontology import Actor, OntologyRuntime\n\n\n"
         f"def test_regression_{slug}(runtime: OntologyRuntime) -> None:\n"
@@ -755,9 +763,14 @@ def create_fde_router(service: Any) -> APIRouter:
             _admin_actor(req)
             reg = _extract_device_registry(service)
             if reg is None:
-                raise KeyError(f"no external software driver registry mounted for {device_id!r}")
+                raise _not_found(
+                    f"no external software driver registry mounted for {device_id!r}"
+                )
             mapped_status = _FDE_TO_DRIVER_STATUS[payload.status]
-            reg.set_status(device_id, mapped_status)
+            try:
+                reg.set_status(device_id, mapped_status)
+            except KeyError as exc:
+                raise _not_found(f"unknown device_id {device_id!r}") from exc
             return _build_fde_software_snapshot(service)
 
     @router.get("/api/fde/gradients")
@@ -780,6 +793,6 @@ def create_fde_router(service: Any) -> APIRouter:
             for item in bundle["runtime_deviations"]:
                 if item["entry_id"] == entry_id or item["run_id"] == entry_id:
                     return _render_pytest_fixture(item, is_feedback=False)
-            raise KeyError(f"gradient or deviation record {entry_id!r} not found")
+            raise _not_found(f"gradient or deviation record {entry_id!r} not found")
 
     return router
