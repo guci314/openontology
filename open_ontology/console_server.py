@@ -705,6 +705,19 @@ def _resolve_llm_assistant_config(
     return None
 
 
+def _should_disable_deepseek_flash_thinking(
+    cfg: Any,
+    request_body: Mapping[str, Any],
+) -> bool:
+    base_low = str(getattr(cfg, "base_url", "") or "").lower()
+    model_low = str(request_body.get("model") or getattr(cfg, "model", "") or "").strip().lower()
+    return (
+        "thinking" not in request_body
+        and "api.deepseek.com" in base_low
+        and model_low == "deepseek-flash"
+    )
+
+
 def _default_openai_compatible_chat(
     cfg: _LlmEndpointConfig,
     request_body: Mapping[str, Any],
@@ -713,33 +726,48 @@ def _default_openai_compatible_chat(
 ) -> dict[str, Any]:
     """Perform a single stdlib HTTP POST to an OpenAI-compatible chat/completions endpoint."""
     endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
-    payload_bytes = json.dumps(dict(request_body), ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint,
-        data=payload_bytes,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {cfg.api_key}",
-        },
-        method="POST",
+    inject_no_think = _should_disable_deepseek_flash_thinking(cfg, request_body)
+    eff_body = (
+        {**dict(request_body), "thinking": {"type": "disabled"}}
+        if inject_no_think
+        else dict(request_body)
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw_text = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        detail = ""
+
+    def _post_once(body_dict: dict[str, Any]) -> dict[str, Any]:
+        payload_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {cfg.api_key}",
+            },
+            method="POST",
+        )
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            detail = str(exc.reason or "")
-        raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"LLM network error: {exc.reason}") from None
-    parsed = json.loads(raw_text)
-    if not isinstance(parsed, dict):
-        raise RuntimeError("LLM response payload is not a JSON object")
-    return parsed
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                detail = str(exc.reason or "")
+            raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from None
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"LLM network error: {exc.reason}") from None
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("LLM response payload is not a JSON object")
+        return parsed
+
+    try:
+        return _post_once(eff_body)
+    except RuntimeError as err:
+        if inject_no_think and "HTTP 400" in str(err):
+            return _post_once(dict(request_body))
+        raise
 
 
 def _format_sse_event(event_name: str, payload: Mapping[str, Any]) -> str:
@@ -763,7 +791,12 @@ def _default_openai_compatible_chat_stream(
 ) -> Iterator[dict[str, Any]]:
     """Perform stdlib SSE streaming POST to an OpenAI-compatible chat/completions endpoint."""
     endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
-    stream_body = {**dict(request_body), "stream": True}
+    inject_no_think = _should_disable_deepseek_flash_thinking(cfg, request_body)
+    stream_body = {
+        **dict(request_body),
+        **({"thinking": {"type": "disabled"}} if inject_no_think else {}),
+        "stream": True,
+    }
     payload_bytes = json.dumps(stream_body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         endpoint,

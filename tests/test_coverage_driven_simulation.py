@@ -1496,3 +1496,137 @@ def test_worker_deepseek_vs_judge_kimi_strict_model_binding_separation(
     finally:
         svc.close()
         svc.runtime.close()
+
+
+def test_deepseek_flash_non_thinking_action_catalog_round_robin_digest_and_consult_hygiene() -> None:
+    """Regression for WO-DUAL-EXPLORER-LLM-STARVATION-AND-DIGEST-FIX (all 4 live-audit root causes)."""
+    from examples.business_ontology import WorkCard
+    from open_ontology.role_agent import RoleAgentWorker
+    from open_ontology.simulation_test import (
+        _JudgeEndpointCfg,
+        _build_nl_action_catalog,
+        _build_rls_masked_visible_objects_digest,
+        _call_llm_json,
+    )
+
+    svc = build_standalone_enterprise_console(demo_actor_switch=True)
+    svc.enable_llm_assistant = False
+    try:
+        rt = svc.runtime
+        display = svc._merged_display()
+        sales_actor = Actor(actor_id="sim:sales-1", role="sales_rep", clearance_tags={"*"})
+        ext_cust = Actor(actor_id="sim:ext-cust", role="external_customer", clearance_tags={"*"})
+
+        # 1) Root Cause 1: _call_llm_json disables thinking on api.deepseek.com + deepseek-flash (with retry fallback)
+        seen_bodies: list[dict[str, Any]] = []
+
+        class _FakeStreamService:
+            assistant_llm_client = None
+
+            def _stream_llm_chat(self, _cfg: Any, req_body: dict[str, Any], *, timeout_s: float = 60.0):
+                seen_bodies.append(dict(req_body))
+                if len(seen_bodies) == 1:
+                    raise RuntimeError("LLM HTTP 400: simulated proxy without thinking field")
+                yield {"type": "message", "message": {"content": '{"decision": "reply", "reply_message": "ok"}'}}
+
+        ds_cfg = _JudgeEndpointCfg("deepseek", "dummy-key", "https://api.deepseek.com/v1", "deepseek-flash")
+        out_ds = _call_llm_json(_FakeStreamService(), ds_cfg, "deepseek-flash", [{"role": "user", "content": "hi"}])
+        assert out_ds == {"decision": "reply", "reply_message": "ok"}
+        assert len(seen_bodies) == 2
+        assert seen_bodies[0]["max_tokens"] == 4096
+        assert seen_bodies[0].get("thinking") == {"type": "disabled"}
+        assert "thinking" not in seen_bodies[1]
+
+        # OpenRouter Kimi Judge must NOT have thinking disabled
+        seen_kimi: list[dict[str, Any]] = []
+
+        class _FakeKimiService:
+            assistant_llm_client = None
+
+            def _stream_llm_chat(self, _cfg: Any, req_body: dict[str, Any], *, timeout_s: float = 60.0):
+                seen_kimi.append(dict(req_body))
+                yield {"type": "message", "message": {"content": '{"verdict": "PASS", "score": 95}'}}
+
+        kimi_cfg = _JudgeEndpointCfg("openrouter", "dummy-or", "https://openrouter.ai/api/v1", "moonshotai/kimi-k3.1-pro")
+        out_kimi = _call_llm_json(_FakeKimiService(), kimi_cfg, "moonshotai/kimi-k3.1-pro", [{"role": "user", "content": "audit"}])
+        assert out_kimi == {"verdict": "PASS", "score": 95}
+        assert "thinking" not in seen_kimi[0]
+
+        # 2) Root Cause 2: _build_nl_action_catalog prioritizes sender-permitted & self-executable actions (never drops win_crm_deal!)
+        catalog = _build_nl_action_catalog(
+            rt,
+            sales_actor,
+            "sales_rep",
+            sender_role="external_customer",
+            is_ext_sender=True,
+            display=display,
+        )
+        permitted = [a["name"] for a in catalog if a["external_permitted_for_sender"]]
+        assert "win_crm_deal" in permitted
+        assert [a["name"] for a in catalog].index("win_crm_deal") < 12
+
+        # 3) Root Cause 3: _build_rls_masked_visible_objects_digest pins focus_text hits at index 0 & Round-Robins all domain types
+        rr_digest = _build_rls_masked_visible_objects_digest(rt, sales_actor, display, limit=60)
+        rr_types = {d["object_type"] for d in rr_digest}
+        assert {"CrmDeal", "CrmTicket", "O2cOrder", "P2pPurchaseOrder"}.issubset(rr_types)
+
+        deals = rt.query_objects(rt.spec.get_object_type("CrmDeal"), sales_actor)
+        tickets = rt.query_objects(rt.spec.get_object_type("CrmTicket"), sales_actor)
+        assert deals and tickets
+        deal_id = str(deals[0].primary_key_value())
+        ticket_id = str(tickets[0].primary_key_value())
+        pinned_digest = _build_rls_masked_visible_objects_digest(
+            rt,
+            sales_actor,
+            display,
+            focus_text=f"请帮我确认商机 {deal_id} 赢单并核查工单 {ticket_id}",
+            limit=60,
+        )
+        top_ids = {d["id"] for d in pinned_digest[:2]}
+        assert top_ids == {deal_id, ticket_id}
+
+        # 4) Root Cause 4: External consultation fallback never leaks internal governance object counts
+        fork_rt = rt.fork()
+        try:
+            fork_rt.submit_action(
+                "OPEN-CONSULT-HYGIENE",
+                "open_work_card",
+                {
+                    "card_id": "WC-CONSULT-HYGIENE-01",
+                    "card_kind": "MESSAGE",
+                    "assignee_role": "sales_rep",
+                    "requested_action": "",
+                    "requested_params_json": json.dumps(
+                        {
+                            "sender_role": "external_customer",
+                            "message": "您好，想咨询一下贵司售后响应政策说明。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "external_ref": "售后响应政策咨询",
+                },
+                ext_cust,
+            )
+            w_sales = RoleAgentWorker(
+                worker_id="hygiene-sales-1",
+                display_name="销售窗口代表",
+                actor=sales_actor,
+            )
+            w_sales.process_items(fork_rt, svc.autonomy_controller, display=display)
+            receipts = [
+                c
+                for c in fork_rt.query_objects(WorkCard, sales_actor)
+                if c.parent_order_id == "WC-CONSULT-HYGIENE-01" and c.assignee_role == "external_customer"
+            ]
+            assert len(receipts) == 1
+            rec_payload = json.loads(receipts[0].requested_params_json or "{}")
+            rec_msg = str(rec_payload.get("message") or "")
+            assert "当前可协同业务范围" not in rec_msg
+            assert "动态授权委派凭证" not in rec_msg
+            assert "法人核算主体" not in rec_msg
+            assert "未变更业务单据状态" in rec_msg
+        finally:
+            fork_rt.close()
+    finally:
+        svc.close()
+        svc.runtime.close()

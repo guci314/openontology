@@ -1827,7 +1827,9 @@ class RoleAgentWorker:
                     parent_item_id=item_id,
                 )
                 if dec.outcome == "AUTO_COMMITTED" and dec.committed:
-                    step_summary = f"已完成「{act_label}」"
+                    step_summary = (
+                        f"已完成「{act_label}」（{s_oid}）" if s_oid else f"已完成「{act_label}」"
+                    )
                     inline_notes.append(step_summary)
                     reports.append(
                         WorkerStepReport(
@@ -1843,7 +1845,11 @@ class RoleAgentWorker:
                             action=s_act,
                             outcome="COMPLETED",
                             committed=True,
-                            summary_zh=f"{self.display_name} 在第 {cursor + 1} 步直接核验并完成「{act_label}」。",
+                            summary_zh=(
+                                f"{self.display_name} 在第 {cursor + 1} 步直接核验并完成「{act_label}」"
+                                + (f"（{s_oid}）" if s_oid else "")
+                                + "。"
+                            ),
                             run_id=str((dec.run or {}).get("run_id") or "") or None,
                         )
                     )
@@ -1975,14 +1981,19 @@ class RoleAgentWorker:
             and runtime.spec.roles.get(sender_role) is not None
             and runtime.spec.roles[sender_role].kind == "external"
         )
+        short_title_ap = item_title[:28] + ("…" if len(item_title) > 28 else "")
         if is_ext_rcpt:
-            ext_acts = [
-                str(act_labels.get(str(ch.get("intent_action") or "")) or "")
-                for ch in children
-                if ch.get("intent_action")
-            ] + inline_notes
+            ext_acts: list[str] = []
+            for ch in children:
+                ch_act = str(ch.get("intent_action") or "")
+                if not ch_act:
+                    continue
+                ch_lbl = str(act_labels.get(ch_act) or ch_act)
+                ch_oid = str(ch.get("target_object_id") or "")
+                ext_acts.append(f"{ch_lbl}（{ch_oid}）" if ch_oid else ch_lbl)
+            ext_acts.extend(inline_notes)
             clean_ext_acts = "、".join(dict.fromkeys(p for p in ext_acts if p))
-            reply_msg = f"您的业务请求「{item_title}」已核验办理完成。" + (
+            reply_msg = f"您的业务请求「{short_title_ap}」已核验办理完成。" + (
                 f"已办事项：{clean_ext_acts}。" if clean_ext_acts else ""
             )
         else:
@@ -1992,7 +2003,7 @@ class RoleAgentWorker:
             ] + inline_notes
             done_notes = "；".join(p for p in done_parts if p)
             reply_msg = (
-                f"您的协同请求「{item_title}」已由内部全岗位协同办结。"
+                f"您的协同请求「{short_title_ap}」已由内部全岗位协同办结。"
                 + (f"办理摘要：{done_notes}" if done_notes else "")
             )
         rec_id = self._send_nl_receipt(
@@ -2367,14 +2378,18 @@ class RoleAgentWorker:
                     display=display,
                 )
 
+            short_title_nl = item_title[:28] + ("…" if len(item_title) > 28 else "")
             if is_external_sender:
-                ext_acts_done = [
-                    str(act_labels.get(str(ch.get("intent_action") or "")) or "")
-                    for ch in children
-                    if ch.get("intent_action")
-                ]
+                ext_acts_done: list[str] = []
+                for ch in children:
+                    ch_act = str(ch.get("intent_action") or "")
+                    if not ch_act:
+                        continue
+                    ch_lbl = str(act_labels.get(ch_act) or ch_act)
+                    ch_oid = str(ch.get("target_object_id") or "")
+                    ext_acts_done.append(f"{ch_lbl}（{ch_oid}）" if ch_oid else ch_lbl)
                 clean_done_acts = "、".join(dict.fromkeys(p for p in ext_acts_done if p))
-                reply_msg = f"您的业务请求「{item_title}」已核验办理完成。" + (
+                reply_msg = f"您的业务请求「{short_title_nl}」已核验办理完成。" + (
                     f"已办事项：{clean_done_acts}。" if clean_done_acts else ""
                 )
             else:
@@ -2383,7 +2398,7 @@ class RoleAgentWorker:
                     for ch in children
                 )
                 reply_msg = (
-                    f"您的协同请求「{item_title}」已由内部全岗位协同办结。"
+                    f"您的协同请求「{short_title_nl}」已由内部全岗位协同办结。"
                     + (f"办理摘要：{done_notes}" if done_notes else "")
                 )
             rec_id = self._send_nl_receipt(
@@ -2939,25 +2954,31 @@ class RoleAgentWorker:
                 )
             ]
 
-        # Pure consultation / read-only inquiry fallback
-        counts: list[str] = []
-        obj_labels = (display or {}).get("objects") or {}
-        wi_names = {cls.__name__ for cls in discover_work_item_types(runtime.spec)}
-        for ot_name, cls in sorted(runtime.spec.object_types.items()):
-            if ot_name in wi_names:
-                continue
-            try:
-                rows = runtime.query_objects(cls, actor)
-                if rows:
-                    counts.append(f"{obj_labels.get(ot_name) or ot_name} {len(rows)} 项")
-            except Exception:
-                continue
-            if len(counts) >= 3:
-                break
-        info_msg = (
-            f"「{worker_role_label}」已受理您的咨询消息「{msg_text[:40]}」，"
-            + (f"当前可协同业务范围：{'、'.join(counts)}。" if counts else "已完成核查并记录反馈。")
-        )
+        # Pure consultation / read-only inquiry fallback (strict minimal disclosure for external senders)
+        if is_external_sender:
+            info_msg = (
+                f"「{worker_role_label}」已受理并核实您的业务咨询，相关事项已登记反馈"
+                "（本次为业务咨询核实答复，未变更业务单据状态）。"
+            )
+        else:
+            counts: list[str] = []
+            obj_labels = (display or {}).get("objects") or {}
+            wi_names = {cls.__name__ for cls in discover_work_item_types(runtime.spec)}
+            for ot_name, cls in sorted(runtime.spec.object_types.items()):
+                if ot_name in wi_names:
+                    continue
+                try:
+                    rows = runtime.query_objects(cls, actor)
+                    if rows:
+                        counts.append(f"{obj_labels.get(ot_name) or ot_name} {len(rows)} 项")
+                except Exception:
+                    continue
+                if len(counts) >= 3:
+                    break
+            info_msg = (
+                f"「{worker_role_label}」已受理您的咨询消息「{msg_text[:40]}」，"
+                + (f"当前可协同业务范围：{'、'.join(counts)}。" if counts else "已完成核查并记录反馈。")
+            )
         rec_id = self._send_nl_receipt(
             runtime,
             actor,
