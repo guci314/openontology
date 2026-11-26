@@ -56,7 +56,11 @@ from open_ontology.console_server import (
     create_console_app,
     start_console_server,
 )
-from open_ontology.inbox import RoleInbox, register_work_item_interface
+from open_ontology.inbox import (
+    RoleInbox,
+    register_work_item_interface,
+    register_work_item_primitives,
+)
 from open_ontology.overlay import OverlayBuilder
 from open_ontology.org_authority import (
     OrgDirectory,
@@ -2294,38 +2298,13 @@ def build_starship_console(
         affects_source=False,
     )
 
-    @blind_spec.edit_function(
-        "issue_mission_order",
-        IssueMissionOrderParams,
-        description="向目标岗位收件箱下达航行或轮机协同指令单（支持跨岗接力父子溯源）。",
-        touched_object_types=("MissionOrder",),
-    )
-    def _issue_mission_order(ctx: Any, params: IssueMissionOrderParams) -> None:
-        RoleInbox.validate_message_routing(
-            ctx.spec,
-            ctx.actor,
-            params.assignee_role,
-            card_kind=params.card_kind,
-        )
-        oid = params.order_id.strip() or f"MO-{uuid.uuid4().hex[:8].upper()}"
-        if ctx.get(MissionOrder, oid) is not None:
-            raise InvariantError(f"MissionOrder:{oid} already exists", code="MISSION_ORDER_EXISTS")
+    def _mission_order_before_create(
+        ctx: Any,
+        params: IssueMissionOrderParams,
+        current: dict[str, Any],
+    ) -> dict[str, Any]:
+        oid = str(current.get("order_id") or "")
         req_act = params.requested_action.strip()
-        if req_act:
-            try:
-                act_def = ctx.spec.get_action(req_act)
-                act_def.params.model_validate_json(params.requested_params_json or "{}")
-            except Exception as exc:
-                raise InvariantError(
-                    f"invalid requested_action/params for {params.requested_action!r}: {exc}",
-                    code="INVALID_MISSION_INTENT",
-                ) from exc
-        elif params.card_kind == "APPROVAL":
-            raise InvariantError(
-                "APPROVAL MissionOrder requires a valid requested_action",
-                code="INVALID_MISSION_INTENT",
-            )
-
         eff_sector = params.sector.strip()
         if not eff_sector:
             if params.target_object_type == "Starship" and params.target_object_id:
@@ -2336,195 +2315,77 @@ def build_starship_console(
                 eff_sector = tgt_depot.sector if tgt_depot is not None else "alpha"
             else:
                 eff_sector = "alpha"
-
         auto_title = params.title.strip() or (
             f"{req_act} · {params.target_object_id or oid}"
             if req_act
             else (params.external_ref.strip()[:48] if params.external_ref.strip() else f"协同消息 · {oid}")
         )
-        ctx.create(
-            MissionOrder(
-                order_id=oid,
-                title=auto_title,
-                card_kind=params.card_kind,
-                status="OPEN",
-                requester_actor_id=ctx.actor.actor_id,
-                assignee_role=params.assignee_role,
-                target_object_type=params.target_object_type,
-                target_object_id=params.target_object_id,
-                requested_action=params.requested_action,
-                requested_params_json=params.requested_params_json or "{}",
-                parent_order_id=params.parent_order_id,
-                external_ref=params.external_ref,
-                sector=eff_sector,
-            )
-        )
+        return {"sector": eff_sector, "title": auto_title}
 
-    blind_spec.declare_action(
-        "issue_mission_order",
-        edit_function="issue_mission_order",
-        allowed_roles=("commander", "admin", "navigator", "chief_engineer", "starfleet_hq", "distress_beacon"),
-        affects_source=False,
+    _mo_all_roles = (
+        "commander",
+        "admin",
+        "navigator",
+        "chief_engineer",
+        "starfleet_hq",
+        "distress_beacon",
     )
-
-    def _assert_order_assignee(ctx: Any, order: MissionOrder) -> None:
-        if order.assignee_role and ctx.actor.role not in (order.assignee_role, "admin"):
-            raise InvariantError(
-                f"MissionOrder:{order.order_id} assigned to {order.assignee_role!r}, "
-                f"cannot be resolved by role {ctx.actor.role!r}",
-                code="WORK_CARD_ASSIGNEE_MISMATCH",
-            )
-
-    def _assert_order_not_claimed_by_other(ctx: Any, order: MissionOrder) -> None:
-        existing_claimed = str(order.claimed_by_actor_id or "").strip()
-        if (
-            existing_claimed
-            and existing_claimed != ctx.actor.actor_id
-            and ctx.actor.role != "admin"
-        ):
-            raise InvariantError(
-                f"MissionOrder:{order.order_id} is already claimed by {existing_claimed!r}; "
-                f"actor {ctx.actor.actor_id!r} cannot hijack or settle it",
-                code="WORK_ITEM_ALREADY_CLAIMED",
-            )
-
-    @blind_spec.edit_function(
-        "claim_mission_order",
-        ClaimMissionOrderParams,
-        description="认领推进舰队指令单（OPEN -> CLAIMED）。",
-        touched_object_types=("MissionOrder",),
-    )
-    def _claim_mission_order(ctx: Any, params: ClaimMissionOrderParams) -> None:
-        order = ctx.require(MissionOrder, params.order_id)
-        _assert_order_assignee(ctx, order)
-        if order.card_kind == "APPROVAL" and ctx.actor.actor_id == order.requester_actor_id:
-            raise InvariantError(
-                f"SoD violation: requester {ctx.actor.actor_id!r} cannot claim own APPROVAL MissionOrder:{order.order_id}",
-                code="SOD_SELF_APPROVAL_FORBIDDEN",
-            )
-        _assert_order_not_claimed_by_other(ctx, order)
-        if order.status not in ("OPEN", "CLAIMED"):
-            raise InvariantError(
-                f"MissionOrder:{order.order_id} status={order.status!r} cannot be claimed",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        ctx.modify(
-            order,
-            status="CLAIMED",
-            claimed_by_actor_id=ctx.actor.actor_id,
-            external_ref=params.external_ref or order.external_ref,
-        )
-
-    blind_spec.declare_action(
-        "claim_mission_order",
-        edit_function="claim_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin", "starfleet_hq", "distress_beacon"),
-        affects_source=False,
-    )
-
-    @blind_spec.edit_function(
-        "complete_mission_order",
-        CompleteMissionOrderParams,
-        description="办结指令单；若为 APPROVAL 审批单则在同一事务核验 SoD 并落地目标动作。",
-        touched_object_types=("MissionOrder",),
-    )
-    def _complete_mission_order(ctx: Any, params: CompleteMissionOrderParams) -> None:
-        order = ctx.require(MissionOrder, params.order_id)
-        if order.card_kind == "APPROVAL" and ctx.actor.actor_id == order.requester_actor_id:
-            raise InvariantError(
-                f"SoD violation: requester {ctx.actor.actor_id!r} cannot self-resolve APPROVAL MissionOrder:{order.order_id}",
-                code="SOD_SELF_APPROVAL_FORBIDDEN",
-            )
-        _assert_order_assignee(ctx, order)
-        _assert_order_not_claimed_by_other(ctx, order)
-        if order.status not in ("OPEN", "CLAIMED", "ESCALATED"):
-            raise InvariantError(
-                f"MissionOrder:{order.order_id} status={order.status!r} cannot transition to COMPLETED",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        if order.card_kind == "APPROVAL" and not params.settled_run_id.strip():
-            target_act = ctx.spec.get_action(order.requested_action)
-            if target_act.allowed_roles and ctx.actor.role not in target_act.allowed_roles:
-                raise PermissionDeniedError(
-                    f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} cannot execute {target_act.name!r}"
-                )
-            target_params = target_act.params.model_validate_json(order.requested_params_json or "{}")
-            target_act.handler(ctx, target_params)
-        ctx.modify(
-            order,
-            status="COMPLETED",
-            resolved_by_actor_id=ctx.actor.actor_id,
-            resolution_note=params.resolution_note or order.resolution_note,
-            settled_run_id=params.settled_run_id or order.settled_run_id,
-        )
-
-    blind_spec.declare_action(
-        "complete_mission_order",
-        edit_function="complete_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin", "starfleet_hq", "distress_beacon"),
-        affects_source=False,
-    )
-
-    @blind_spec.edit_function(
-        "reject_mission_order",
-        RejectMissionOrderParams,
-        description="驳回舰队指令单（校验职责分离后转为 REJECTED）。",
-        touched_object_types=("MissionOrder",),
-    )
-    def _reject_mission_order(ctx: Any, params: RejectMissionOrderParams) -> None:
-        order = ctx.require(MissionOrder, params.order_id)
-        if order.card_kind == "APPROVAL" and ctx.actor.actor_id == order.requester_actor_id:
-            raise InvariantError(
-                f"SoD violation: requester {ctx.actor.actor_id!r} cannot reject own APPROVAL MissionOrder:{order.order_id}",
-                code="SOD_SELF_APPROVAL_FORBIDDEN",
-            )
-        _assert_order_assignee(ctx, order)
-        _assert_order_not_claimed_by_other(ctx, order)
-        if order.status not in ("OPEN", "CLAIMED", "ESCALATED"):
-            raise InvariantError(
-                f"MissionOrder:{order.order_id} status={order.status!r} cannot be rejected",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        ctx.modify(
-            order,
-            status="REJECTED",
-            resolved_by_actor_id=ctx.actor.actor_id,
-            resolution_note=params.resolution_note or order.resolution_note,
-        )
-
-    blind_spec.declare_action(
-        "reject_mission_order",
-        edit_function="reject_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin", "starfleet_hq", "distress_beacon"),
-        affects_source=False,
-    )
-
-    @blind_spec.edit_function(
-        "escalate_mission_order",
-        EscalateMissionOrderParams,
-        description="将超限指令单标记为 ESCALATED 等待人工指挥官批复。",
-        touched_object_types=("MissionOrder",),
-    )
-    def _escalate_mission_order(ctx: Any, params: EscalateMissionOrderParams) -> None:
-        order = ctx.require(MissionOrder, params.order_id)
-        _assert_order_assignee(ctx, order)
-        _assert_order_not_claimed_by_other(ctx, order)
-        if order.status not in ("OPEN", "CLAIMED"):
-            raise InvariantError(
-                f"MissionOrder:{order.order_id} status={order.status!r} cannot be escalated",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        ctx.modify(
-            order,
-            status="ESCALATED",
-            resolution_note=params.resolution_note or order.resolution_note,
-        )
-
-    blind_spec.declare_action(
-        "escalate_mission_order",
-        edit_function="escalate_mission_order",
-        allowed_roles=("navigator", "chief_engineer", "commander", "admin"),
-        affects_source=False,
+    register_work_item_primitives(
+        blind_spec,
+        item_cls=MissionOrder,
+        id_prefix="MO",
+        id_hex_len=8,
+        claimed_status="CLAIMED",
+        enforce_sod_on_all_complete=False,
+        enforce_sod_on_all_reject=False,
+        enforce_unique_active_intent=False,
+        validate_all_requested_actions=True,
+        opener_roles=_mo_all_roles,
+        resolver_roles=(
+            "navigator",
+            "chief_engineer",
+            "commander",
+            "admin",
+            "starfleet_hq",
+            "distress_beacon",
+        ),
+        escalate_roles=("navigator", "chief_engineer", "commander", "admin"),
+        action_names={
+            "open": "issue_mission_order",
+            "claim": "claim_mission_order",
+            "complete": "complete_mission_order",
+            "reject": "reject_mission_order",
+            "escalate": "escalate_mission_order",
+        },
+        action_descriptions={
+            "open": "向目标岗位收件箱下达航行或轮机协同指令单（支持跨岗接力父子溯源）。",
+            "claim": "认领推进舰队指令单（OPEN -> CLAIMED）。",
+            "complete": "办结指令单；若为 APPROVAL 审批单则在同一事务核验 SoD 并落地目标动作。",
+            "reject": "驳回舰队指令单（校验职责分离后转为 REJECTED）。",
+            "escalate": "将超限指令单标记为 ESCALATED 等待人工指挥官批复。",
+        },
+        param_models={
+            "open": IssueMissionOrderParams,
+            "claim": ClaimMissionOrderParams,
+            "complete": CompleteMissionOrderParams,
+            "reject": RejectMissionOrderParams,
+            "escalate": EscalateMissionOrderParams,
+        },
+        error_codes={
+            "exists": "MISSION_ORDER_EXISTS",
+            "invalid_intent": "INVALID_MISSION_INTENT",
+            "assignee_mismatch": "WORK_CARD_ASSIGNEE_MISMATCH",
+        },
+        invariant_names={"sod": "work_item_sod_guard"},
+        invariant_descriptions={
+            "sod": "职责分离安全约束：APPROVAL 类别舰队指令单严禁由发起人自批自结。",
+        },
+        before_create_hook=_mission_order_before_create,
+        bind_work_item_interface=True,
+        include_escalate=True,
+        include_sla_breach=False,
+        include_cancel=False,
+        update_default_display=False,
     )
 
     @blind_spec.function("fleet_fuel_total", FleetFuelParams, description="计算当前可见舰队燃料总量与跃迁能量值")
@@ -2581,25 +2442,6 @@ def build_starship_console(
                 raise InvariantError(
                     f"WarpCore:{core.core_id} thermal_load_pct={core.thermal_load_pct} out of [0, 100]",
                     code="WARP_CORE_OVERHEAT",
-                )
-        return True
-
-    @blind_spec.invariant(
-        "work_item_sod_guard",
-        code="SOD_SELF_APPROVAL_FORBIDDEN",
-        description="职责分离安全约束：APPROVAL 类别舰队指令单严禁由发起人自批自结。",
-    )
-    def work_item_sod_guard(view: Any) -> bool:
-        for order in view.query(MissionOrder):
-            if (
-                order.card_kind == "APPROVAL"
-                and order.status in ("COMPLETED", "REJECTED")
-                and order.resolved_by_actor_id
-                and order.resolved_by_actor_id == order.requester_actor_id
-            ):
-                raise InvariantError(
-                    f"SoD violation on MissionOrder:{order.order_id}: requester {order.requester_actor_id!r} self-resolved",
-                    code="SOD_SELF_APPROVAL_FORBIDDEN",
                 )
         return True
 

@@ -400,14 +400,39 @@ class AutonomyRampController:
             parent_item_id=clean_parent,
         )
         esc_action = rule.escalation_action
-        if clean_parent:
-            if esc_action and esc_action in runtime.spec.actions:
-                esc_fields = set(runtime.spec.get_action(esc_action).params.model_fields.keys())
+        if esc_action and esc_action in runtime.spec.actions:
+            esc_model = runtime.spec.get_action(esc_action).params
+            esc_fields = set(esc_model.model_fields.keys())
+            if self.escalation_payload_builder is None:
+                if "card_kind" in esc_fields and "card_kind" not in payload:
+                    payload["card_kind"] = "APPROVAL"
+                if (
+                    "requested_params_json" in esc_fields
+                    and "requested_params_json" not in payload
+                ):
+                    payload["requested_params_json"] = json.dumps(
+                        params, ensure_ascii=False
+                    )
+                if sim.diff.object_changes:
+                    first_ch = sim.diff.object_changes[0]
+                    if "target_object_type" in esc_fields and not payload.get(
+                        "target_object_type"
+                    ):
+                        payload["target_object_type"] = first_ch.object_type
+                    if "target_object_id" in esc_fields and not payload.get(
+                        "target_object_id"
+                    ):
+                        payload["target_object_id"] = first_ch.object_id
+                if "external_ref" in esc_fields and not payload.get("external_ref"):
+                    payload["external_ref"] = reason
+            if clean_parent:
                 for p_key in ("parent_order_id", "parent_item_id"):
                     if p_key in esc_fields and not str(payload.get(p_key) or "").strip():
                         payload[p_key] = clean_parent
-            elif not str(payload.get("parent_order_id") or "").strip():
-                payload["parent_order_id"] = clean_parent
+            if esc_model.model_config.get("extra") == "forbid":
+                payload = {k: v for k, v in payload.items() if k in esc_fields}
+        elif clean_parent and not str(payload.get("parent_order_id") or "").strip():
+            payload["parent_order_id"] = clean_parent
         if esc_action:
             esc_run_id = f"{run_id}:escalate"
             esc_run = runtime.submit_action(esc_run_id, esc_action, payload, actor)

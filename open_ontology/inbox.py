@@ -13,15 +13,25 @@ MCP clients, and role agents a single domain-agnostic contract:
 from __future__ import annotations
 
 import json
-from typing import Any, Iterable, Mapping, Sequence, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ClassVar,
+    Iterable,
+    Literal,
+    Mapping,
+    Sequence,
+    get_args,
+    get_origin,
+)
 import uuid
 
 from pydantic import BaseModel, ConfigDict
 
-from .autonomy import AutonomyRampController
-from .runtime import OntologyRuntime
 from .spec import (
     Actor,
+    AutoID,
     InterfaceType,
     InvariantError,
     ObjectNotFoundError,
@@ -31,6 +41,10 @@ from .spec import (
     PermissionDeniedError,
     validate_role_message_routing,
 )
+
+if TYPE_CHECKING:
+    from .autonomy import AutonomyRampController
+    from .runtime import OntologyRuntime
 
 WORK_ITEM_INTERFACE_NAME = "WorkItem"
 
@@ -70,6 +84,718 @@ _DEFAULT_ACTIVE_STATUSES: tuple[str, ...] = (
     "IN_PROGRESS",
     "SLA_BREACHED",
 )
+
+WorkItemKind = Literal["APPROVAL", "EXECUTION", "MESSAGE"]
+WorkItemStatus = Literal[
+    "OPEN",
+    "CLAIMED",
+    "ESCALATED",
+    "SLA_BREACHED",
+    "COMPLETED",
+    "REJECTED",
+    "CANCELLED",
+]
+
+DEFAULT_WORK_ITEM_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "OPEN": ("CLAIMED", "COMPLETED", "REJECTED", "ESCALATED", "SLA_BREACHED", "CANCELLED"),
+    "CLAIMED": ("COMPLETED", "REJECTED", "ESCALATED", "SLA_BREACHED", "CANCELLED"),
+    "ESCALATED": ("COMPLETED", "REJECTED", "CANCELLED"),
+    "SLA_BREACHED": ("CLAIMED", "COMPLETED", "REJECTED", "CANCELLED"),
+    "COMPLETED": (),
+    "REJECTED": (),
+    "CANCELLED": (),
+}
+
+
+class WorkItem(ObjectType):
+    """Canonical M2 collaboration, delegation, and approval queue record."""
+
+    __primary_key__: ClassVar[str] = "item_id"
+    __title__: ClassVar[str] = "title"
+    __aggregate_root__: ClassVar[bool] = True
+    __owned__: ClassVar[bool] = True
+    __interfaces__: ClassVar[tuple[str, ...]] = (WORK_ITEM_INTERFACE_NAME,)
+    __status_field__: ClassVar[str] = "status"
+    __initial_statuses__: ClassVar[tuple[str, ...]] = ("OPEN",)
+    __transitions__: ClassVar[dict[str, tuple[str, ...]]] = DEFAULT_WORK_ITEM_TRANSITIONS
+    __deletable_statuses__: ClassVar[tuple[str, ...]] = ("CANCELLED",)
+
+    item_id: AutoID
+    title: str = ""
+    card_kind: WorkItemKind = "EXECUTION"
+    status: WorkItemStatus = "OPEN"
+    requester_actor_id: str = ""
+    assignee_role: str = ""
+    claimed_by_actor_id: str = ""
+    resolved_by_actor_id: str = ""
+    target_object_type: str = ""
+    target_object_id: str = ""
+    requested_action: str = ""
+    requested_params_json: str = "{}"
+    parent_order_id: str = ""
+    resolution_note: str = ""
+    settled_run_id: str = ""
+    sla_due_at: str = ""
+    external_ref: str = ""
+
+
+class OpenWorkItemParams(BaseModel):
+    item_id: str = ""
+    title: str = ""
+    card_kind: WorkItemKind = "EXECUTION"
+    assignee_role: str
+    target_object_type: str = ""
+    target_object_id: str = ""
+    requested_action: str = ""
+    requested_params_json: str = "{}"
+    parent_order_id: str = ""
+    sla_due_at: str = ""
+    external_ref: str = ""
+
+
+class ClaimWorkItemParams(BaseModel):
+    item_id: str
+    external_ref: str = ""
+
+
+class CompleteWorkItemParams(BaseModel):
+    item_id: str
+    resolution_note: str = ""
+    external_ref: str = ""
+    settled_run_id: str = ""
+
+
+class RejectWorkItemParams(BaseModel):
+    item_id: str
+    resolution_note: str = ""
+
+
+class EscalateWorkItemParams(BaseModel):
+    item_id: str
+    resolution_note: str = ""
+
+
+class MarkWorkItemSlaBreachedParams(BaseModel):
+    item_id: str
+    resolution_note: str = ""
+
+
+class CancelWorkItemParams(BaseModel):
+    item_id: str
+    resolution_note: str = ""
+
+
+def register_work_item_primitives(
+    target_spec: OntologySpec,
+    *,
+    item_cls: type[ObjectType] = WorkItem,
+    id_prefix: str = "WI",
+    id_hex_len: int = 10,
+    claimed_status: str = "CLAIMED",
+    enforce_sod_on_all_reject: bool = False,
+    enforce_sod_on_all_complete: bool = False,
+    enforce_unique_active_intent: bool = True,
+    validate_all_requested_actions: bool = False,
+    approval_resolver_roles: Iterable[str] | None = None,
+    opener_roles: Sequence[str] | None = None,
+    resolver_roles: Sequence[str] | None = None,
+    escalate_roles: Sequence[str] | None = None,
+    sla_breach_roles: Sequence[str] | None = None,
+    cancel_roles: Sequence[str] | None = None,
+    complete_revert_roles: Sequence[str] | None = None,
+    admin_override_roles: Sequence[str] = ("admin",),
+    cancel_privileged_roles: Sequence[str] = ("admin",),
+    action_names: Mapping[str, str] | None = None,
+    action_descriptions: Mapping[str, str] | None = None,
+    param_models: Mapping[str, type[BaseModel]] | None = None,
+    error_codes: Mapping[str, str] | None = None,
+    invariant_names: Mapping[str, str] | None = None,
+    invariant_descriptions: Mapping[str, str] | None = None,
+    before_create_hook: Callable[[Any, Any, dict[str, Any]], Mapping[str, Any] | None] | None = None,
+    bind_work_item_interface: bool = True,
+    include_escalate: bool = True,
+    include_sla_breach: bool = True,
+    include_cancel: bool = True,
+    register_unique_intent_invariant: bool | None = None,
+    register_sod_invariant: bool = True,
+    update_default_display: bool = True,
+) -> OntologySpec:
+    """Register a canonical M2 ``WorkItem`` lifecycle, mutex, SoD, and escalation suite onto ``target_spec``."""
+    ot_name = item_cls.__name__
+    pk_field = item_cls.primary_key_name()
+    item_fields = set(item_cls.model_fields.keys())
+    raw_trans: Mapping[str, Sequence[str]] = (
+        getattr(item_cls, "__transitions__", None) or DEFAULT_WORK_ITEM_TRANSITIONS
+    )
+
+    if bind_work_item_interface and WORK_ITEM_INTERFACE_NAME not in target_spec.interfaces:
+        target_spec.add_interface(WORK_ITEM_INTERFACE)
+    if ot_name not in target_spec.object_types:
+        target_spec.object_type(item_cls)
+    if bind_work_item_interface:
+        register_work_item_interface(target_spec, bind_object_types=(ot_name,))
+
+    codes = dict(error_codes or {})
+    err_exists = codes.get("exists", "WORK_ITEM_EXISTS")
+    err_invalid_intent = codes.get("invalid_intent", "INVALID_WORK_ITEM_INTENT")
+    err_duplicate = codes.get("duplicate_active", "DUPLICATE_ACTIVE_WORK_ITEM")
+    err_assignee = codes.get("assignee_mismatch", "WORK_ITEM_ASSIGNEE_MISMATCH")
+    err_claimed = codes.get("already_claimed", "WORK_ITEM_ALREADY_CLAIMED")
+    err_cancel_forbidden = codes.get("cancel_forbidden", "WORK_ITEM_CANCEL_FORBIDDEN")
+    err_sod = codes.get("sod_forbidden", "SOD_SELF_APPROVAL_FORBIDDEN")
+    err_source_settled = codes.get(
+        "source_requires_settled_run", "SOURCE_APPROVAL_REQUIRES_SETTLED_RUN"
+    )
+    err_illegal_trans = codes.get("illegal_transition", "ILLEGAL_DOCUMENT_TRANSITION")
+
+    declared_roles = tuple(target_spec.roles.keys())
+    declared_set = set(declared_roles)
+    internal_declared = tuple(
+        r for r in declared_roles if target_spec.roles[r].kind != "external"
+    )
+
+    eff_openers = tuple(opener_roles) if opener_roles is not None else declared_roles
+    eff_resolvers = tuple(resolver_roles) if resolver_roles is not None else declared_roles
+    all_item_roles = tuple(dict.fromkeys([*eff_openers, *eff_resolvers]))
+    internal_item_roles = tuple(
+        r
+        for r in all_item_roles
+        if target_spec.roles.get(r) is None or target_spec.roles[r].kind != "external"
+    )
+    eff_escalate = (
+        tuple(escalate_roles)
+        if escalate_roles is not None
+        else (internal_item_roles or internal_declared)
+    )
+    eff_sla = (
+        tuple(sla_breach_roles)
+        if sla_breach_roles is not None
+        else (internal_item_roles or internal_declared)
+    )
+    eff_cancel = (
+        tuple(cancel_roles)
+        if cancel_roles is not None
+        else (internal_item_roles or internal_declared)
+    )
+    eff_complete_revert = (
+        tuple(complete_revert_roles) if complete_revert_roles is not None else ()
+    )
+    eff_admin_roles = frozenset(
+        r for r in admin_override_roles if not declared_set or r in declared_set
+    )
+    eff_cancel_priv = frozenset(
+        r for r in cancel_privileged_roles if not declared_set or r in declared_set
+    )
+    eff_approval_resolvers = (
+        frozenset(approval_resolver_roles) if approval_resolver_roles is not None else None
+    )
+    dedup_statuses = ("OPEN", claimed_status)
+
+    inv_map = dict(invariant_names or {})
+    inv_desc_map = dict(invariant_descriptions or {})
+    unique_inv_name = inv_map.get("unique_active", "work_item_unique_active_intent")
+    sod_inv_name = inv_map.get("sod", "work_item_segregation_of_duties")
+    eff_reg_unique = (
+        enforce_unique_active_intent
+        if register_unique_intent_invariant is None
+        else register_unique_intent_invariant
+    )
+
+    if eff_reg_unique and unique_inv_name not in target_spec.invariants:
+
+        @target_spec.invariant(
+            unique_inv_name,
+            code=err_duplicate,
+            description=inv_desc_map.get(
+                "unique_active",
+                f"Active {ot_name} items with identical kind, target, and action cannot be duplicated.",
+            ),
+        )
+        def _unique_active_work_item(view: Any) -> bool:
+            seen: dict[tuple[str, str, str, str], str] = {}
+            for row in view.query(item_cls):
+                if getattr(row, "status", "") not in dedup_statuses:
+                    continue
+                req_act_val = str(getattr(row, "requested_action", "") or "").strip()
+                if not req_act_val:
+                    continue
+                sig = (
+                    str(getattr(row, "card_kind", "") or ""),
+                    str(getattr(row, "target_object_type", "") or ""),
+                    str(getattr(row, "target_object_id", "") or ""),
+                    req_act_val,
+                )
+                cur_id = str(getattr(row, pk_field))
+                prev_id = seen.get(sig)
+                if prev_id is not None and prev_id != cur_id:
+                    raise InvariantError(
+                        f"duplicate active {ot_name} for {sig}: {prev_id} and {cur_id}",
+                        code=err_duplicate,
+                    )
+                seen[sig] = cur_id
+            return True
+
+    if register_sod_invariant and sod_inv_name not in target_spec.invariants:
+        sod_all_kinds = bool(enforce_sod_on_all_complete and enforce_sod_on_all_reject)
+
+        @target_spec.invariant(
+            sod_inv_name,
+            code=err_sod,
+            description=inv_desc_map.get(
+                "sod",
+                f"Segregation of duties: {ot_name} requester cannot self-resolve.",
+            ),
+        )
+        def _work_item_sod_guard(view: Any) -> bool:
+            for row in view.query(item_cls):
+                if not sod_all_kinds and getattr(row, "card_kind", "") != "APPROVAL":
+                    continue
+                if (
+                    getattr(row, "status", "") in ("COMPLETED", "REJECTED")
+                    and getattr(row, "resolved_by_actor_id", "")
+                    and getattr(row, "resolved_by_actor_id", "")
+                    == getattr(row, "requester_actor_id", "")
+                ):
+                    cur_id = getattr(row, pk_field)
+                    raise InvariantError(
+                        f"SoD violation on {ot_name}:{cur_id}: "
+                        f"requester_actor_id == resolved_by_actor_id == {getattr(row, 'requester_actor_id', '')!r}",
+                        code=err_sod,
+                    )
+            return True
+
+    def _check_assignee(ctx: Any, row: Any) -> None:
+        assigned = str(getattr(row, "assignee_role", "") or "").strip()
+        if assigned and ctx.actor.role != assigned and ctx.actor.role not in eff_admin_roles:
+            cur_id = getattr(row, pk_field)
+            raise InvariantError(
+                f"{ot_name}:{cur_id} assigned to role {assigned!r}, "
+                f"cannot be handled by role {ctx.actor.role!r}",
+                code=err_assignee,
+            )
+
+    def _check_approval_resolver(ctx: Any, row: Any) -> None:
+        if (
+            eff_approval_resolvers is not None
+            and getattr(row, "card_kind", "") == "APPROVAL"
+            and ctx.actor.role not in eff_approval_resolvers
+        ):
+            cur_id = getattr(row, pk_field)
+            raise PermissionDeniedError(
+                f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} may not resolve "
+                f"APPROVAL {ot_name}:{cur_id}"
+            )
+
+    def _check_not_claimed_by_other(ctx: Any, row: Any) -> None:
+        existing_claimed = str(getattr(row, "claimed_by_actor_id", "") or "").strip()
+        if (
+            existing_claimed
+            and existing_claimed != ctx.actor.actor_id
+            and ctx.actor.role not in eff_admin_roles
+        ):
+            cur_id = getattr(row, pk_field)
+            raise InvariantError(
+                f"{ot_name}:{cur_id} is already claimed by {existing_claimed!r}; "
+                f"actor {ctx.actor.actor_id!r} cannot hijack or settle it",
+                code=err_claimed,
+            )
+
+    def _check_sod(ctx: Any, row: Any, *, force: bool = False) -> None:
+        if (force or getattr(row, "card_kind", "") == "APPROVAL") and (
+            ctx.actor.actor_id == getattr(row, "requester_actor_id", "")
+        ):
+            cur_id = getattr(row, pk_field)
+            raise InvariantError(
+                f"SoD violation: requester {ctx.actor.actor_id!r} cannot self-resolve {ot_name}:{cur_id}",
+                code=err_sod,
+            )
+
+    def _open_item(ctx: Any, params: Any) -> None:
+        kind_val = str(getattr(params, "card_kind", "EXECUTION") or "EXECUTION")
+        assignee_val = str(getattr(params, "assignee_role", "") or "")
+        validate_role_message_routing(
+            ctx.spec,
+            ctx.actor,
+            assignee_val,
+            card_kind=kind_val,
+        )
+        raw_id = str(getattr(params, pk_field, "") or "").strip()
+        eff_id = raw_id or f"{id_prefix}-{uuid.uuid4().hex[:id_hex_len].upper()}"
+        if ctx.get(item_cls, eff_id) is not None:
+            raise InvariantError(f"{ot_name}:{eff_id} already exists", code=err_exists)
+
+        req_act = str(getattr(params, "requested_action", "") or "").strip()
+        raw_params_json = str(getattr(params, "requested_params_json", "") or "") or "{}"
+        tgt_ot = str(getattr(params, "target_object_type", "") or "")
+        tgt_oid = str(getattr(params, "target_object_id", "") or "")
+
+        if enforce_unique_active_intent and req_act:
+            for existing in ctx.query(item_cls):
+                if (
+                    getattr(existing, "status", "") in dedup_statuses
+                    and getattr(existing, "card_kind", "") == kind_val
+                    and getattr(existing, "target_object_type", "") == tgt_ot
+                    and getattr(existing, "target_object_id", "") == tgt_oid
+                    and getattr(existing, "requested_action", "") == req_act
+                ):
+                    ex_id = getattr(existing, pk_field)
+                    raise InvariantError(
+                        f"duplicate active {ot_name} for {(kind_val, tgt_ot, tgt_oid, req_act)}: "
+                        f"{ex_id} and {eff_id}",
+                        code=err_duplicate,
+                    )
+
+        if kind_val == "APPROVAL" or (validate_all_requested_actions and req_act):
+            if not req_act:
+                raise InvariantError(
+                    f"APPROVAL {ot_name} requires a valid requested_action",
+                    code=err_invalid_intent,
+                )
+            try:
+                act_def = ctx.spec.get_action(req_act)
+                act_def.params.model_validate_json(raw_params_json)
+            except Exception as exc:
+                raise InvariantError(
+                    f"invalid requested_action/params for {req_act!r}: {exc}",
+                    code=err_invalid_intent,
+                ) from exc
+
+        create_kwargs: dict[str, Any] = {}
+        for fname in item_fields:
+            if hasattr(params, fname):
+                create_kwargs[fname] = getattr(params, fname)
+        create_kwargs[pk_field] = eff_id
+        create_kwargs["status"] = "OPEN"
+        create_kwargs["requester_actor_id"] = ctx.actor.actor_id
+        if "requested_params_json" in item_fields:
+            create_kwargs["requested_params_json"] = raw_params_json
+        if "title" in item_fields and not str(create_kwargs.get("title") or "").strip():
+            ext_ref_txt = str(create_kwargs.get("external_ref") or "").strip()
+            create_kwargs["title"] = (
+                f"{req_act} · {tgt_oid or eff_id}"
+                if req_act
+                else (ext_ref_txt[:48] if ext_ref_txt else f"{ot_name} · {eff_id}")
+            )
+        if before_create_hook is not None:
+            overrides = before_create_hook(ctx, params, dict(create_kwargs))
+            if overrides:
+                create_kwargs.update(overrides)
+        ctx.create(item_cls(**create_kwargs))
+
+    def _claim_item(ctx: Any, params: Any) -> None:
+        cur_id = str(getattr(params, pk_field))
+        row = ctx.require(item_cls, cur_id)
+        _check_assignee(ctx, row)
+        _check_approval_resolver(ctx, row)
+        _check_sod(ctx, row, force=False)
+        _check_not_claimed_by_other(ctx, row)
+        cur_status = str(getattr(row, "status", ""))
+        if cur_status != claimed_status and claimed_status not in raw_trans.get(cur_status, ()):
+            raise InvariantError(
+                f"{ot_name}:{cur_id} status={cur_status!r} cannot be claimed",
+                code=err_illegal_trans,
+            )
+        req_act = str(getattr(row, "requested_action", "") or "").strip()
+        if enforce_unique_active_intent and cur_status == "SLA_BREACHED" and req_act:
+            for other in ctx.query(item_cls):
+                if (
+                    getattr(other, pk_field) != cur_id
+                    and getattr(other, "card_kind", "") == getattr(row, "card_kind", "")
+                    and getattr(other, "target_object_type", "")
+                    == getattr(row, "target_object_type", "")
+                    and getattr(other, "target_object_id", "")
+                    == getattr(row, "target_object_id", "")
+                    and getattr(other, "requested_action", "") == req_act
+                    and getattr(other, "status", "") in dedup_statuses
+                ):
+                    raise InvariantError(
+                        f"reclaiming {ot_name}:{cur_id} conflicts with active {ot_name}:{getattr(other, pk_field)}",
+                        code=err_duplicate,
+                    )
+        mod_kwargs: dict[str, Any] = {
+            "status": claimed_status,
+            "claimed_by_actor_id": ctx.actor.actor_id,
+        }
+        if "external_ref" in item_fields and hasattr(params, "external_ref"):
+            ext_in = str(getattr(params, "external_ref", "") or "")
+            mod_kwargs["external_ref"] = (
+                ext_in if ext_in != "" else getattr(row, "external_ref", "")
+            )
+        ctx.modify(row, **mod_kwargs)
+
+    def _complete_item(ctx: Any, params: Any) -> None:
+        cur_id = str(getattr(params, pk_field))
+        row = ctx.require(item_cls, cur_id)
+        _check_approval_resolver(ctx, row)
+        _check_sod(ctx, row, force=enforce_sod_on_all_complete)
+        _check_assignee(ctx, row)
+        _check_not_claimed_by_other(ctx, row)
+        cur_status = str(getattr(row, "status", ""))
+        if "COMPLETED" not in raw_trans.get(cur_status, ()):
+            raise InvariantError(
+                f"{ot_name}:{cur_id} illegal transition {cur_status!r} -> 'COMPLETED'",
+                code=err_illegal_trans,
+            )
+        settled_rid = str(getattr(params, "settled_run_id", "") or "").strip()
+        if getattr(row, "card_kind", "") == "APPROVAL":
+            req_act = str(getattr(row, "requested_action", "") or "").strip()
+            target_action = ctx.spec.get_action(req_act)
+            if target_action.affects_source:
+                if not settled_rid:
+                    raise InvariantError(
+                        f"APPROVAL {ot_name}:{cur_id} for source-backed action "
+                        f"{req_act!r} requires settled_run_id",
+                        code=err_source_settled,
+                    )
+            elif not settled_rid:
+                if (
+                    target_action.allowed_roles
+                    and ctx.actor.role not in target_action.allowed_roles
+                ):
+                    raise PermissionDeniedError(
+                        f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} may not execute "
+                        f"{target_action.name!r}; allowed roles: {list(target_action.allowed_roles)}"
+                    )
+                target_params = target_action.params.model_validate_json(
+                    str(getattr(row, "requested_params_json", "") or "{}")
+                )
+                target_action.handler(ctx, target_params)
+
+        mod_kwargs: dict[str, Any] = {
+            "status": "COMPLETED",
+            "resolved_by_actor_id": ctx.actor.actor_id,
+        }
+        if "resolution_note" in item_fields and hasattr(params, "resolution_note"):
+            note_in = str(getattr(params, "resolution_note", "") or "")
+            mod_kwargs["resolution_note"] = note_in or getattr(row, "resolution_note", "")
+        if "external_ref" in item_fields and hasattr(params, "external_ref"):
+            ext_in = str(getattr(params, "external_ref", "") or "")
+            mod_kwargs["external_ref"] = ext_in or getattr(row, "external_ref", "")
+        if "settled_run_id" in item_fields and hasattr(params, "settled_run_id"):
+            mod_kwargs["settled_run_id"] = settled_rid or getattr(row, "settled_run_id", "")
+        ctx.modify(row, **mod_kwargs)
+
+    def _reject_item(ctx: Any, params: Any) -> None:
+        cur_id = str(getattr(params, pk_field))
+        row = ctx.require(item_cls, cur_id)
+        _check_approval_resolver(ctx, row)
+        _check_sod(ctx, row, force=enforce_sod_on_all_reject)
+        _check_assignee(ctx, row)
+        _check_not_claimed_by_other(ctx, row)
+        cur_status = str(getattr(row, "status", ""))
+        if "REJECTED" not in raw_trans.get(cur_status, ()):
+            raise InvariantError(
+                f"{ot_name}:{cur_id} status={cur_status!r} cannot be rejected",
+                code=err_illegal_trans,
+            )
+        mod_kwargs: dict[str, Any] = {
+            "status": "REJECTED",
+            "resolved_by_actor_id": ctx.actor.actor_id,
+        }
+        if "resolution_note" in item_fields and hasattr(params, "resolution_note"):
+            note_in = str(getattr(params, "resolution_note", "") or "")
+            mod_kwargs["resolution_note"] = (
+                note_in if note_in != "" else getattr(row, "resolution_note", "")
+            )
+        ctx.modify(row, **mod_kwargs)
+
+    def _escalate_item(ctx: Any, params: Any) -> None:
+        cur_id = str(getattr(params, pk_field))
+        row = ctx.require(item_cls, cur_id)
+        _check_assignee(ctx, row)
+        _check_not_claimed_by_other(ctx, row)
+        cur_status = str(getattr(row, "status", ""))
+        if "ESCALATED" not in raw_trans.get(cur_status, ()):
+            raise InvariantError(
+                f"{ot_name}:{cur_id} status={cur_status!r} cannot be escalated",
+                code=err_illegal_trans,
+            )
+        mod_kwargs: dict[str, Any] = {"status": "ESCALATED"}
+        if "resolution_note" in item_fields and hasattr(params, "resolution_note"):
+            note_in = str(getattr(params, "resolution_note", "") or "")
+            mod_kwargs["resolution_note"] = note_in or getattr(row, "resolution_note", "")
+        ctx.modify(row, **mod_kwargs)
+
+    def _sla_breach_item(ctx: Any, params: Any) -> None:
+        cur_id = str(getattr(params, pk_field))
+        row = ctx.require(item_cls, cur_id)
+        cur_status = str(getattr(row, "status", ""))
+        if cur_status != "SLA_BREACHED" and "SLA_BREACHED" not in raw_trans.get(
+            cur_status, ()
+        ):
+            raise InvariantError(
+                f"{ot_name}:{cur_id} status={cur_status!r} cannot be marked SLA_BREACHED",
+                code=err_illegal_trans,
+            )
+        mod_kwargs: dict[str, Any] = {"status": "SLA_BREACHED"}
+        if "resolution_note" in item_fields and hasattr(params, "resolution_note"):
+            note_in = str(getattr(params, "resolution_note", "") or "")
+            mod_kwargs["resolution_note"] = (
+                note_in if note_in != "" else getattr(row, "resolution_note", "")
+            )
+        ctx.modify(row, **mod_kwargs)
+
+    def _cancel_item(ctx: Any, params: Any) -> None:
+        cur_id = str(getattr(params, pk_field))
+        row = ctx.require(item_cls, cur_id)
+        if (
+            ctx.actor.actor_id != getattr(row, "requester_actor_id", "")
+            and ctx.actor.role not in eff_cancel_priv
+        ):
+            raise InvariantError(
+                f"actor {ctx.actor.actor_id!r} ({ctx.actor.role!r}) cannot cancel {ot_name}:{cur_id}",
+                code=err_cancel_forbidden,
+            )
+        cur_status = str(getattr(row, "status", ""))
+        if cur_status != "CANCELLED" and "CANCELLED" not in raw_trans.get(cur_status, ()):
+            raise InvariantError(
+                f"{ot_name}:{cur_id} status={cur_status!r} cannot be cancelled",
+                code=err_illegal_trans,
+            )
+        mod_kwargs: dict[str, Any] = {"status": "CANCELLED"}
+        if "resolution_note" in item_fields and hasattr(params, "resolution_note"):
+            note_in = str(getattr(params, "resolution_note", "") or "")
+            mod_kwargs["resolution_note"] = (
+                note_in if note_in != "" else getattr(row, "resolution_note", "")
+            )
+        ctx.modify(row, **mod_kwargs)
+
+    act_map = dict(action_names or {})
+    desc_map = dict(action_descriptions or {})
+    pmod_map = dict(param_models or {})
+
+    op_specs: list[
+        tuple[str, str, type[BaseModel], Any, tuple[str, ...], tuple[str, ...], str]
+    ] = [
+        (
+            "open",
+            act_map.get("open", "open_work_item"),
+            pmod_map.get("open", OpenWorkItemParams),
+            _open_item,
+            eff_openers,
+            (),
+            desc_map.get("open", f"Open a new {ot_name} intent record in the role inbox."),
+        ),
+        (
+            "claim",
+            act_map.get("claim", "claim_work_item"),
+            pmod_map.get("claim", ClaimWorkItemParams),
+            _claim_item,
+            eff_resolvers,
+            (),
+            desc_map.get("claim", f"Atomically claim {ot_name} for exclusive execution."),
+        ),
+        (
+            "complete",
+            act_map.get("complete", "complete_work_item"),
+            pmod_map.get("complete", CompleteWorkItemParams),
+            _complete_item,
+            eff_resolvers,
+            eff_complete_revert,
+            desc_map.get(
+                "complete",
+                f"Complete {ot_name}; if APPROVAL, enforce SoD and execute target action atomically.",
+            ),
+        ),
+        (
+            "reject",
+            act_map.get("reject", "reject_work_item"),
+            pmod_map.get("reject", RejectWorkItemParams),
+            _reject_item,
+            eff_resolvers,
+            (),
+            desc_map.get("reject", f"Reject {ot_name} after enforcing SoD and claim ownership."),
+        ),
+    ]
+    if include_escalate:
+        op_specs.append(
+            (
+                "escalate",
+                act_map.get("escalate", "escalate_work_item"),
+                pmod_map.get("escalate", EscalateWorkItemParams),
+                _escalate_item,
+                eff_escalate,
+                (),
+                desc_map.get("escalate", f"Escalate {ot_name} to ESCALATED awaiting review."),
+            )
+        )
+    if include_sla_breach:
+        op_specs.append(
+            (
+                "sla_breach",
+                act_map.get("sla_breach", "mark_work_item_sla_breached"),
+                pmod_map.get("sla_breach", MarkWorkItemSlaBreachedParams),
+                _sla_breach_item,
+                eff_sla,
+                (),
+                desc_map.get("sla_breach", f"Mark overdue {ot_name} as SLA_BREACHED."),
+            )
+        )
+    if include_cancel:
+        op_specs.append(
+            (
+                "cancel",
+                act_map.get("cancel", "cancel_work_item"),
+                pmod_map.get("cancel", CancelWorkItemParams),
+                _cancel_item,
+                eff_cancel,
+                (),
+                desc_map.get("cancel", f"Cancel {ot_name} by requester or privileged role."),
+            )
+        )
+
+    for _key, act_name, params_cls, ef_handler, act_allowed, act_revert, desc_txt in op_specs:
+        if act_name not in target_spec.edit_functions:
+            target_spec.edit_function(
+                act_name,
+                params_cls,
+                description=desc_txt,
+                touched_object_types=(ot_name,),
+            )(ef_handler)
+        if act_name not in target_spec.actions:
+            target_spec.declare_action(
+                act_name,
+                edit_function=act_name,
+                allowed_roles=act_allowed,
+                revert_roles=act_revert,
+                affects_source=False,
+                description=desc_txt,
+            )
+
+    if update_default_display and item_cls is WorkItem:
+        target_spec.update_display(
+            {
+                "interfaces": {WORK_ITEM_INTERFACE_NAME: "通用角色收件箱工单契约"},
+                "objects": {ot_name: "协同工单"},
+                "actions": {
+                    act_map.get("open", "open_work_item"): "发起协同工单",
+                    act_map.get("claim", "claim_work_item"): "认领协同工单",
+                    act_map.get("complete", "complete_work_item"): "办结协同工单",
+                    act_map.get("reject", "reject_work_item"): "驳回协同工单",
+                    **(
+                        {act_map.get("escalate", "escalate_work_item"): "升级协同工单"}
+                        if include_escalate
+                        else {}
+                    ),
+                    **(
+                        {
+                            act_map.get(
+                                "sla_breach", "mark_work_item_sla_breached"
+                            ): "标记工单超时"
+                        }
+                        if include_sla_breach
+                        else {}
+                    ),
+                    **(
+                        {act_map.get("cancel", "cancel_work_item"): "撤销协同工单"}
+                        if include_cancel
+                        else {}
+                    ),
+                },
+            }
+        )
+
+    return target_spec
 
 
 def register_work_item_interface(
@@ -960,7 +1686,7 @@ class RoleInbox:
             pre_sim = runtime.simulate_action(intent_action, intent_params, actor)
             if not pre_sim.valid and item_id in {str(v) for v in intent_params.values()}:
                 fork_rt = runtime.fork()
-                fork_auto = AutonomyRampController(
+                fork_auto = type(autonomy_controller)(
                     autonomy_controller.policy,
                     escalation_payload_builder=autonomy_controller.escalation_payload_builder,
                     value_extractor=autonomy_controller.value_extractor,
@@ -1410,18 +2136,30 @@ def _build_op_params(
 
 
 __all__ = [
+    "CancelWorkItemParams",
+    "ClaimWorkItemParams",
+    "CompleteWorkItemParams",
+    "DEFAULT_WORK_ITEM_TRANSITIONS",
+    "EscalateWorkItemParams",
+    "MarkWorkItemSlaBreachedParams",
+    "OpenWorkItemParams",
+    "RejectWorkItemParams",
     "WORK_ITEM_INTERFACE",
     "WORK_ITEM_INTERFACE_NAME",
     "WORK_ITEM_OPTIONAL_FIELDS",
     "WORK_ITEM_REQUIRED_FIELDS",
     "RoleInbox",
+    "WorkItem",
     "WorkItemDescriptor",
+    "WorkItemKind",
+    "WorkItemStatus",
     "allowed_work_item_inbox_ops",
     "assert_external_actor_boundary",
     "cascade_settle_escalated_parent",
     "discover_work_item_types",
     "infer_work_item_descriptor",
     "register_work_item_interface",
+    "register_work_item_primitives",
     "trace_work_item_external_origin",
     "validate_action_external_origin",
 ]

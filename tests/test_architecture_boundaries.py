@@ -81,6 +81,7 @@ _ALLOWED_M1_STDLIB_AND_SDK = frozenset(
         "uuid",
         "pydantic",
         "open_ontology.spec",
+        "open_ontology.inbox",
         "open_ontology.blueprint",
         "open_ontology.overlay",
         "examples.business_ontology",
@@ -310,7 +311,8 @@ def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() ->
                         f"纯 M2 模块 {rel} 禁止引入 {mod!r}"
                     )
 
-        # 2c (AST). 内核里唯一允许定义直接 ObjectType 子类的是元自举治理本体与平台自举元本体
+        # 2c (AST). 内核里唯一允许定义直接 ObjectType 子类的是元自举治理本体、平台自举元本体与纯 M2 标准 WorkItem
+        inbox_path = (PKG_ROOT / "inbox.py").resolve()
         if path.resolve() not in meta_ontology_paths:
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef):
@@ -322,6 +324,8 @@ def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() ->
                             if isinstance(base, ast.Attribute)
                             else ""
                         )
+                        if path.resolve() == inbox_path and node.name == "WorkItem":
+                            continue
                         assert base_name != "ObjectType", (
                             f"M2 内核 {rel} 禁止夹带具体 ObjectType 子类 {node.name!r}"
                         )
@@ -345,6 +349,8 @@ def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() ->
         "        continue\n"
         "    seen.add(cls)\n"
         "    stack.extend(cls.__subclasses__())\n"
+        "    if cls.__module__ == 'open_ontology.inbox' and cls.__qualname__ == 'WorkItem':\n"
+        "        continue\n"
         "    if cls.__module__.startswith('open_ontology') and cls.__module__ not in meta_mods:\n"
         "        bad.append((cls.__module__, cls.__qualname__))\n"
         "assert bad == [], f'M2 运行时检测到非法 ObjectType 间接/直接子类：{sorted(bad)}'\n"
@@ -384,6 +390,9 @@ def test_gate3_dynamic_m1_vocabulary_reverse_scan() -> None:
         ont_keys = set((spec.display.get("ontologies") or {}).keys())
         structural_tokens.update(ont_keys)
         ontology_ids.update(ont_keys)
+
+    # M2 内置通用协议接口名（WorkItem）不属于 M1 领域专有词
+    structural_tokens.discard("WorkItem")
 
     assert len(structural_tokens) >= 120
     distinctive_tokens = sorted(

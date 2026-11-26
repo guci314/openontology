@@ -22,13 +22,12 @@ from typing import Any, ClassVar, Literal, Sequence
 
 from pydantic import BaseModel
 
+from open_ontology.inbox import register_work_item_primitives
 from open_ontology.spec import (
     AutoID,
     InvariantError,
     ObjectType,
     OntologySpec,
-    PermissionDeniedError,
-    validate_role_message_routing,
 )
 
 __all__ = [
@@ -327,78 +326,6 @@ class CancelWorkCardParams(BaseModel):
     resolution_note: str = ""
 
 
-def _assert_work_card_assignee_and_sod(
-    ctx: Any,
-    card: WorkCard,
-    *,
-    enforce_sod: bool,
-) -> None:
-    if enforce_sod and ctx.actor.actor_id == card.requester_actor_id:
-        raise InvariantError(
-            f"SoD violation: requester {ctx.actor.actor_id!r} cannot self-resolve WorkCard:{card.card_id}",
-            code="SOD_SELF_APPROVAL_FORBIDDEN",
-        )
-    if card.assignee_role and ctx.actor.role not in (card.assignee_role, "admin"):
-        raise InvariantError(
-            f"WorkCard:{card.card_id} assigned to role {card.assignee_role!r}, "
-            f"cannot be handled by role {ctx.actor.role!r}",
-            code="WORK_CARD_ASSIGNEE_MISMATCH",
-        )
-
-
-def _open_work_card(ctx: Any, params: OpenWorkCardParams) -> None:
-    validate_role_message_routing(
-        ctx.spec,
-        ctx.actor,
-        params.assignee_role,
-        card_kind=params.card_kind,
-    )
-    cid = params.card_id.strip() or f"WC-{uuid.uuid4().hex[:10].upper()}"
-    if ctx.get(WorkCard, cid) is not None:
-        raise InvariantError(f"WorkCard:{cid} already exists", code="WORK_CARD_EXISTS")
-    req_act = params.requested_action.strip()
-    if req_act:
-        for existing in ctx.query(WorkCard):
-            if (
-                existing.status in ("OPEN", "IN_PROGRESS")
-                and existing.card_kind == params.card_kind
-                and existing.target_object_type == params.target_object_type
-                and existing.target_object_id == params.target_object_id
-                and existing.requested_action == params.requested_action
-            ):
-                raise InvariantError(
-                    f"duplicate active WorkCard for {(params.card_kind, params.target_object_type, params.target_object_id, params.requested_action)}: "
-                    f"{existing.card_id} and {cid}",
-                    code="DUPLICATE_ACTIVE_WORK_CARD",
-                )
-    if params.card_kind == "APPROVAL":
-        try:
-            act_def = ctx.spec.get_action(params.requested_action)
-            act_def.params.model_validate_json(params.requested_params_json or "{}")
-        except Exception as exc:
-            raise InvariantError(
-                f"invalid APPROVAL intent for action {params.requested_action!r}: {exc}",
-                code="INVALID_WORK_CARD_INTENT",
-            ) from exc
-    ctx.create(
-        WorkCard(
-            card_id=cid,
-            card_kind=params.card_kind,
-            target_object_type=params.target_object_type,
-            target_object_id=params.target_object_id,
-            requested_action=params.requested_action,
-            requested_params_json=params.requested_params_json or "{}",
-            requester_actor_id=ctx.actor.actor_id,
-            assignee_role=params.assignee_role,
-            assignee_dept=params.assignee_dept,
-            parent_order_id=params.parent_order_id,
-            status="OPEN",
-            sla_due_at=params.sla_due_at,
-            external_ref=params.external_ref,
-        )
-    )
-
-
 _APPROVAL_RESOLVER_ROLES: frozenset[str] = frozenset(
     {
         "steward",
@@ -420,76 +347,13 @@ _APPROVAL_RESOLVER_ROLES: frozenset[str] = frozenset(
 )
 
 
-def _assert_approval_resolver_role(ctx: Any, card: WorkCard) -> None:
-    if card.card_kind == "APPROVAL" and ctx.actor.role not in _APPROVAL_RESOLVER_ROLES:
-        raise PermissionDeniedError(
-            f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} may not resolve "
-            f"APPROVAL WorkCard:{card.card_id}"
-        )
-
-
-def _assert_not_claimed_by_other(ctx: Any, card: WorkCard) -> None:
-    existing_claimed = str(card.claimed_by_actor_id or "").strip()
-    if (
-        existing_claimed
-        and existing_claimed != ctx.actor.actor_id
-        and ctx.actor.role != "admin"
-    ):
-        raise InvariantError(
-            f"WorkCard:{card.card_id} is already claimed by {existing_claimed!r}; "
-            f"actor {ctx.actor.actor_id!r} cannot hijack or settle it",
-            code="WORK_ITEM_ALREADY_CLAIMED",
-        )
-
-
-def _complete_work_card(ctx: Any, params: CompleteWorkCardParams) -> None:
-    card = ctx.require(WorkCard, params.card_id)
-    _assert_approval_resolver_role(ctx, card)
-    _assert_work_card_assignee_and_sod(ctx, card, enforce_sod=True)
-    _assert_not_claimed_by_other(ctx, card)
-    if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
-        raise InvariantError(
-            f"WorkCard:{card.card_id} illegal transition {card.status!r} -> 'COMPLETED'",
-            code="ILLEGAL_DOCUMENT_TRANSITION",
-        )
-    if card.card_kind == "APPROVAL":
-        target_action = ctx.spec.get_action(card.requested_action)
-        if target_action.affects_source:
-            if not params.settled_run_id.strip():
-                raise InvariantError(
-                    f"APPROVAL WorkCard:{card.card_id} for source-backed action "
-                    f"{card.requested_action!r} requires settled_run_id via settle_work_card",
-                    code="SOURCE_APPROVAL_REQUIRES_SETTLED_RUN",
-                )
-        else:
-            if (
-                target_action.allowed_roles
-                and ctx.actor.role not in target_action.allowed_roles
-            ):
-                raise PermissionDeniedError(
-                    f"actor {ctx.actor.actor_id!r} role {ctx.actor.role!r} may not execute "
-                    f"{target_action.name!r}; allowed roles: {list(target_action.allowed_roles)}"
-                )
-            target_params = target_action.params.model_validate_json(
-                card.requested_params_json or "{}"
-            )
-            target_action.handler(ctx, target_params)
-    ctx.modify(
-        card,
-        status="COMPLETED",
-        resolved_by_actor_id=ctx.actor.actor_id,
-        resolution_note=params.resolution_note or card.resolution_note,
-        external_ref=params.external_ref or card.external_ref,
-    )
-
-
 def register_work_card_primitives(
     target_spec: OntologySpec,
     *,
     opener_roles: Sequence[str] | None = None,
     resolver_roles: Sequence[str] | None = None,
 ) -> OntologySpec:
-    """将统一 M1 ``WorkCard``、职责分离/防重复不变量与 6 个同步动作注册到具体领域本体。"""
+    """将统一 M1 ``WorkCard`` 通过纯 M2 ``register_work_item_primitives`` 薄配置挂载到具体领域本体。"""
     default_openers = (
         "ai_agent",
         "sales_rep",
@@ -526,6 +390,11 @@ def register_work_card_primitives(
             or tuple(sorted(declared_roles))
         )
     )
+    eff_approval_resolvers = (
+        _APPROVAL_RESOLVER_ROLES | set(resolver_roles)
+        if resolver_roles is not None
+        else _APPROVAL_RESOLVER_ROLES
+    )
 
     if "process_document_state_transitions" not in target_spec.transition_invariants:
         target_spec.transition_invariant(
@@ -534,235 +403,66 @@ def register_work_card_primitives(
             description="流程作业单据的创建初态、状态跃迁边及删除前置状态必须符合模型状态机声明。",
         )(process_document_state_transitions)
 
-    if "WorkCard" not in target_spec.object_types:
-        target_spec.object_type(WorkCard)
-
-    if "work_card_unique_active_intent" not in target_spec.invariants:
-
-        @target_spec.invariant(
-            "work_card_unique_active_intent",
-            code="DUPLICATE_ACTIVE_WORK_CARD",
-            description="同一目标对象上的同类型同动作在途工单（OPEN/IN_PROGRESS）不得重复开卡。",
-        )
-        def _unique_active_work_card(view: Any) -> bool:
-            seen: dict[tuple[str, str, str, str], str] = {}
-            for card in view.query(WorkCard):
-                if card.status not in ("OPEN", "IN_PROGRESS"):
-                    continue
-                if not str(card.requested_action or "").strip():
-                    continue
-                sig = (
-                    card.card_kind,
-                    card.target_object_type,
-                    card.target_object_id,
-                    card.requested_action,
-                )
-                prev_id = seen.get(sig)
-                if prev_id is not None and prev_id != card.card_id:
-                    raise InvariantError(
-                        f"duplicate active WorkCard for {sig}: {prev_id} and {card.card_id}",
-                        code="DUPLICATE_ACTIVE_WORK_CARD",
-                    )
-                seen[sig] = card.card_id
-            return True
-
-    if "work_card_segregation_of_duties" not in target_spec.invariants:
-
-        @target_spec.invariant(
-            "work_card_segregation_of_duties",
-            code="SOD_SELF_APPROVAL_FORBIDDEN",
-            description="职责分离（SoD）：WorkCard 的申请人（requester_actor_id）与批结人（resolved_by_actor_id）不得为同一身份。",
-        )
-        def _sod_invariant(view: Any) -> bool:
-            for card in view.query(WorkCard):
-                if (
-                    card.status in ("COMPLETED", "REJECTED")
-                    and card.resolved_by_actor_id
-                    and card.resolved_by_actor_id == card.requester_actor_id
-                ):
-                    raise InvariantError(
-                        f"SoD violation on WorkCard:{card.card_id}: "
-                        f"requester_actor_id == resolved_by_actor_id == {card.requester_actor_id!r}",
-                        code="SOD_SELF_APPROVAL_FORBIDDEN",
-                    )
-            return True
-
-    all_card_roles = tuple(dict.fromkeys([*eff_openers, *eff_resolvers]))
-    priv_admin_roles = tuple(r for r in ("admin",) if not declared_roles or r in declared_roles)
-    priv_cancel_roles = tuple(r for r in ("steward", "admin") if not declared_roles or r in declared_roles)
-
-    def _check_assignee(ctx: Any, card: Any) -> None:
-        if card.assignee_role and ctx.actor.role != card.assignee_role and ctx.actor.role not in priv_admin_roles:
-            raise InvariantError(
-                f"actor role {ctx.actor.role!r} does not match WorkCard:{card.card_id} assignee_role={card.assignee_role!r}",
-                code="WORK_CARD_ASSIGNEE_MISMATCH",
-            )
-
-    def _claim_work_card(ctx: Any, params: ClaimWorkCardParams) -> None:
-        card = ctx.require(WorkCard, params.card_id)
-        _check_assignee(ctx, card)
-        _assert_approval_resolver_role(ctx, card)
-        if card.card_kind == "APPROVAL" and ctx.actor.actor_id == card.requester_actor_id:
-            raise InvariantError(
-                f"SoD: requester {ctx.actor.actor_id!r} cannot claim own APPROVAL WorkCard:{card.card_id}",
-                code="SOD_SELF_APPROVAL_FORBIDDEN",
-            )
-        _assert_not_claimed_by_other(ctx, card)
-        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
-            raise InvariantError(
-                f"WorkCard:{card.card_id} status={card.status!r} cannot be claimed",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        if card.status == "SLA_BREACHED" and str(card.requested_action or "").strip():
-            for other in ctx.query(WorkCard):
-                if (
-                    other.card_id != card.card_id
-                    and other.card_kind == card.card_kind
-                    and other.target_object_type == card.target_object_type
-                    and other.target_object_id == card.target_object_id
-                    and other.requested_action == card.requested_action
-                    and other.status in ("OPEN", "IN_PROGRESS")
-                ):
-                    raise InvariantError(
-                        f"reclaiming WorkCard:{card.card_id} conflicts with active WorkCard:{other.card_id}",
-                        code="DUPLICATE_ACTIVE_WORK_CARD",
-                    )
-        ctx.modify(
-            card,
-            status="IN_PROGRESS",
-            claimed_by_actor_id=ctx.actor.actor_id,
-            external_ref=params.external_ref if params.external_ref != "" else card.external_ref,
-        )
-
-    def _reject_work_card(ctx: Any, params: RejectWorkCardParams) -> None:
-        card = ctx.require(WorkCard, params.card_id)
-        _assert_approval_resolver_role(ctx, card)
-        if ctx.actor.actor_id == card.requester_actor_id:
-            raise InvariantError(
-                f"SoD: requester {ctx.actor.actor_id!r} cannot reject own WorkCard:{card.card_id}",
-                code="SOD_SELF_APPROVAL_FORBIDDEN",
-            )
-        _check_assignee(ctx, card)
-        _assert_not_claimed_by_other(ctx, card)
-        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
-            raise InvariantError(
-                f"WorkCard:{card.card_id} status={card.status!r} cannot be rejected",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        ctx.modify(
-            card,
-            status="REJECTED",
-            resolved_by_actor_id=ctx.actor.actor_id,
-            resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
-        )
-
-    def _mark_work_card_sla_breached(ctx: Any, params: MarkWorkCardSlaBreachedParams) -> None:
-        card = ctx.require(WorkCard, params.card_id)
-        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
-            raise InvariantError(
-                f"WorkCard:{card.card_id} status={card.status!r} cannot be marked SLA_BREACHED",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        ctx.modify(
-            card,
-            status="SLA_BREACHED",
-            resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
-        )
-
-    def _cancel_work_card(ctx: Any, params: CancelWorkCardParams) -> None:
-        card = ctx.require(WorkCard, params.card_id)
-        if ctx.actor.actor_id != card.requester_actor_id and ctx.actor.role not in priv_cancel_roles:
-            raise InvariantError(
-                f"actor {ctx.actor.actor_id!r} ({ctx.actor.role!r}) cannot cancel WorkCard:{card.card_id}",
-                code="WORK_CARD_CANCEL_FORBIDDEN",
-            )
-        if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED", "CANCELLED"):
-            raise InvariantError(
-                f"WorkCard:{card.card_id} status={card.status!r} cannot be cancelled",
-                code="ILLEGAL_DOCUMENT_TRANSITION",
-            )
-        ctx.modify(
-            card,
-            status="CANCELLED",
-            resolution_note=params.resolution_note if params.resolution_note != "" else card.resolution_note,
-        )
-
-    internal_card_roles = tuple(
-        r
-        for r in all_card_roles
-        if target_spec.roles.get(r) is None or target_spec.roles[r].kind != "external"
+    register_work_item_primitives(
+        target_spec,
+        item_cls=WorkCard,
+        id_prefix="WC",
+        id_hex_len=10,
+        claimed_status="IN_PROGRESS",
+        enforce_sod_on_all_complete=True,
+        enforce_sod_on_all_reject=True,
+        enforce_unique_active_intent=True,
+        validate_all_requested_actions=False,
+        approval_resolver_roles=eff_approval_resolvers,
+        opener_roles=eff_openers,
+        resolver_roles=eff_resolvers,
+        complete_revert_roles=eff_resolvers,
+        cancel_privileged_roles=("steward", "admin"),
+        action_names={
+            "open": "open_work_card",
+            "claim": "claim_work_card",
+            "complete": "complete_work_card",
+            "reject": "reject_work_card",
+            "sla_breach": "mark_work_card_sla_breached",
+            "cancel": "cancel_work_card",
+        },
+        action_descriptions={
+            "open": "开立 M1 WorkCard（只记录原始意图与参数，绝不缓存 object_diff_json）。",
+            "claim": "认领推进 WorkCard（OPEN/SLA_BREACHED -> IN_PROGRESS）并记录外部回执号。",
+            "complete": "批结 WorkCard；若为 APPROVAL 卡且目标动作纯自有则在 t1 当场重算执行，源系统写动作须经 settle_work_card 提供 settled_run_id。",
+            "reject": "驳回 WorkCard（校验 SoD 后跃迁为 REJECTED）。",
+            "sla_breach": "标记超时未处理 WorkCard 为 SLA_BREACHED。",
+            "cancel": "撤销不再需要的 WorkCard（仅原申请人或 steward/admin 可撤销）。",
+        },
+        param_models={
+            "open": OpenWorkCardParams,
+            "claim": ClaimWorkCardParams,
+            "complete": CompleteWorkCardParams,
+            "reject": RejectWorkCardParams,
+            "sla_breach": MarkWorkCardSlaBreachedParams,
+            "cancel": CancelWorkCardParams,
+        },
+        error_codes={
+            "exists": "WORK_CARD_EXISTS",
+            "invalid_intent": "INVALID_WORK_CARD_INTENT",
+            "duplicate_active": "DUPLICATE_ACTIVE_WORK_CARD",
+            "assignee_mismatch": "WORK_CARD_ASSIGNEE_MISMATCH",
+            "cancel_forbidden": "WORK_CARD_CANCEL_FORBIDDEN",
+        },
+        invariant_names={
+            "unique_active": "work_card_unique_active_intent",
+            "sod": "work_card_segregation_of_duties",
+        },
+        invariant_descriptions={
+            "unique_active": "同一目标对象上的同类型同动作在途工单（OPEN/IN_PROGRESS）不得重复开卡。",
+            "sod": "职责分离（SoD）：WorkCard 的申请人（requester_actor_id）与批结人（resolved_by_actor_id）不得为同一身份。",
+        },
+        bind_work_item_interface=False,
+        include_escalate=False,
+        include_sla_breach=True,
+        include_cancel=True,
+        update_default_display=False,
     )
-
-    work_card_actions: tuple[
-        tuple[str, type[BaseModel], Any, tuple[str, ...], tuple[str, ...], str], ...
-    ] = (
-        (
-            "open_work_card",
-            OpenWorkCardParams,
-            _open_work_card,
-            eff_openers,
-            (),
-            "开立 M1 WorkCard（只记录原始意图与参数，绝不缓存 object_diff_json）。",
-        ),
-        (
-            "complete_work_card",
-            CompleteWorkCardParams,
-            _complete_work_card,
-            eff_resolvers,
-            eff_resolvers,
-            "批结 WorkCard；若为 APPROVAL 卡且目标动作纯自有则在 t1 当场重算执行，源系统写动作须经 settle_work_card 提供 settled_run_id。",
-        ),
-        (
-            "claim_work_card",
-            ClaimWorkCardParams,
-            _claim_work_card,
-            eff_resolvers,
-            (),
-            "认领推进 WorkCard（OPEN/SLA_BREACHED -> IN_PROGRESS）并记录外部回执号。",
-        ),
-        (
-            "reject_work_card",
-            RejectWorkCardParams,
-            _reject_work_card,
-            eff_resolvers,
-            (),
-            "驳回 WorkCard（校验 SoD 后跃迁为 REJECTED）。",
-        ),
-        (
-            "mark_work_card_sla_breached",
-            MarkWorkCardSlaBreachedParams,
-            _mark_work_card_sla_breached,
-            internal_card_roles,
-            (),
-            "标记超时未处理 WorkCard 为 SLA_BREACHED。",
-        ),
-        (
-            "cancel_work_card",
-            CancelWorkCardParams,
-            _cancel_work_card,
-            internal_card_roles,
-            (),
-            "撤销不再需要的 WorkCard（仅原申请人或 steward/admin 可撤销）。",
-        ),
-    )
-
-    for act_name, params_cls, ef_handler, act_allowed, act_revert, desc in work_card_actions:
-        if act_name not in target_spec.edit_functions:
-            target_spec.edit_function(
-                act_name,
-                params_cls,
-                description=desc,
-                touched_object_types=("WorkCard",),
-            )(ef_handler)
-        if act_name not in target_spec.actions:
-            target_spec.declare_action(
-                act_name,
-                edit_function=act_name,
-                allowed_roles=act_allowed,
-                revert_roles=act_revert,
-                affects_source=False,
-                description=desc,
-            )
 
     target_spec.update_display(
         {
@@ -808,12 +508,6 @@ def register_work_card_primitives(
     return target_spec
 
 
-class _WorkCardActorContext:
-    def __init__(self, actor: Any, spec: Any) -> None:
-        self.actor = actor
-        self.spec = spec
-
-
 def settle_work_card(
     rt_handle: Any,
     card_id: str,
@@ -833,8 +527,6 @@ def settle_work_card(
       ``requested_action``（触发完整前置/不变量校验与 ``SourceBridge``），最后提交
       ``complete_work_card`` 记录 ``settled_run_id`` 并合卡。
     """
-    import uuid
-
     card = rt_handle.get_object(WorkCard, card_id, approver)
     if "COMPLETED" not in _WORK_CARD_TRANSITIONS.get(card.status, ()):
         raise InvariantError(
@@ -849,11 +541,17 @@ def settle_work_card(
             code="WORK_CARD_RESOLVER_FORBIDDEN",
         )
 
-    _assert_work_card_assignee_and_sod(
-        _WorkCardActorContext(approver, rt_handle.spec),
-        card,
-        enforce_sod=True,
-    )
+    if approver.actor_id == card.requester_actor_id:
+        raise InvariantError(
+            f"SoD violation: requester {approver.actor_id!r} cannot self-resolve WorkCard:{card.card_id}",
+            code="SOD_SELF_APPROVAL_FORBIDDEN",
+        )
+    if card.assignee_role and approver.role not in (card.assignee_role, "admin"):
+        raise InvariantError(
+            f"WorkCard:{card.card_id} assigned to role {card.assignee_role!r}, "
+            f"cannot be handled by role {approver.role!r}",
+            code="WORK_CARD_ASSIGNEE_MISMATCH",
+        )
 
     comp_rid = complete_run_id or f"WC-COMP-{uuid.uuid4().hex[:12]}"
     if card.card_kind == "APPROVAL":
