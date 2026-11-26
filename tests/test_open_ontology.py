@@ -1550,6 +1550,8 @@ def test_pure_business_ontology_has_no_it_outbox_or_lineage_concepts(demo):
         "edit_function",
         "allowed_roles",
         "revert_roles",
+        "allow_external_origin",
+        "allowed_external_roles",
         "affects_source",
         "visibility",
         "description",

@@ -146,6 +146,7 @@ spec.declare_action(
     "win_crm_deal",
     edit_function="win_crm_deal",
     allowed_roles=("sales_rep", "sales_manager", "finance_director", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_customer",),
 )
 
 
@@ -166,6 +167,7 @@ spec.declare_action(
     "lose_crm_deal",
     edit_function="lose_crm_deal",
     allowed_roles=("sales_rep", "sales_manager", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_customer",),
 )
 
 
@@ -189,6 +191,7 @@ spec.declare_action(
     "resolve_crm_ticket",
     edit_function="resolve_crm_ticket",
     allowed_roles=("support_agent", "ops", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_customer",),
 )
 
 

@@ -355,6 +355,7 @@ spec.declare_action(
     "assign_employee_position",
     edit_function="assign_employee_position",
     allowed_roles=("hr_admin", "hr_director", "steward", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -439,6 +440,7 @@ spec.declare_action(
         "ai_agent",
         "admin",
     ),
+    allow_external_origin=False,
 )
 
 
@@ -494,6 +496,7 @@ spec.declare_action(
     "reparent_department",
     edit_function="reparent_department",
     allowed_roles=("hr_admin", "hr_director", "steward", "admin"),
+    allow_external_origin=False,
     description="变更部门上级归属节点；强制校验 DAG 防环（禁指向自身或任何后代）及同主体隔离。",
 )
 
@@ -540,6 +543,7 @@ spec.declare_action(
     "offboard_employee",
     edit_function="offboard_employee",
     allowed_roles=("hr_admin", "hr_director", "steward", "admin"),
+    allow_external_origin=False,
     description="办理员工离职并在同一原子事务内自动吊销其作为授权人与被授权人的全部 active AuthorityMandate。",
 )
 

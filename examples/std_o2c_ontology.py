@@ -184,6 +184,7 @@ spec.declare_action(
     "confirm_o2c_order",
     edit_function="confirm_o2c_order",
     allowed_roles=("sales_rep", "sales_manager", "ops", "finance_director", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_customer",),
 )
 
 
@@ -208,6 +209,7 @@ spec.declare_action(
     "complete_o2c_delivery",
     edit_function="complete_o2c_delivery",
     allowed_roles=("warehouse", "ops", "finance_director", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_customer",),
 )
 
 
@@ -232,6 +234,7 @@ spec.declare_action(
     "post_o2c_invoice",
     edit_function="post_o2c_invoice",
     allowed_roles=("finance", "finance_director", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -260,6 +263,7 @@ spec.declare_action(
     "record_o2c_payment",
     edit_function="record_o2c_payment",
     allowed_roles=("finance", "finance_director", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_customer",),
 )
 
 

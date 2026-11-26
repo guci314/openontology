@@ -27,6 +27,7 @@ from .spec import (
     ObjectNotFoundError,
     ObjectType,
     OntologySpec,
+    OpenOntologyError,
     PermissionDeniedError,
     validate_role_message_routing,
 )
@@ -442,6 +443,172 @@ def resolve_work_item_card_kind(
     return choices[0] if choices else fallback
 
 
+def _load_normalized_work_item(
+    runtime: OntologyRuntime,
+    desc: WorkItemDescriptor,
+    item_id: str,
+) -> dict[str, Any] | None:
+    clean_id = str(item_id or "").strip()
+    if not clean_id:
+        return None
+    loaded = runtime.load_object(desc.object_type, clean_id)
+    if loaded is None:
+        return None
+    cls = runtime.spec.get_object_type(desc.object_type)
+    try:
+        obj = cls.model_validate(loaded.data)
+        return _normalize_work_item(obj, desc)
+    except Exception:
+        data = dict(loaded.data or {})
+        return {
+            "item_id": clean_id,
+            "object_type": desc.object_type,
+            "card_kind": str(data.get(desc.kind_field) or "EXECUTION").strip() or "EXECUTION",
+            "status": str(data.get(desc.status_field) or "").strip(),
+            "assignee_role": str(data.get(desc.assignee_role_field) or "").strip(),
+            "requester_actor_id": str(data.get(desc.requester_field) or "").strip(),
+            "intent_action": str(data.get(desc.intent_action_field) or "").strip(),
+            "intent_params": _parse_intent_params(data.get(desc.intent_params_field)),
+            "parent_order_id": str(data.get(desc.parent_id_field) or "").strip(),
+            "properties": data,
+        }
+
+
+def _resolve_work_item_sender_role(
+    runtime: OntologyRuntime,
+    item: Mapping[str, Any],
+    desc: WorkItemDescriptor,
+) -> str:
+    params = dict(item.get("intent_params") or {})
+    direct = str(params.get("sender_role") or "").strip()
+    if direct and direct in runtime.spec.roles:
+        return direct
+
+    item_id = str(item.get("item_id") or "").strip()
+    req_id = str(item.get("requester_actor_id") or "").strip()
+    committed_runs = runtime.list_action_runs("COMMITTED")
+
+    if item_id:
+        for run in reversed(committed_runs):
+            if desc.create_op and str(run.get("action") or "") != desc.create_op:
+                continue
+            diff = run.get("object_diff")
+            if not isinstance(diff, Mapping):
+                continue
+            for ch in diff.get("object_changes") or ():
+                if (
+                    isinstance(ch, Mapping)
+                    and ch.get("kind") == "create"
+                    and ch.get("object_type") == desc.object_type
+                    and str(ch.get("object_id") or "").strip() == item_id
+                ):
+                    rname = str(run.get("actor_role") or "").strip()
+                    if rname and rname in runtime.spec.roles:
+                        return rname
+
+    if req_id:
+        for run in reversed(committed_runs):
+            if str(run.get("actor_id") or "").strip() == req_id:
+                rname = str(run.get("actor_role") or "").strip()
+                if rname and rname in runtime.spec.roles:
+                    return rname
+        for rname in runtime.spec.roles:
+            if req_id == rname or req_id.endswith(f"-{rname}") or req_id.startswith(f"{rname}-"):
+                return rname
+    return ""
+
+
+def trace_work_item_external_origin(
+    runtime: OntologyRuntime,
+    item_or_id: Mapping[str, Any] | str,
+    desc: WorkItemDescriptor | None = None,
+) -> str:
+    """Walk ``parent_order_id`` to the root ``WorkItem`` and return its external role if external."""
+    eff_desc = desc
+    if eff_desc is None:
+        ot_hint = (
+            str(item_or_id.get("object_type") or "").strip()
+            if isinstance(item_or_id, Mapping)
+            else None
+        )
+        eff_desc = infer_work_item_descriptor(runtime.spec, object_type=ot_hint or None)
+    if eff_desc is None:
+        return ""
+
+    if isinstance(item_or_id, str):
+        cur_item = _load_normalized_work_item(runtime, eff_desc, item_or_id)
+    elif isinstance(item_or_id, Mapping):
+        if "intent_params" in item_or_id and "item_id" in item_or_id:
+            cur_item = dict(item_or_id)
+        else:
+            raw_id = str(
+                item_or_id.get(eff_desc.id_field) or item_or_id.get("item_id") or ""
+            ).strip()
+            cur_item = (
+                _load_normalized_work_item(runtime, eff_desc, raw_id)
+                if raw_id
+                else dict(item_or_id)
+            )
+    else:
+        return ""
+
+    if cur_item is None:
+        return ""
+
+    visited: set[str] = set()
+    while True:
+        cid = str(cur_item.get("item_id") or "").strip()
+        if cid:
+            if cid in visited:
+                break
+            visited.add(cid)
+        pid = str(cur_item.get("parent_order_id") or "").strip()
+        if not pid or pid in visited:
+            break
+        parent_item = _load_normalized_work_item(runtime, eff_desc, pid)
+        if parent_item is None:
+            break
+        cur_item = parent_item
+
+    root_role = _resolve_work_item_sender_role(runtime, cur_item, eff_desc)
+    role_def = runtime.spec.roles.get(root_role)
+    if role_def is not None and role_def.kind == "external":
+        return root_role
+    return ""
+
+
+def validate_action_external_origin(
+    spec: OntologySpec,
+    action_name: str,
+    external_origin_role: str,
+) -> None:
+    """Enforce ``allow_external_origin`` and ``allowed_external_roles`` on an action."""
+    ext_role = str(external_origin_role or "").strip()
+    if not ext_role:
+        return
+    role_def = spec.roles.get(ext_role)
+    if role_def is None or role_def.kind != "external":
+        return
+    clean_action = str(action_name or "").strip()
+    if not clean_action or clean_action in allowed_work_item_inbox_ops(spec):
+        return
+    act_def = spec.actions.get(clean_action)
+    if act_def is None:
+        return
+    if not act_def.allow_external_origin:
+        raise InvariantError(
+            f"action {clean_action!r} declares allow_external_origin=False and cannot be "
+            f"originated by external role {ext_role!r}",
+            code="EXTERNAL_ORIGIN_ACTION_FORBIDDEN",
+        )
+    if act_def.allowed_external_roles and ext_role not in act_def.allowed_external_roles:
+        raise InvariantError(
+            f"action {clean_action!r} restricts external origin to "
+            f"{list(act_def.allowed_external_roles)}, rejecting external role {ext_role!r}",
+            code="EXTERNAL_ORIGIN_ROLE_MISMATCH",
+        )
+
+
 def _resolve_message_card_kind(spec: OntologySpec, create_op: str) -> str:
     return resolve_work_item_card_kind(spec, create_op, is_message=True)
 
@@ -454,9 +621,11 @@ class RoleInbox:
         spec: OntologySpec,
         sender_actor: Actor,
         assignee_role: str,
+        *,
+        card_kind: str = "",
     ) -> None:
-        """Validate external <-> internal front-desk window routing constraints."""
-        validate_role_message_routing(spec, sender_actor, assignee_role)
+        """Validate external <-> internal front-desk window and internal delegation routing."""
+        validate_role_message_routing(spec, sender_actor, assignee_role, card_kind=card_kind)
 
     @staticmethod
     def send_message(
@@ -479,13 +648,25 @@ class RoleInbox:
         if desc is None or not desc.create_op:
             raise ObjectNotFoundError("no creatable WorkItem type registered on runtime spec")
         assert_external_actor_boundary(runtime.spec, sender_actor, desc.create_op)
-        RoleInbox.validate_message_routing(runtime.spec, sender_actor, assignee_role)
 
         clean_msg = str(message or "").strip()
         clean_title = str(title or "").strip() or (clean_msg[:48] if clean_msg else f"协同消息 -> {assignee_role}")
         clean_req_action = str(requested_action or "").strip()
         create_def = runtime.spec.get_action(desc.create_op)
         fields = set(create_def.params.model_fields.keys())
+        eff_card_kind = resolve_work_item_card_kind(
+            runtime.spec,
+            desc.create_op,
+            is_message=(not clean_req_action),
+        )
+        if extra_fields and desc.kind_field in extra_fields:
+            eff_card_kind = str(extra_fields[desc.kind_field] or eff_card_kind)
+        RoleInbox.validate_message_routing(
+            runtime.spec,
+            sender_actor,
+            assignee_role,
+            card_kind=eff_card_kind,
+        )
 
         payload_obj: dict[str, Any] = dict(requested_params or {})
         if clean_msg and not clean_req_action and "message" not in payload_obj:
@@ -500,11 +681,7 @@ class RoleInbox:
             desc.intent_params_field: json.dumps(payload_obj, ensure_ascii=False),
         }
         if desc.kind_field in fields:
-            params[desc.kind_field] = resolve_work_item_card_kind(
-                runtime.spec,
-                desc.create_op,
-                is_message=(not clean_req_action),
-            )
+            params[desc.kind_field] = eff_card_kind
         if "title" in fields:
             params["title"] = clean_title
         if desc.target_type_field in fields and target_object_type:
@@ -749,6 +926,10 @@ class RoleInbox:
 
         # Accept / Approve / Complete
         target_act = runtime.spec.actions.get(intent_action) if intent_action else None
+        if target_act is not None:
+            ext_origin = trace_work_item_external_origin(runtime, norm, desc=desc)
+            if ext_origin:
+                validate_action_external_origin(runtime.spec, intent_action, ext_origin)
 
         # Autonomous / worker execution path (non-APPROVAL items governed by AutonomyRampController)
         if (
@@ -1225,4 +1406,6 @@ __all__ = [
     "discover_work_item_types",
     "infer_work_item_descriptor",
     "register_work_item_interface",
+    "trace_work_item_external_origin",
+    "validate_action_external_origin",
 ]

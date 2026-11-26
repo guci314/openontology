@@ -37,6 +37,7 @@ except ImportError:
 __all__ = [
     "STD_EXTERNAL_ROLE_TARGETS",
     "STD_ROLES",
+    "STD_ROLE_DELEGATE_TARGETS",
     "STD_WINDOW_ROLES",
     "STD_WORK_CARD_OPENERS",
     "STD_WORK_CARD_RESOLVERS",
@@ -93,6 +94,13 @@ STD_WINDOW_ROLES: frozenset[str] = frozenset(
 STD_EXTERNAL_ROLE_TARGETS: dict[str, tuple[str, ...]] = {
     "external_customer": ("sales_rep", "support_agent"),
     "external_supplier": ("buyer", "warehouse"),
+}
+
+STD_ROLE_DELEGATE_TARGETS: dict[str, tuple[str, ...]] = {
+    "sales_rep": ("sales_manager", "warehouse", "ops", "finance_director"),
+    "support_agent": ("sales_rep", "ops", "steward"),
+    "buyer": ("procurement_manager", "warehouse", "ops", "finance_director"),
+    "warehouse": ("ops", "buyer", "sales_rep", "procurement_manager"),
 }
 
 STD_WORK_CARD_OPENERS: tuple[str, ...] = (
@@ -162,6 +170,7 @@ for _role_name, _role_desc in STD_ROLES:
         kind="external" if _role_name in STD_EXTERNAL_ROLE_TARGETS else "internal",
         accepts_external=(_role_name in STD_WINDOW_ROLES),
         allowed_target_roles=STD_EXTERNAL_ROLE_TARGETS.get(_role_name, ()),
+        allowed_delegate_roles=STD_ROLE_DELEGATE_TARGETS.get(_role_name, ()),
     )
 
 

@@ -412,6 +412,7 @@ spec.declare_action(
     "post_journal_entry",
     edit_function="post_journal_entry",
     allowed_roles=("finance", "chief_accountant", "finance_director", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
     description="复式总账凭证过账：校验正金额、借贷异目、同主体、科目激活、期间开放及大额手工调账 WorkCard 审批门禁。",
 )
 
@@ -489,6 +490,7 @@ spec.declare_action(
     "reverse_journal_entry",
     edit_function="reverse_journal_entry",
     allowed_roles=("chief_accountant", "finance_director", "finance", "steward", "admin"),
+    allow_external_origin=False,
     description="对已过账凭证执行借贷互换红字冲正（禁直接删改已过账凭证、禁重复冲正、禁跨关账期间冲正）。",
 )
 
@@ -510,6 +512,7 @@ spec.declare_action(
     "start_fiscal_period_closing",
     edit_function="start_fiscal_period_closing",
     allowed_roles=("chief_accountant", "finance_director", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -560,6 +563,7 @@ spec.declare_action(
     "close_fiscal_period",
     edit_function="close_fiscal_period",
     allowed_roles=("chief_accountant", "finance_director", "admin"),
+    allow_external_origin=False,
     description="关账前强制复核全实体试算平衡并落库不可变试算快照，将期间闭环为 closed。",
 )
 

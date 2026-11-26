@@ -539,6 +539,7 @@ class RoleDef(BaseModel):
     kind: Literal["internal", "external"] = "internal"
     accepts_external: bool = False
     allowed_target_roles: tuple[str, ...] = ()
+    allowed_delegate_roles: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_boundary_flags(self) -> "RoleDef":
@@ -547,8 +548,18 @@ class RoleDef(BaseModel):
         )
         if clean_targets != self.allowed_target_roles:
             object.__setattr__(self, "allowed_target_roles", clean_targets)
+        clean_delegates = tuple(
+            dict.fromkeys(str(r).strip() for r in self.allowed_delegate_roles if str(r).strip())
+        )
+        if clean_delegates != self.allowed_delegate_roles:
+            object.__setattr__(self, "allowed_delegate_roles", clean_delegates)
         if self.kind == "external" and self.accepts_external:
             raise ValueError(f"external role {self.name!r} cannot set accepts_external=True")
+        if self.kind == "external" and clean_delegates:
+            raise ValueError(
+                f"external role {self.name!r} cannot specify allowed_delegate_roles; "
+                "only internal roles declare allowed_delegate_roles"
+            )
         if self.kind == "internal" and clean_targets:
             raise ValueError(
                 f"internal role {self.name!r} cannot specify allowed_target_roles; "
@@ -616,6 +627,8 @@ class ActionDef(BaseModel):
     edit_function: str | None = None
     allowed_roles: tuple[str, ...] = ()
     revert_roles: tuple[str, ...] = ()
+    allow_external_origin: bool = True
+    allowed_external_roles: tuple[str, ...] = ()
     affects_source: bool = True
     visibility: Literal["public", "private"] = "public"
     description: str = ""
@@ -629,6 +642,16 @@ class ActionDef(BaseModel):
             raise ValueError(
                 f"ActionDef {self.name!r} with implementation_kind='edit_function' "
                 "requires a non-empty edit_function name"
+            )
+        clean_ext = tuple(
+            dict.fromkeys(str(r).strip() for r in self.allowed_external_roles if str(r).strip())
+        )
+        if clean_ext != self.allowed_external_roles:
+            object.__setattr__(self, "allowed_external_roles", clean_ext)
+        if not self.allow_external_origin and clean_ext:
+            raise ValueError(
+                f"ActionDef {self.name!r} cannot specify allowed_external_roles "
+                "when allow_external_origin=False"
             )
         return self
 
@@ -777,8 +800,18 @@ def _merge_role_defs(
         raise ValueError(f"conflicting role {existing.name!r} when extending OntologySpec")
     if (
         strict_conflict
-        and (existing.kind, existing.accepts_external, existing.allowed_target_roles)
-        == (incoming.kind, incoming.accepts_external, incoming.allowed_target_roles)
+        and (
+            existing.kind,
+            existing.accepts_external,
+            existing.allowed_target_roles,
+            existing.allowed_delegate_roles,
+        )
+        == (
+            incoming.kind,
+            incoming.accepts_external,
+            incoming.allowed_target_roles,
+            incoming.allowed_delegate_roles,
+        )
         and existing.description != incoming.description
     ):
         raise ValueError(f"conflicting role {existing.name!r} when extending OntologySpec")
@@ -795,6 +828,13 @@ def _merge_role_defs(
     merged_targets = tuple(
         dict.fromkeys([*existing.allowed_target_roles, *incoming.allowed_target_roles])
     )
+    merged_delegates = (
+        tuple(
+            dict.fromkeys([*existing.allowed_delegate_roles, *incoming.allowed_delegate_roles])
+        )
+        if merged_kind == "internal"
+        else ()
+    )
     merged_desc = incoming.description or existing.description
     return RoleDef(
         name=existing.name,
@@ -802,6 +842,7 @@ def _merge_role_defs(
         kind=merged_kind,
         accepts_external=merged_accepts,
         allowed_target_roles=merged_targets,
+        allowed_delegate_roles=merged_delegates,
     )
 
 
@@ -1132,6 +1173,7 @@ class OntologySpec:
         kind: Literal["internal", "external"] = "internal",
         accepts_external: bool = False,
         allowed_target_roles: Sequence[str] = (),
+        allowed_delegate_roles: Sequence[str] = (),
     ) -> RoleDef:
         """Declare a model role on this ontology spec."""
         return self.add_role(
@@ -1141,6 +1183,7 @@ class OntologySpec:
                 kind=kind,
                 accepts_external=accepts_external,
                 allowed_target_roles=tuple(allowed_target_roles),
+                allowed_delegate_roles=tuple(allowed_delegate_roles),
             )
         )
 
@@ -1157,9 +1200,15 @@ class OntologySpec:
         self.roles[role.name] = role
         return role
 
-    def validate_message_routing(self, sender_actor: Actor, assignee_role: str) -> None:
+    def validate_message_routing(
+        self,
+        sender_actor: Actor,
+        assignee_role: str,
+        *,
+        card_kind: str = "",
+    ) -> None:
         """Enforce M2 internal/external Role boundary membrane for message delivery."""
-        validate_role_message_routing(self, sender_actor, assignee_role)
+        validate_role_message_routing(self, sender_actor, assignee_role, card_kind=card_kind)
 
     def get_role(self, role: str | RoleDef) -> RoleDef:
         name = role.name if isinstance(role, RoleDef) else str(role)
@@ -1397,6 +1446,8 @@ class OntologySpec:
         edit_function: str,
         allowed_roles: Sequence[str] = (),
         revert_roles: Sequence[str] = (),
+        allow_external_origin: bool = True,
+        allowed_external_roles: Sequence[str] = (),
         description: str = "",
         affects_source: bool = True,
         visibility: Literal["public", "private"] = "public",
@@ -1428,6 +1479,18 @@ class OntologySpec:
             eff_params = params
         self._validate_roles(allowed_roles, context=f"action {clean!r} allowed_roles")
         self._validate_roles(revert_roles, context=f"action {clean!r} revert_roles")
+        if allowed_external_roles:
+            self._validate_roles(
+                allowed_external_roles,
+                context=f"action {clean!r} allowed_external_roles",
+            )
+            if self.roles:
+                for ext_r in allowed_external_roles:
+                    if self.roles[ext_r].kind != "external":
+                        raise ValueError(
+                            f"action {clean!r} allowed_external_roles entry {ext_r!r} "
+                            "must reference a role with kind='external'"
+                        )
         eff_touched = tuple(dict.fromkeys(tuple(touched_object_types) or ef.touched_object_types))
         eff_desc = description or ef.description
         action_def = ActionDef(
@@ -1438,6 +1501,8 @@ class OntologySpec:
             edit_function=ef.name,
             allowed_roles=tuple(allowed_roles),
             revert_roles=tuple(revert_roles),
+            allow_external_origin=bool(allow_external_origin),
+            allowed_external_roles=tuple(allowed_external_roles),
             affects_source=affects_source,
             visibility=visibility,
             description=eff_desc,
@@ -1477,8 +1542,10 @@ def validate_role_message_routing(
     spec: OntologySpec,
     sender_actor: Actor,
     assignee_role: str,
+    *,
+    card_kind: str = "",
 ) -> None:
-    """Enforce the front-desk window firewall between external and internal roles."""
+    """Enforce the front-desk window firewall and internal delegation topology."""
     sender_role = str(getattr(sender_actor, "role", "") or "").strip()
     target_role = str(assignee_role or "").strip()
     sender_def = spec.roles.get(sender_role)
@@ -1502,6 +1569,30 @@ def validate_role_message_routing(
             f"unknown target assignee_role {target_role!r}",
             code="EXTERNAL_TARGET_ROLE_FORBIDDEN",
         )
+    clean_kind = str(card_kind or "").strip().upper()
+    if (
+        sender_def is not None
+        and sender_def.kind == "internal"
+        and sender_def.allowed_delegate_roles
+        and target_def is not None
+        and target_def.kind == "internal"
+        and target_role != sender_role
+        and clean_kind != "APPROVAL"
+    ):
+        if spec.roles:
+            unknown_delegates = [
+                r for r in sender_def.allowed_delegate_roles if r not in spec.roles
+            ]
+            if unknown_delegates:
+                raise UnknownRoleError(
+                    f"role {sender_role!r} allowed_delegate_roles references unknown roles {unknown_delegates}"
+                )
+        if target_role not in sender_def.allowed_delegate_roles:
+            raise InvariantError(
+                f"internal role {sender_role!r} cannot delegate WorkItem to internal role {target_role!r}; "
+                f"allowed_delegate_roles={list(sender_def.allowed_delegate_roles)}",
+                code="DELEGATION_TARGET_ROLE_FORBIDDEN",
+            )
 
 
 def _validate_params(params: Any, name: str) -> None:

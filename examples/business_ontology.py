@@ -347,7 +347,12 @@ def _assert_work_card_assignee_and_sod(
 
 
 def _open_work_card(ctx: Any, params: OpenWorkCardParams) -> None:
-    validate_role_message_routing(ctx.spec, ctx.actor, params.assignee_role)
+    validate_role_message_routing(
+        ctx.spec,
+        ctx.actor,
+        params.assignee_role,
+        card_kind=params.card_kind,
+    )
     cid = params.card_id.strip() or f"WC-{uuid.uuid4().hex[:10].upper()}"
     if ctx.get(WorkCard, cid) is not None:
         raise InvariantError(f"WorkCard:{cid} already exists", code="WORK_CARD_EXISTS")

@@ -88,6 +88,8 @@ class ActionBlueprint(BaseModel):
     edit_function: str | None = None
     allowed_roles: list[str] = Field(default_factory=list)
     revert_roles: list[str] = Field(default_factory=list)
+    allow_external_origin: bool = True
+    allowed_external_roles: list[str] = Field(default_factory=list)
     affects_source: bool = True
     touched_object_types: list[str] = Field(default_factory=list)
     params: list[FieldSpec] = Field(default_factory=list)
@@ -121,6 +123,7 @@ class RoleBlueprint(BaseModel):
     kind: Literal["internal", "external"] = "internal"
     accepts_external: bool = False
     allowed_target_roles: list[str] = Field(default_factory=list)
+    allowed_delegate_roles: list[str] = Field(default_factory=list)
     display_label: str = ""
 
 
@@ -294,6 +297,8 @@ def export_spec_blueprint(
             edit_function=act.edit_function,
             allowed_roles=list(act.allowed_roles),
             revert_roles=list(act.revert_roles),
+            allow_external_origin=bool(act.allow_external_origin),
+            allowed_external_roles=list(act.allowed_external_roles),
             affects_source=bool(act.affects_source),
             touched_object_types=list(act.touched_object_types),
             params=_extract_model_params(act.params),
@@ -344,6 +349,7 @@ def export_spec_blueprint(
             kind=rdef.kind,
             accepts_external=bool(rdef.accepts_external),
             allowed_target_roles=list(rdef.allowed_target_roles),
+            allowed_delegate_roles=list(rdef.allowed_delegate_roles),
             display_label=str(role_labels.get(rname) or rname),
         )
         for rname, rdef in sorted(spec.roles.items(), key=lambda kv: kv[0])

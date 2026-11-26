@@ -55,6 +55,7 @@ try:
     from .std_core_ontology import (
         STD_EXTERNAL_ROLE_TARGETS,
         STD_ROLES,
+        STD_ROLE_DELEGATE_TARGETS,
         STD_WINDOW_ROLES,
         build_std_core_blueprint,
         spec as std_core_spec,
@@ -69,6 +70,7 @@ except ImportError:  # pragma: no cover - script execution fallback
     from examples.std_core_ontology import (
         STD_EXTERNAL_ROLE_TARGETS,
         STD_ROLES,
+        STD_ROLE_DELEGATE_TARGETS,
         STD_WINDOW_ROLES,
         build_std_core_blueprint,
         spec as std_core_spec,
@@ -229,6 +231,7 @@ def build_enterprise_standard_spec(
                 kind="external" if role_name in STD_EXTERNAL_ROLE_TARGETS else "internal",
                 accepts_external=(role_name in STD_WINDOW_ROLES),
                 allowed_target_roles=STD_EXTERNAL_ROLE_TARGETS.get(role_name, ()),
+                allowed_delegate_roles=STD_ROLE_DELEGATE_TARGETS.get(role_name, ()),
             )
     unified.update_display(
         {

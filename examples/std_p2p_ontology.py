@@ -217,6 +217,7 @@ spec.declare_action(
     "confirm_p2p_order",
     edit_function="confirm_p2p_order",
     allowed_roles=("buyer", "procurement_manager", "ops", "finance_director", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_supplier",),
 )
 
 
@@ -251,6 +252,7 @@ spec.declare_action(
     "record_p2p_receipt",
     edit_function="record_p2p_receipt",
     allowed_roles=("warehouse", "buyer", "procurement_manager", "ops", "finance_director", "steward", "ai_agent", "admin"),
+    allowed_external_roles=("external_supplier",),
 )
 
 
@@ -279,6 +281,7 @@ spec.declare_action(
     "post_p2p_bill",
     edit_function="post_p2p_bill",
     allowed_roles=("finance", "finance_director", "procurement_manager", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -313,6 +316,7 @@ spec.declare_action(
     "resolve_p2p_dispute",
     edit_function="resolve_p2p_dispute",
     allowed_roles=("procurement_manager", "finance_director", "steward", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -336,6 +340,7 @@ spec.declare_action(
     "reconcile_p2p_bill",
     edit_function="reconcile_p2p_bill",
     allowed_roles=("buyer", "procurement_manager", "finance", "finance_director", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -364,6 +369,7 @@ spec.declare_action(
     "record_p2p_payment",
     edit_function="record_p2p_payment",
     allowed_roles=("finance", "finance_director", "steward", "admin"),
+    allow_external_origin=False,
 )
 
 

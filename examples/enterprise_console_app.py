@@ -192,7 +192,13 @@ def apply_huashi_mfg_overlay(base_spec: OntologySpec) -> OntologySpec:
         allowed_roles=("sales_manager", "finance_director", "admin"),
         affects_source=False,
     )
-    return ov.build()
+    built_spec = ov.build()
+    for _internal_ov_act in ("annotate_order_risk_note", "upgrade_account_vip_tier"):
+        if _internal_ov_act in built_spec.actions:
+            built_spec.actions[_internal_ov_act] = built_spec.actions[_internal_ov_act].model_copy(
+                update={"allow_external_origin": False}
+            )
+    return built_spec
 
 
 HUASHI_MFG_OVERLAY = apply_huashi_mfg_overlay
@@ -561,6 +567,14 @@ def _enterprise_escalation_builder(**ctx: Any) -> dict[str, Any]:
         target_type, target_id = "WorkOrder", str(params["work_order_id"])
     elif "deal_id" in params:
         target_type, target_id = "CrmDeal", str(params["deal_id"])
+    elif "employee_id" in params:
+        target_type, target_id = "Employee", str(params["employee_id"])
+    elif "department_id" in params:
+        target_type, target_id = "Department", str(params["department_id"])
+    elif "mandate_id" in params:
+        target_type, target_id = "AuthorityMandate", str(params["mandate_id"])
+    elif "period_id" in params:
+        target_type, target_id = "FiscalPeriod", str(params["period_id"])
     elif not target_id:
         for val in params.values():
             if isinstance(val, str) and val.strip():
@@ -1698,7 +1712,8 @@ def build_standalone_enterprise_console(
     autonomy.execute(rt, cfo_actor, "PRE-SHD-01", "post_journal_entry", {"entry_id": "JE-MAINT-20K"})
     autonomy.execute(rt, fin_actor, "PRE-SHD-02", "post_o2c_invoice", {"invoice_id": "INV-301"})
 
-    # Default operational policy: AUTO_UNDER_CEILING (auto up to ¥300,000, escalate above or switchable in /admin)
+    # Default operational policy: AUTO_UNDER_CEILING (auto up to ¥300,000, escalate above or switchable in /admin),
+    # while high-impact structural/closing zero-dollar mutations ALWAYS force COPILOT_ESCALATE SoD signoff!
     autonomy.policy = AutonomyPolicy(
         default_mode="AUTO_UNDER_CEILING",
         default_escalation_action="open_work_card",
@@ -1708,6 +1723,42 @@ def build_standalone_enterprise_console(
                 action="*",
                 mode="AUTO_UNDER_CEILING",
                 max_value=300_000.0,
+                escalation_action="open_work_card",
+                escalation_assignee_role="finance_director",
+            ),
+            ActionAutonomyRule(
+                action="offboard_employee",
+                mode="COPILOT_ESCALATE",
+                escalation_action="open_work_card",
+                escalation_assignee_role="hr_director",
+            ),
+            ActionAutonomyRule(
+                action="reparent_department",
+                mode="COPILOT_ESCALATE",
+                escalation_action="open_work_card",
+                escalation_assignee_role="hr_director",
+            ),
+            ActionAutonomyRule(
+                action="grant_authority_mandate",
+                mode="COPILOT_ESCALATE",
+                escalation_action="open_work_card",
+                escalation_assignee_role="hr_director",
+            ),
+            ActionAutonomyRule(
+                action="start_fiscal_period_closing",
+                mode="COPILOT_ESCALATE",
+                escalation_action="open_work_card",
+                escalation_assignee_role="finance_director",
+            ),
+            ActionAutonomyRule(
+                action="close_fiscal_period",
+                mode="COPILOT_ESCALATE",
+                escalation_action="open_work_card",
+                escalation_assignee_role="finance_director",
+            ),
+            ActionAutonomyRule(
+                action="reverse_journal_entry",
+                mode="COPILOT_ESCALATE",
                 escalation_action="open_work_card",
                 escalation_assignee_role="finance_director",
             ),
@@ -2048,18 +2099,21 @@ def build_starship_console(
         "舰队指挥官：负责对外联络接单、下达航行指令与超限审批核准",
         kind="internal",
         accepts_external=True,
+        allowed_delegate_roles=("navigator", "chief_engineer"),
     )
     blind_spec.role(
         "navigator",
         "星舰领航员：负责接单执行星域跃迁与协同请求",
         kind="internal",
         accepts_external=False,
+        allowed_delegate_roles=("chief_engineer", "commander"),
     )
     blind_spec.role(
         "chief_engineer",
         "星舰轮机长：负责补给站充能与曲速核心散热",
         kind="internal",
         accepts_external=False,
+        allowed_delegate_roles=("commander", "navigator"),
     )
     blind_spec.role(
         "admin",
@@ -2247,7 +2301,12 @@ def build_starship_console(
         touched_object_types=("MissionOrder",),
     )
     def _issue_mission_order(ctx: Any, params: IssueMissionOrderParams) -> None:
-        RoleInbox.validate_message_routing(ctx.spec, ctx.actor, params.assignee_role)
+        RoleInbox.validate_message_routing(
+            ctx.spec,
+            ctx.actor,
+            params.assignee_role,
+            card_kind=params.card_kind,
+        )
         oid = params.order_id.strip() or f"MO-{uuid.uuid4().hex[:8].upper()}"
         if ctx.get(MissionOrder, oid) is not None:
             raise InvariantError(f"MissionOrder:{oid} already exists", code="MISSION_ORDER_EXISTS")

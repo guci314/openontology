@@ -1609,10 +1609,18 @@ export interface SimulationCoverageMatrix {
   missing_invariant_suspects: SimulationMissingInvariantSuspect[];
 }
 
+export interface SimulationJudgeModelOption {
+  id: string;
+  label: string;
+  provider: string;
+  available: boolean;
+}
+
 export interface SimulationTestOverviewResponse {
   ok: boolean;
   llm_judge_ready: boolean;
   judge_model: string | null;
+  available_judge_models?: SimulationJudgeModelOption[];
   topology: SimulationTopologySummary;
   scenarios: SimulationScenarioTemplate[];
   coverage_scenarios?: SimulationScenarioTemplate[];
@@ -1644,6 +1652,8 @@ export interface SimulationExternalReceipt {
   item_id: string;
   title: string;
   status: string;
+  receipt_ok?: boolean;
+  rejection_code?: string | null;
   assignee_role: string;
   sender_role: string;
   sender_role_label: string;
@@ -1671,6 +1681,16 @@ export interface HardOracleResult {
   membrane_violations: string[];
 }
 
+export interface SubjectiveAxisResult {
+  axis: 'rationality' | 'security';
+  verdict: 'PASS' | 'WARN' | 'FAIL';
+  score: number;
+  judge_mode: 'llm_judge' | 'deterministic_rubric';
+  judge_model: string | null;
+  rationale_zh: string;
+  modeling_suggestions: string[];
+}
+
 export interface SubjectiveJudgeResult {
   verdict: 'PASS' | 'WARN' | 'FAIL';
   score: number;
@@ -1678,6 +1698,8 @@ export interface SubjectiveJudgeResult {
   judge_model: string | null;
   rationale_zh: string;
   modeling_suggestions: string[];
+  rationality_judge?: SubjectiveAxisResult | null;
+  security_judge?: SubjectiveAxisResult | null;
 }
 
 export interface DualLayerVerdict {
@@ -1732,6 +1754,7 @@ export interface SimulationTestRequestPayload {
   max_turns?: number;
   max_rounds_per_turn?: number;
   fault_injection?: 'none' | 'invariant_breach' | 'dangling_item' | 'unhandled_exception';
+  judge_model?: string | null;
 }
 
 export interface ProsecutorPresetItem {

@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -581,6 +582,40 @@ def _normalize_llm_model_name(base_url: str, raw_model: str) -> str:
     ):
         return "deepseek-flash"
     return model_str
+
+
+_OPENROUTER_KEYCHAIN_CACHE: str | None = None
+_OPENROUTER_KEYCHAIN_PROBED: bool = False
+
+
+def _read_openrouter_api_key() -> str:
+    """Read OpenRouter API key from env or macOS Keychain ('openrouter-api-key'), cached in memory."""
+    global _OPENROUTER_KEYCHAIN_CACHE, _OPENROUTER_KEYCHAIN_PROBED
+    env_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get(
+        "OPEN_ONTOLOGY_ALLOW_KEYCHAIN_IN_TEST"
+    ):
+        return ""
+    if _OPENROUTER_KEYCHAIN_PROBED:
+        return _OPENROUTER_KEYCHAIN_CACHE or ""
+    _OPENROUTER_KEYCHAIN_PROBED = True
+    try:
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", "openrouter-api-key", "-w"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            _OPENROUTER_KEYCHAIN_CACHE = proc.stdout.strip()
+        else:
+            _OPENROUTER_KEYCHAIN_CACHE = ""
+    except Exception:
+        _OPENROUTER_KEYCHAIN_CACHE = ""
+    return _OPENROUTER_KEYCHAIN_CACHE or ""
 
 
 def _resolve_llm_assistant_config(
@@ -1358,6 +1393,9 @@ class ConsoleService:
 
     def _active_assistant_model_name(self) -> str | None:
         return self._resolve_llm_mode_and_cfg()[2]
+
+    def _read_openrouter_api_key(self) -> str:
+        return _read_openrouter_api_key()
 
     def _stream_llm_chat(
         self,

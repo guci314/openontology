@@ -298,6 +298,7 @@ spec.declare_action(
     "release_work_order",
     edit_function="release_work_order",
     allowed_roles=("production_planner", "plant_manager", "ops", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
 )
 
 
@@ -366,6 +367,7 @@ spec.declare_action(
     "issue_material_to_work_order",
     edit_function="issue_material_to_work_order",
     allowed_roles=("warehouse", "shopfloor", "production_planner", "plant_manager", "ops", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
     description="向已下达或生产中工单领料投料，自动推进至 in_progress 并累加投入成本。",
 )
 
@@ -454,6 +456,7 @@ spec.declare_action(
     "record_production_output",
     edit_function="record_production_output",
     allowed_roles=("shopfloor", "production_planner", "plant_manager", "ops", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
     description="登记工单完工与报废产出；强守未投料禁报工、吸收成本守恒及超损耗率 WorkCard 审批门禁。",
 )
 
@@ -505,6 +508,7 @@ spec.declare_action(
     "close_work_order",
     edit_function="close_work_order",
     allowed_roles=("production_planner", "plant_manager", "shopfloor", "ops", "steward", "ai_agent", "admin"),
+    allow_external_origin=False,
 )
 
 
