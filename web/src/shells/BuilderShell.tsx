@@ -488,8 +488,8 @@ export const BuilderShell: React.FC<BuilderShellProps> = ({
                   <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100/80 p-1 text-xs">
                     {(
                       [
-                        ['all', '全视图（仿真测试台 + 反事实推演）'],
-                        ['simtest', '仅 M2 全模型闭环仿真'],
+                        ['all', '全视图（覆盖率仿真测试 + 反事实推演）'],
+                        ['simtest', '仅覆盖率仿真测试'],
                         ['sandbox', '仅单步沙盘与方案比对'],
                       ] as const
                     ).map(([key, label]) => (

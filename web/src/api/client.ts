@@ -1561,12 +1561,62 @@ export interface SimulationScenarioTemplate {
   max_turns: number;
 }
 
+export type SimulationCoverageDimensionId =
+  | 'fsm_edges'
+  | 'autonomy_branches'
+  | 'role_topology'
+  | 'invariant_dual_polarity'
+  | 'stateful_depletion_horizon';
+
+export interface SimulationCoveragePoint {
+  point_id: string;
+  dimension: SimulationCoverageDimensionId;
+  label_zh: string;
+  covered: boolean;
+  hit_count: number;
+  evidence_zh: string;
+}
+
+export interface SimulationMissingInvariantSuspect {
+  action: string;
+  action_label: string;
+  actor_role: string;
+  entity_pair: Array<{
+    param: string;
+    object_type: string;
+    object_id: string;
+    tags: string[];
+  }>;
+  params: Record<string, unknown>;
+  risk_zh: string;
+}
+
+export interface SimulationCoverageDimension {
+  dimension_id: SimulationCoverageDimensionId;
+  title_zh: string;
+  subtitle_zh: string;
+  covered_count: number;
+  total_count: number;
+  coverage_pct: number;
+  points: SimulationCoveragePoint[];
+}
+
+export interface SimulationCoverageMatrix {
+  covered_count: number;
+  total_count: number;
+  coverage_pct: number;
+  dimensions: SimulationCoverageDimension[];
+  missing_invariant_suspects: SimulationMissingInvariantSuspect[];
+}
+
 export interface SimulationTestOverviewResponse {
   ok: boolean;
   llm_judge_ready: boolean;
   judge_model: string | null;
   topology: SimulationTopologySummary;
   scenarios: SimulationScenarioTemplate[];
+  coverage_scenarios?: SimulationScenarioTemplate[];
+  coverage?: SimulationCoverageMatrix;
 }
 
 export interface SimulationWorkLogEntry {
@@ -1647,6 +1697,8 @@ export interface SimulationVerdictPayload {
   work_log: SimulationWorkLogEntry[];
   external_receipts: SimulationExternalReceipt[];
   verdict: DualLayerVerdict;
+  coverage?: SimulationCoverageMatrix;
+  missing_invariant_suspects?: SimulationMissingInvariantSuspect[];
   primary_fingerprint_unchanged: boolean;
   primary_fingerprint_before: string;
   primary_fingerprint_after: string;
@@ -1662,15 +1714,17 @@ export interface SimulationSuiteSummaryItem {
 
 export interface SimulationSuiteDonePayload {
   ok: boolean;
-  mode: 'suite' | string;
+  mode: 'suite' | 'coverage_suite' | string;
   suite_summary?: SimulationSuiteSummaryItem[];
   all_passed?: boolean;
   scenario_id?: string;
   overall_verdict?: 'PASS' | 'WARN' | 'FAIL';
+  coverage?: SimulationCoverageMatrix;
+  missing_invariant_suspects?: SimulationMissingInvariantSuspect[];
 }
 
 export interface SimulationTestRequestPayload {
-  mode: 'scenario' | 'custom' | 'suite';
+  mode: 'scenario' | 'custom' | 'suite' | 'coverage_suite';
   scenario_id?: string | null;
   external_role?: string | null;
   target_role?: string | null;
@@ -2225,6 +2279,7 @@ export const consoleApi = {
       }) => void;
       onLogEntry?: (entry: SimulationWorkLogEntry, scenarioId: string) => void;
       onTurnComplete?: (data: Record<string, unknown>, scenarioId: string) => void;
+      onCoverageUpdate?: (coverage: SimulationCoverageMatrix) => void;
       onVerdict?: (verdict: SimulationVerdictPayload) => void;
       onDone?: (done: SimulationSuiteDonePayload) => void;
       onError?: (errText: string) => void;
@@ -2260,6 +2315,8 @@ export const consoleApi = {
           handlers.onLogEntry?.(parsed as unknown as SimulationWorkLogEntry, curScenario);
         } else if (eventName === 'turn_complete') {
           handlers.onTurnComplete?.(parsed, curScenario);
+        } else if (eventName === 'coverage_update') {
+          handlers.onCoverageUpdate?.(parsed as unknown as SimulationCoverageMatrix);
         } else if (eventName === 'verdict') {
           handlers.onVerdict?.(parsed as unknown as SimulationVerdictPayload);
         } else if (eventName === 'done') {

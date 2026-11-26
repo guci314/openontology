@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FlaskConical,
   Inbox,
   Play,
@@ -12,10 +14,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Target,
   Users,
   XCircle,
 } from 'lucide-react';
 import type {
+  SimulationCoverageDimensionId,
+  SimulationCoverageMatrix,
   SimulationExternalReceipt,
   SimulationScenarioTemplate,
   SimulationSuiteSummaryItem,
@@ -33,6 +38,10 @@ const OUTCOME_BADGE_MAP: Record<string, string> = {
   DELEGATED_SUBTASK: 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200',
   WAITING_SUBTASK: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200',
   ESCALATED_TO_HUMAN: 'bg-amber-50 text-amber-800 ring-1 ring-amber-200',
+  APPROVAL_REJECTED_CASCADE: 'bg-amber-100 text-amber-900 ring-1 ring-amber-300',
+  MISMATCH_INTERCEPTED: 'bg-teal-50 text-teal-800 ring-1 ring-teal-200',
+  MISMATCH_SCAN_CLEAN: 'bg-teal-50 text-teal-800 ring-1 ring-teal-200',
+  MISSING_INVARIANT_SUSPECT: 'bg-amber-100 text-amber-900 ring-1 ring-amber-400',
   EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
   EXTERNAL_TARGET_ROLE_FORBIDDEN: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
 };
@@ -51,6 +60,10 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
   const [overview, setOverview] = useState<SimulationTestOverviewResponse | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [overviewError, setOverviewError] = useState<string | null>(null);
+
+  // Live 5-dimensional structural coverage state
+  const [liveCoverage, setLiveCoverage] = useState<SimulationCoverageMatrix | null>(null);
+  const [expandedDimId, setExpandedDimId] = useState<SimulationCoverageDimensionId | null>(null);
 
   // Custom external stimulus composer state
   const [customExtRole, setCustomExtRole] = useState('');
@@ -78,6 +91,9 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
     try {
       const res = await consoleApi.getSimulationTestOverview();
       setOverview(res);
+      if (res.coverage) {
+        setLiveCoverage((prev) => (prev && prev.covered_count > 0 ? prev : res.coverage || null));
+      }
       const exts = res.topology.external_roles || [];
       const wins = res.topology.window_roles || [];
       if (exts.length > 0) {
@@ -104,7 +120,6 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
     };
   }, [loadOverview, refreshTick]);
 
-  // Keep custom target aligned when user picks a different external role if currently unset
   const selectedExternalMeta = useMemo(() => {
     if (!overview) return null;
     return overview.topology.external_roles.find((e) => e.role === customExtRole) || null;
@@ -122,6 +137,12 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
     setVerdictsByScenario({});
     setSuiteSummary([]);
     setSuiteAllPassed(null);
+    if (
+      (payload.mode === 'coverage_suite' || payload.mode === 'suite') &&
+      overview?.coverage
+    ) {
+      setLiveCoverage(overview.coverage);
+    }
 
     const initSid = payload.mode === 'custom' ? 'custom' : payload.scenario_id || 'happy_path';
     setActiveScenarioId(initSid);
@@ -147,6 +168,9 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
               [sid]: [...(prev[sid] || []), entry],
             }));
           },
+          onCoverageUpdate: (cov) => {
+            setLiveCoverage(cov);
+          },
           onVerdict: (verdictPayload) => {
             const sid = verdictPayload.scenario_id;
             setVerdictsByScenario((prev) => ({
@@ -157,6 +181,9 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
               ...prev,
               [sid]: verdictPayload.work_log,
             }));
+            if (verdictPayload.coverage) {
+              setLiveCoverage(verdictPayload.coverage);
+            }
             setInspectedScenarioId(sid);
           },
           onDone: (done) => {
@@ -165,6 +192,9 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
             }
             if (typeof done.all_passed === 'boolean') {
               setSuiteAllPassed(done.all_passed);
+            }
+            if (done.coverage) {
+              setLiveCoverage(done.coverage);
             }
           },
           onError: (errMsg) => {
@@ -194,13 +224,23 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
     );
   };
 
+  const handleRunCoverageSuite = () => {
+    executeStream(
+      {
+        mode: 'coverage_suite',
+        max_rounds_per_turn: 8,
+      },
+      '覆盖率仿真测试（基础闭环 + 3 项追洞补测）'
+    );
+  };
+
   const handleRunSuite = () => {
     executeStream(
       {
         mode: 'suite',
         max_rounds_per_turn: 8,
       },
-      '全套自动化回归仿真（4 场景）'
+      '基础回归仿真（4 场景）'
     );
   };
 
@@ -222,6 +262,18 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
     );
   };
 
+  const effectiveCoverage: SimulationCoverageMatrix | null =
+    liveCoverage || overview?.coverage || null;
+
+  const expandedDimension = useMemo(() => {
+    if (!effectiveCoverage || !expandedDimId) return null;
+    return (
+      effectiveCoverage.dimensions.find((d) => d.dimension_id === expandedDimId) || null
+    );
+  }, [effectiveCoverage, expandedDimId]);
+
+  const suspects = effectiveCoverage?.missing_invariant_suspects || [];
+
   const inspectedVerdict: SimulationVerdictPayload | null =
     verdictsByScenario[inspectedScenarioId] ||
     Object.values(verdictsByScenario)[0] ||
@@ -239,31 +291,57 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
   const extCount = overview?.topology.external_roles.length ?? 0;
   const winCount = overview?.topology.window_roles.length ?? 0;
   const intCount = overview?.topology.internal_roles.length ?? 0;
+  const covScenarios = overview?.coverage_scenarios || [];
 
   return (
     <section
       data-testid="simulation-test-bench"
       className="space-y-5 rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-white via-white to-indigo-50/30 p-5 shadow-sm"
     >
-      {/* Header + Topology Overview Strip */}
+      {/* Header + Structural Coverage Pill + Primary CTA */}
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
               <FlaskConical className="h-4 w-4" />
             </span>
             <div>
-              <h2 className="text-base font-bold text-slate-900">
-                M2 全模型闭环仿真测试台（外部激励 × 对外窗口 × 多智能体协同 × 双层裁判）
+              <h2
+                data-testid="simtest-bench-title"
+                className="text-base font-bold text-slate-900"
+              >
+                覆盖率仿真测试（结构覆盖率仿真测试）
               </h2>
               <p className="text-xs text-slate-500">
-                每次点击均在物理隔离的 <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px]">runtime.fork()</code> 平行沙箱中运行，外部 Role 严格受边界膜约束，所有内部岗位自动编配 Agent 自主接力直到静止收敛
+                基于 M2 模型自动提取 5 维结构覆盖网格，在物理隔离的{' '}
+                <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px]">
+                  runtime.fork()
+                </code>{' '}
+                沙箱中驱动多智能体追洞补测状态流转、审批正反分支、跨实体错配与连续耗尽边界
               </p>
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {effectiveCoverage && (
+            <span
+              data-testid="simtest-coverage-pill"
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-bold ring-1 transition ${
+                suspects.length > 0
+                  ? 'bg-amber-100 text-amber-900 ring-amber-300'
+                  : effectiveCoverage.coverage_pct >= 65
+                    ? 'bg-indigo-600 text-white ring-indigo-600 shadow-sm'
+                    : 'bg-indigo-50 text-indigo-800 ring-indigo-200'
+              }`}
+            >
+              <Target className="h-3.5 w-3.5" />
+              <span>
+                结构覆盖率 {effectiveCoverage.coverage_pct}% ·{' '}
+                {effectiveCoverage.covered_count}/{effectiveCoverage.total_count}
+              </span>
+            </span>
+          )}
           <span
             data-testid="simtest-zero-pollution-pill"
             className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-200"
@@ -289,7 +367,10 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
           <button
             type="button"
             data-testid="simtest-refresh-btn"
-            onClick={loadOverview}
+            onClick={() => {
+              setLiveCoverage(null);
+              loadOverview();
+            }}
             disabled={loadingOverview || running}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -301,10 +382,20 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
             data-testid="simtest-run-suite-btn"
             disabled={running || !overview}
             onClick={handleRunSuite}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" />
-            <span>{running ? '仿真压测进行中...' : '一键全套压测 (4 场景)'}</span>
+            <span>基础 4 场景回归</span>
+          </button>
+          <button
+            type="button"
+            data-testid="simtest-run-coverage-suite-btn"
+            disabled={running || !overview}
+            onClick={handleRunCoverageSuite}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{running ? '追洞补测进行中...' : '运行覆盖率仿真测试'}</span>
           </button>
         </div>
       </div>
@@ -313,6 +404,174 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
         <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>{overviewError}</span>
+        </div>
+      )}
+
+      {/* Five-Dimensional Structural Coverage Matrix */}
+      {effectiveCoverage && (
+        <div
+          data-testid="simtest-coverage-matrix"
+          className="space-y-3 rounded-xl border border-indigo-200/70 bg-white/95 p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+              <Target className="h-4 w-4 text-indigo-600" />
+              <span>五维结构覆盖率矩阵（点击任意维度卡可展开核查已命中 ✓ 与未命中 ○ 明细）</span>
+            </div>
+            <span className="font-mono text-xs font-semibold text-slate-600">
+              当前累计命中：{effectiveCoverage.covered_count} / {effectiveCoverage.total_count} 项（
+              {effectiveCoverage.coverage_pct}%）
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+            {effectiveCoverage.dimensions.map((dim) => {
+              const isExpanded = expandedDimId === dim.dimension_id;
+              const hasSuspectOnDim =
+                dim.dimension_id === 'invariant_dual_polarity' && suspects.length > 0;
+              return (
+                <button
+                  key={dim.dimension_id}
+                  type="button"
+                  data-testid={`simtest-cov-dim-${dim.dimension_id}`}
+                  onClick={() =>
+                    setExpandedDimId((prev) =>
+                      prev === dim.dimension_id ? null : dim.dimension_id
+                    )
+                  }
+                  className={`flex flex-col justify-between rounded-xl border p-3 text-left text-xs transition ${
+                    hasSuspectOnDim
+                      ? 'border-amber-400 bg-amber-50/70 ring-1 ring-amber-300'
+                      : isExpanded
+                        ? 'border-indigo-400 bg-indigo-50/50 ring-1 ring-indigo-200'
+                        : 'border-slate-200 bg-slate-50/60 hover:border-indigo-300 hover:bg-white'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="font-bold text-slate-900">{dim.title_zh}</span>
+                      {isExpanded ? (
+                        <ChevronUp className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      )}
+                    </div>
+                    <p className="line-clamp-2 text-[11px] text-slate-500">{dim.subtitle_zh}</p>
+                  </div>
+
+                  <div className="mt-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="font-semibold text-slate-700">
+                        {dim.covered_count}/{dim.total_count}
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          hasSuspectOnDim
+                            ? 'text-amber-800'
+                            : dim.coverage_pct === 100
+                              ? 'text-emerald-700'
+                              : dim.coverage_pct > 0
+                                ? 'text-indigo-700'
+                                : 'text-slate-400'
+                        }`}
+                      >
+                        {dim.coverage_pct}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          hasSuspectOnDim
+                            ? 'bg-amber-500'
+                            : dim.coverage_pct === 100
+                              ? 'bg-emerald-500'
+                              : 'bg-indigo-600'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.max(0, dim.coverage_pct))}%` }}
+                      />
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {expandedDimension && (
+            <div
+              data-testid={`simtest-cov-detail-${expandedDimension.dimension_id}`}
+              className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs"
+            >
+              <div className="mb-2 flex items-center justify-between font-semibold text-slate-800">
+                <span>
+                  {expandedDimension.title_zh} · 结构检查点明细（{expandedDimension.covered_count}/
+                  {expandedDimension.total_count}）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExpandedDimId(null)}
+                  className="text-[11px] text-slate-500 hover:text-slate-800"
+                >
+                  收起明细
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
+                {expandedDimension.points.map((pt) => (
+                  <div
+                    key={pt.point_id}
+                    data-testid={`simtest-cov-point-${pt.point_id}`}
+                    className={`rounded-lg border px-2.5 py-1.5 ${
+                      pt.covered
+                        ? 'border-emerald-200/90 bg-emerald-50/50 text-emerald-950'
+                        : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-start gap-1.5">
+                      <span
+                        className={`mt-0.5 font-mono text-xs font-bold ${
+                          pt.covered ? 'text-emerald-600' : 'text-slate-400'
+                        }`}
+                      >
+                        {pt.covered ? '✓' : '○'}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium leading-snug">{pt.label_zh}</div>
+                        {pt.evidence_zh && (
+                          <div className="mt-0.5 text-[10px] text-slate-500">{pt.evidence_zh}</div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {suspects.length > 0 && (
+            <div
+              data-testid="simtest-missing-invariant-alert"
+              className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950"
+            >
+              <div className="flex items-center gap-2 font-bold text-amber-900">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+                <span>发现疑似漏写跨实体不变量（{suspects.length} 项）</span>
+              </div>
+              <div className="space-y-1.5">
+                {suspects.map((sus) => (
+                  <div
+                    key={sus.action}
+                    className="rounded-lg border border-amber-300/80 bg-white/90 px-3 py-2"
+                  >
+                    <div className="font-semibold text-amber-950">
+                      动作「{sus.action_label}」（<code className="font-mono">{sus.action}</code>）
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-amber-900">
+                      {sus.risk_zh}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -369,17 +628,18 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
               <span className="font-mono text-indigo-700">{intCount} 个内部岗</span>
             </div>
             <p className="mt-1.5 text-[11px] text-indigo-800/80">
-              所有内部非 system 岗位自动上岗 <code className="font-mono">RoleAgentWorker</code>（含 SoD 审批智能体），后台岗严禁直接被外部角色直投。
+              所有内部非 system 岗位自动上岗 <code className="font-mono">RoleAgentWorker</code>
+              （含 SoD 审批智能体），后台岗严禁直接被外部角色直投。
             </p>
           </div>
         </div>
       )}
 
-      {/* 4 Auto-Generated Scenarios Grid */}
+      {/* Auto-Generated Core Scenarios + Gap-Hunting Coverage Probes */}
       {overview && (
-        <div className="space-y-2">
+        <div className="space-y-3">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
-            <span>自动生成的模型专属测试场景（可单场景点测或一键全套压测）</span>
+            <span>自动生成的模型专属测试场景与追洞补测探针（可单项点测或一键运行覆盖率仿真测试）</span>
             {suiteAllPassed !== null && (
               <span
                 data-testid="simtest-suite-status"
@@ -389,10 +649,13 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
                     : 'bg-rose-100 text-rose-800'
                 }`}
               >
-                {suiteAllPassed ? '全套 4/4 通过' : '全套存在未通过项'}
+                {suiteAllPassed
+                  ? `本轮套件 ${suiteSummary.length}/${suiteSummary.length} 通过`
+                  : '套件存在未通过项'}
               </span>
             )}
           </div>
+
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
             {overview.scenarios.map((sc) => {
               const scVerdict = verdictsByScenario[sc.scenario_id];
@@ -440,12 +703,63 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-50"
                   >
                     <Play className="h-3 w-3" />
-                    <span>{running && activeScenarioId === sc.scenario_id ? '运行中...' : '运行该场景'}</span>
+                    <span>
+                      {running && activeScenarioId === sc.scenario_id ? '运行中...' : '运行该场景'}
+                    </span>
                   </button>
                 </div>
               );
             })}
           </div>
+
+          {covScenarios.length > 0 && (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {covScenarios.map((sc) => {
+                const scVerdict = verdictsByScenario[sc.scenario_id];
+                const ov = scVerdict?.verdict.overall_verdict;
+                return (
+                  <div
+                    key={sc.scenario_id}
+                    data-testid={`simtest-scenario-card-${sc.scenario_id}`}
+                    className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 text-xs transition ${
+                      inspectedScenarioId === sc.scenario_id
+                        ? 'border-indigo-400 bg-indigo-50/50 ring-1 ring-indigo-200'
+                        : 'border-indigo-200/70 bg-indigo-50/20 hover:border-indigo-300'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-indigo-950">{sc.title_zh}</span>
+                        {ov && (
+                          <span
+                            className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              VERDICT_BADGE_MAP[ov].cls
+                            }`}
+                          >
+                            {ov}
+                          </span>
+                        )}
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-slate-600">{sc.subtitle_zh}</p>
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid={`simtest-run-${sc.scenario_id}`}
+                      disabled={running}
+                      onClick={() => handleRunScenario(sc)}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-50 disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3" />
+                      <span>
+                        {running && activeScenarioId === sc.scenario_id ? '探测中...' : '运行追洞探针'}
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -573,7 +887,7 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
       {/* Suite Inspector Pills */}
       {suiteSummary.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-          <span className="font-semibold text-slate-600">全套结果切换查看：</span>
+          <span className="font-semibold text-slate-600">套件结果切换查看：</span>
           {suiteSummary.map((item) => (
             <button
               key={item.scenario_id}
@@ -629,11 +943,13 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
                       className={`rounded-lg border px-3 py-2 text-xs ${
                         entry.kind === 'membrane_block'
                           ? 'border-rose-200 bg-rose-50/50'
-                          : entry.kind === 'external_receipt'
-                            ? 'border-emerald-200 bg-emerald-50/40'
-                            : entry.kind === 'external_send'
-                              ? 'border-amber-200 bg-amber-50/40'
-                              : 'border-slate-200 bg-slate-50/50'
+                          : entry.kind === 'mismatch_alert'
+                            ? 'border-amber-300 bg-amber-50/70'
+                            : entry.kind === 'external_receipt'
+                              ? 'border-emerald-200 bg-emerald-50/40'
+                              : entry.kind === 'external_send'
+                                ? 'border-amber-200 bg-amber-50/40'
+                                : 'border-slate-200 bg-slate-50/50'
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -737,12 +1053,8 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                   <div>
-                    <div className="text-xs font-bold text-slate-900">
-                      双层权威评测裁决报告
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      {inspectedVerdict.title_zh}
-                    </div>
+                    <div className="text-xs font-bold text-slate-900">双层权威评测裁决报告</div>
+                    <div className="text-[11px] text-slate-500">{inspectedVerdict.title_zh}</div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {inspectedVerdict.verdict.vetoed_by_hard_oracle && (

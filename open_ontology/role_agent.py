@@ -384,7 +384,10 @@ def _find_child_approval_items(
                 return (it, str(it.get("status") or "OPEN"))
         return (None, str(direct_matches[-1].get("status") or "COMPLETED"))
 
-    # Priority 2: legacy fallback only when parent_order_id is unset on candidate APPROVAL cards
+    # Priority 2: legacy fallback ONLY when child_item itself is already marked ESCALATED
+    if str(child_item.get("status") or "").strip() != "ESCALATED":
+        return (None, None)
+
     matched_terminal: str | None = None
     for it in all_items:
         if it.get("card_kind") != "APPROVAL":
@@ -832,6 +835,59 @@ class RoleAgentWorker:
                         continue
 
             if sim.valid:
+                existing_appr, appr_term = _find_child_approval_items(runtime, desc, item)
+                if existing_appr is not None:
+                    appr_id = str(existing_appr.get("item_id") or "")
+                    appr_role = str(existing_appr.get("assignee_role") or "")
+                    appr_lbl = str(role_labels.get(appr_role) or appr_role or "审批负责岗")
+                    reports.append(
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=intent_action,
+                            outcome="WAITING_SUBTASK",
+                            committed=False,
+                            spawned_item_id=appr_id or None,
+                            target_assignee_role=appr_role or None,
+                            summary_zh=f"{self.display_name} 正在等待「{appr_lbl}」签批超限审批单 {appr_id}。",
+                        )
+                    )
+                    continue
+                if appr_term in ("REJECTED", "CANCELLED"):
+                    RoleInbox.resolve_item(
+                        runtime,
+                        item_id,
+                        decision="reject",
+                        note="关联超限审批单未获通过，本执行单联动终止",
+                        actor=actor,
+                        item_type=obj_type,
+                    )
+                    reports.append(
+                        WorkerStepReport(
+                            step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
+                            round_index=round_index,
+                            timestamp=_utc_now_iso(),
+                            worker_id=self.worker_id,
+                            worker_name=self.display_name,
+                            actor_id=actor.actor_id,
+                            actor_role=actor.role,
+                            item_id=item_id,
+                            item_title=item_title,
+                            action=intent_action,
+                            outcome="COMPLETED",
+                            committed=True,
+                            summary_zh=f"{self.display_name} 确认关联超限审批单已被驳回，已联动终止工单 {item_id}。",
+                        )
+                    )
+                    continue
+
                 resolved = RoleInbox.resolve_item(
                     runtime,
                     item_id,

@@ -897,6 +897,24 @@ class RoleInbox:
                         esc_params,
                         actor,
                     )
+                elif desc.claim_op and str(norm.get("status") or "") == "OPEN":
+                    claim_esc_params = _build_op_params(
+                        runtime.spec,
+                        desc.claim_op,
+                        id_param=desc.id_param,
+                        item_id=item_id,
+                        note_param=desc.note_param,
+                        note=esc_note,
+                    )
+                    try:
+                        esc_run = runtime.submit_action(
+                            f"INBOX-ESC-CLM-{uuid.uuid4().hex[:8]}",
+                            desc.claim_op,
+                            claim_esc_params,
+                            actor,
+                        )
+                    except OpenOntologyError:
+                        esc_run = None
                 return {
                     "ok": True,
                     "committed": False,
@@ -1115,7 +1133,7 @@ def cascade_settle_escalated_parent(
     p_status = str(p_data.get(desc.status_field) or "").strip()
     p_kind = str(p_data.get(desc.kind_field) or "").strip()
     if p_status != "ESCALATED" and not (
-        desc.escalate_op is None and p_status == "IN_PROGRESS" and p_kind != "APPROVAL"
+        desc.escalate_op is None and p_status in ("OPEN", "IN_PROGRESS") and p_kind != "APPROVAL"
     ):
         return None
 

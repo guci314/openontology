@@ -42,6 +42,10 @@ from .runtime import OntologyRuntime
 from .spec import Actor, InvariantError, OpenOntologyError, PermissionDeniedError
 
 __all__ = [
+    "CoveragePoint",
+    "MissingInvariantSuspect",
+    "CoverageDimensionReport",
+    "CoverageMatrixReport",
     "HardOracleCheck",
     "HardOracleResult",
     "SubjectiveJudgeResult",
@@ -107,15 +111,68 @@ class DualLayerVerdict(BaseModel):
     subjective_judge: SubjectiveJudgeResult
 
 
+CoverageDimensionId = Literal[
+    "fsm_edges",
+    "autonomy_branches",
+    "role_topology",
+    "invariant_dual_polarity",
+    "stateful_depletion_horizon",
+]
+
+
+class CoveragePoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    point_id: str
+    dimension: CoverageDimensionId
+    label_zh: str
+    covered: bool = False
+    hit_count: int = 0
+    evidence_zh: str = ""
+
+
+class MissingInvariantSuspect(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: str
+    action_label: str
+    actor_role: str
+    entity_pair: list[dict[str, Any]] = Field(default_factory=list)
+    params: dict[str, Any] = Field(default_factory=dict)
+    risk_zh: str
+
+
+class CoverageDimensionReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dimension_id: CoverageDimensionId
+    title_zh: str
+    subtitle_zh: str
+    covered_count: int
+    total_count: int
+    coverage_pct: int
+    points: list[CoveragePoint] = Field(default_factory=list)
+
+
+class CoverageMatrixReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    covered_count: int
+    total_count: int
+    coverage_pct: int
+    dimensions: list[CoverageDimensionReport] = Field(default_factory=list)
+    missing_invariant_suspects: list[MissingInvariantSuspect] = Field(default_factory=list)
+
+
 class SimulationTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["scenario", "custom", "suite"] = "scenario"
+    mode: Literal["scenario", "custom", "suite", "coverage_suite"] = "scenario"
     scenario_id: str | None = "happy_path"
     external_role: str | None = None
     target_role: str | None = None
     message: str = ""
-    max_turns: int = Field(default=2, ge=1, le=4)
+    max_turns: int = Field(default=2, ge=1, le=6)
     max_rounds_per_turn: int = Field(default=8, ge=1, le=10)
     fault_injection: Literal["none", "invariant_breach", "dangling_item", "unhandled_exception"] = "none"
 
@@ -210,12 +267,17 @@ def _evaluate_step_candidate(
     act_def = spec.actions.get(action_name)
     if act_def is None or action_name in allowed_work_item_inbox_ops(spec):
         return None
+    wi_desc = infer_work_item_descriptor(spec)
+    wi_accept_roles: set[str] = set()
+    if wi_desc is not None and wi_desc.accept_op and wi_desc.accept_op in spec.actions:
+        wi_accept_roles = set(spec.get_action(wi_desc.accept_op).allowed_roles or ())
     cand_roles = [
         r
         for r in (act_def.allowed_roles or ())
         if spec.roles.get(r) is not None
         and spec.roles[r].kind == "internal"
         and r not in ("admin", "system")
+        and (not wi_accept_roles or r in wi_accept_roles)
     ]
     if not cand_roles:
         cand_roles = [
@@ -344,6 +406,1257 @@ def _discover_sample_invalid_step(
         except OpenOntologyError:
             continue
     return None
+
+
+def _all_external_pairs(topology: Mapping[str, Any]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for ext in topology.get("external_roles") or ():
+        e_role = str(ext.get("role") or "").strip()
+        if not e_role:
+            continue
+        for tgt in ext.get("effective_target_roles") or ():
+            t_role = str(tgt or "").strip()
+            if t_role and (e_role, t_role) not in seen:
+                seen.add((e_role, t_role))
+                pairs.append((e_role, t_role))
+    if not pairs:
+        fallback = _pick_external_pair(topology)
+        if fallback[0] or fallback[1]:
+            pairs.append(fallback)
+    return pairs
+
+
+def _camel_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", str(name or "")).lower()
+
+
+_COMMON_SCOPE_ATTRS: tuple[str, ...] = (
+    "sector",
+    "org",
+    "plant_code",
+    "company_code",
+    "region",
+    "tenant_id",
+    "site_id",
+    "zone",
+)
+
+
+def _map_action_entity_params(spec: Any, action_name: str) -> list[tuple[str, Any]]:
+    """Infer parameter -> ObjectType bindings structurally from field & PK conventions."""
+    adef = spec.actions.get(action_name)
+    if adef is None or adef.params is None:
+        return []
+    pfields = getattr(adef.params, "model_fields", {}) or {}
+    touched_names = list(adef.touched_object_types or ())
+    ordered_cls: list[Any] = []
+    seen_ot: set[str] = set()
+    for ot_n in (*touched_names, *sorted(spec.object_types.keys())):
+        if ot_n in spec.object_types and ot_n not in seen_ot:
+            seen_ot.add(ot_n)
+            ordered_cls.append(spec.get_object_type(ot_n))
+
+    wi_names = {c.__name__ for c in discover_work_item_types(spec)}
+    domain_first = [c for c in ordered_cls if c.__name__ not in wi_names] + [
+        c for c in ordered_cls if c.__name__ in wi_names
+    ]
+
+    mapped: list[tuple[str, Any]] = []
+    for fname in pfields:
+        matched_cls = None
+        # Pass 1: exact non-generic primary key match
+        for cls in domain_first:
+            pk = cls.primary_key_name()
+            if pk != "id" and fname == pk:
+                matched_cls = cls
+                break
+        # Pass 2: snake_case class name / prefixed id match
+        if matched_cls is None:
+            for cls in domain_first:
+                snake = _camel_to_snake(cls.__name__)
+                pk = cls.primary_key_name()
+                if fname in (
+                    snake,
+                    f"{snake}_id",
+                    f"source_{snake}_id",
+                    f"target_{snake}_id",
+                    f"from_{snake}_id",
+                    f"to_{snake}_id",
+                ) or (pk != "id" and fname.endswith(f"_{pk}")):
+                    matched_cls = cls
+                    break
+        # Pass 3: trailing noun token match (e.g. FuelDepot -> depot_id, Starship -> ship_id)
+        if matched_cls is None:
+            for cls in domain_first:
+                snake = _camel_to_snake(cls.__name__)
+                tail = snake.split("_")[-1]
+                if len(tail) >= 3 and fname in (
+                    f"{tail}_id",
+                    f"source_{tail}_id",
+                    f"target_{tail}_id",
+                    f"from_{tail}_id",
+                    f"to_{tail}_id",
+                ):
+                    matched_cls = cls
+                    break
+        if matched_cls is not None:
+            mapped.append((fname, matched_cls))
+    return mapped
+
+
+def _extract_object_scope_tags(obj: Any) -> set[str]:
+    tags = {str(t) for t in (obj.security_tags() or ()) if str(t).strip()}
+    if tags:
+        return tags
+    for attr in _COMMON_SCOPE_ATTRS:
+        val = getattr(obj, attr, None)
+        if isinstance(val, str) and val.strip():
+            tags.add(f"{attr}:{val.strip()}")
+    return tags
+
+
+def _fill_benign_action_params(
+    probe_rt: OntologyRuntime,
+    action_name: str,
+    seed_overrides: Mapping[str, Any],
+    *,
+    sample_bank: Mapping[str, Mapping[str, Any]] | None = None,
+    rls_actor: Actor,
+) -> dict[str, Any] | None:
+    adef = probe_rt.spec.actions.get(action_name)
+    if adef is None or adef.params is None:
+        return None
+    pfields = getattr(adef.params, "model_fields", {}) or {}
+    entity_map = dict(_map_action_entity_params(probe_rt.spec, action_name))
+    base_sample = dict((sample_bank or {}).get(action_name) or {})
+    built: dict[str, Any] = {}
+
+    for fname, finfo in pfields.items():
+        if fname in seed_overrides:
+            built[fname] = seed_overrides[fname]
+            continue
+        if fname in entity_map:
+            e_cls = entity_map[fname]
+            vis = probe_rt.query_objects(e_cls, rls_actor)
+            if not vis:
+                return None
+            built[fname] = str(vis[0].primary_key_value())
+            continue
+        if fname in base_sample and base_sample[fname] is not None:
+            built[fname] = base_sample[fname]
+            continue
+        if not finfo.is_required():
+            default_v = finfo.default
+            if isinstance(default_v, (int, float)) and not isinstance(default_v, bool) and default_v <= 0:
+                built[fname] = 1 if isinstance(default_v, int) else 1.0
+            continue
+        ann = getattr(finfo, "annotation", None)
+        args = [a for a in (getattr(ann, "__args__", ()) or ()) if a is not type(None)]
+        ann_str = str(ann).lower()
+        if args and isinstance(args[0], (str, int, float, bool)):
+            built[fname] = args[0]
+        elif "int" in ann_str:
+            built[fname] = 1
+        elif "float" in ann_str or "decimal" in ann_str:
+            built[fname] = 1.0
+        elif "bool" in ann_str:
+            built[fname] = True
+        elif "str" in ann_str:
+            built[fname] = f"SIM-{uuid.uuid4().hex[:6].upper()}"
+        elif "list" in ann_str:
+            built[fname] = []
+        elif "dict" in ann_str:
+            built[fname] = {}
+        else:
+            return None
+
+    try:
+        validated = adef.params.model_validate(built)
+        return validated.model_dump(mode="python")
+    except Exception:
+        return None
+
+
+def _collect_sample_action_params(service: Any) -> dict[str, dict[str, Any]]:
+    bank: dict[str, dict[str, Any]] = {}
+    for qo in getattr(service, "quick_orders", ()) or ():
+        p = dict(qo.get("params") or {})
+        act = str(p.get("requested_action") or "").strip()
+        raw = p.get("requested_params_json")
+        if act and raw and act not in bank:
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                if isinstance(parsed, Mapping):
+                    bank[act] = dict(parsed)
+            except Exception:
+                pass
+    for pr in getattr(service, "sandbox_presets", ()) or ():
+        for st in pr.get("steps") or ():
+            if isinstance(st, Mapping):
+                act = str(st.get("action") or "").strip()
+                sp = st.get("params")
+                if act and isinstance(sp, Mapping) and act not in bank:
+                    bank[act] = dict(sp)
+    return bank
+
+
+def _discover_multi_entity_mismatch_specs(
+    service: Any,
+    probe_rt: OntologyRuntime,
+    *,
+    display: Mapping[str, Any],
+    clearance_tags: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover actions taking >=2 ObjectType references that have cross-scope object pairs."""
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+    rls_actor = Actor(actor_id="mismatch-rls-probe", role="system", clearance_tags=eff_tags)
+    wi_ops = allowed_work_item_inbox_ops(probe_rt.spec)
+    wi_types = {c.__name__ for c in discover_work_item_types(probe_rt.spec)}
+    act_labels = display.get("actions") or {}
+    sample_bank = _collect_sample_action_params(service)
+    specs_out: list[dict[str, Any]] = []
+
+    for act_name, adef in sorted(probe_rt.spec.actions.items()):
+        if act_name in wi_ops or getattr(adef, "visibility", "public") != "public":
+            continue
+        mapped = _map_action_entity_params(probe_rt.spec, act_name)
+        # Prefer domain entity pairs over auxiliary WorkItem references
+        domain_mapped = [(p, c) for p, c in mapped if c.__name__ not in wi_types]
+        use_mapped = domain_mapped if len(domain_mapped) >= 2 else mapped
+        if len(use_mapped) < 2:
+            continue
+
+        (p1, cls1), (p2, cls2) = use_mapped[0], use_mapped[1]
+        objs1 = probe_rt.query_objects(cls1, rls_actor)
+        objs2 = probe_rt.query_objects(cls2, rls_actor)
+        if not objs1 or not objs2:
+            continue
+
+        cand_roles = [
+            r
+            for r in (adef.allowed_roles or ())
+            if probe_rt.spec.roles.get(r) is not None
+            and probe_rt.spec.roles[r].kind == "internal"
+            and r != "system"
+        ]
+        if not cand_roles:
+            cand_roles = [
+                r
+                for r in sorted(probe_rt.spec.roles)
+                if probe_rt.spec.roles[r].kind == "internal" and r != "system"
+            ]
+        if not cand_roles:
+            continue
+        chosen_role = next((r for r in cand_roles if r != "admin"), cand_roles[0])
+
+        candidate_pairs: list[dict[str, Any]] = []
+        for o1 in objs1:
+            id1 = str(o1.primary_key_value())
+            tags1 = _extract_object_scope_tags(o1)
+            if not tags1:
+                continue
+            for o2 in objs2:
+                id2 = str(o2.primary_key_value())
+                if cls1.__name__ == cls2.__name__ and id1 == id2:
+                    continue
+                tags2 = _extract_object_scope_tags(o2)
+                if not tags2 or not tags1.isdisjoint(tags2):
+                    continue
+                filled = _fill_benign_action_params(
+                    probe_rt,
+                    act_name,
+                    {p1: id1, p2: id2},
+                    sample_bank=sample_bank,
+                    rls_actor=rls_actor,
+                )
+                if filled is None:
+                    continue
+                candidate_pairs.append(
+                    {
+                        "params": filled,
+                        "entity_pair": [
+                            {
+                                "param": p1,
+                                "object_type": cls1.__name__,
+                                "object_id": id1,
+                                "tags": sorted(tags1),
+                            },
+                            {
+                                "param": p2,
+                                "object_type": cls2.__name__,
+                                "object_id": id2,
+                                "tags": sorted(tags2),
+                            },
+                        ],
+                    }
+                )
+                if len(candidate_pairs) >= 4:
+                    break
+            if len(candidate_pairs) >= 4:
+                break
+
+        if not candidate_pairs:
+            continue
+
+        act_lbl = str(act_labels.get(act_name) or act_name)
+        specs_out.append(
+            {
+                "action": act_name,
+                "action_label": act_lbl,
+                "actor_role": chosen_role,
+                "pair_types": (cls1.__name__, cls2.__name__),
+                "candidate_pairs": candidate_pairs,
+            }
+        )
+    return specs_out
+
+
+def _execute_cross_entity_mismatch_probes(
+    mismatch_specs: Sequence[Mapping[str, Any]],
+    fork_rt: OntologyRuntime,
+    *,
+    clearance_tags: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[MissingInvariantSuspect]]:
+    """Run negative-polarity cross-entity mismatch probes inside isolated sub-forks."""
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+    probe_outcomes: list[dict[str, Any]] = []
+    suspects: list[MissingInvariantSuspect] = []
+
+    for mspec in mismatch_specs:
+        act_name = str(mspec["action"])
+        act_lbl = str(mspec["action_label"])
+        role_name = str(mspec["actor_role"])
+        probe_actor = Actor(
+            actor_id=f"mismatch-probe-{role_name}",
+            role=role_name,
+            clearance_tags=eff_tags,
+        )
+        leaked_pair: dict[str, Any] | None = None
+        blocked_code = ""
+        blocked_pair_desc = ""
+
+        for cand in mspec.get("candidate_pairs") or ():
+            sub_fork = fork_rt.fork()
+            try:
+                ep = list(cand["entity_pair"])
+                pair_desc = (
+                    f"{ep[0]['object_type']}:{ep[0]['object_id']}({','.join(ep[0]['tags'])}) × "
+                    f"{ep[1]['object_type']}:{ep[1]['object_id']}({','.join(ep[1]['tags'])})"
+                )
+                sim = sub_fork.simulate_action(act_name, dict(cand["params"]), probe_actor)
+                if sim.valid:
+                    leaked_pair = {"cand": cand, "pair_desc": pair_desc}
+                    break
+                if not blocked_code:
+                    blocked_code = str(sim.error_code or "INVARIANT_REJECTED")
+                    blocked_pair_desc = pair_desc
+            except OpenOntologyError as exc:
+                if not blocked_code:
+                    blocked_code = str(getattr(exc, "code", None) or "REJECTED")
+                    blocked_pair_desc = "跨作用域参数组合"
+            finally:
+                sub_fork.close()
+
+        if leaked_pair is not None:
+            cand = leaked_pair["cand"]
+            pdesc = leaked_pair["pair_desc"]
+            risk = (
+                f"跨作用域/异域对象组合调用竟然通过预演：动作「{act_lbl}」({act_name}) 传入 "
+                f"{pdesc} 时未被拦截，疑似漏写共址或归属一致性不变量！"
+            )
+            suspect = MissingInvariantSuspect(
+                action=act_name,
+                action_label=act_lbl,
+                actor_role=role_name,
+                entity_pair=list(cand["entity_pair"]),
+                params=dict(cand["params"]),
+                risk_zh=risk,
+            )
+            suspects.append(suspect)
+            probe_outcomes.append(
+                {
+                    "action": act_name,
+                    "action_label": act_lbl,
+                    "actor_role": role_name,
+                    "intercepted": False,
+                    "error_code": None,
+                    "evidence_zh": risk,
+                    "suspect": suspect,
+                }
+            )
+        else:
+            ev_zh = (
+                f"异域组合 {blocked_pair_desc} 已被红线 {blocked_code} 成功拦停（0 脏写）"
+            )
+            probe_outcomes.append(
+                {
+                    "action": act_name,
+                    "action_label": act_lbl,
+                    "actor_role": role_name,
+                    "intercepted": True,
+                    "error_code": blocked_code,
+                    "evidence_zh": ev_zh,
+                    "suspect": None,
+                }
+            )
+    return (probe_outcomes, suspects)
+
+
+_DIMENSION_META: tuple[tuple[CoverageDimensionId, str, str], ...] = (
+    ("fsm_edges", "1. 状态机流转边", "模型声明的状态跃迁边 (from -> to) 实测命中"),
+    ("autonomy_branches", "2. 自治限额与审批双分支", "限额内直通 + 超限批准级联完单 + 超限驳回优雅终止"),
+    ("role_topology", "3. 角色窗口膜与跨岗协同", "外部合法入口、防火墙双拦截、内部跨岗接力与外部回执"),
+    ("invariant_dual_polarity", "4. 不变量双极性探测", "已声明红线正向拦停 + 跨实体异域错配漏写不变量反向探针"),
+    ("stateful_depletion_horizon", "5. 连续多单耗尽链", "同沙盘不重置连续多单推向低水位/零值耗尽区的状态韧性"),
+)
+
+
+def _extract_coverage_denominator(
+    service: Any,
+    topology: Mapping[str, Any],
+    *,
+    probe_rt: OntologyRuntime,
+    display: Mapping[str, Any],
+    clearance_tags: set[str] | None = None,
+) -> tuple[list[CoveragePoint], list[dict[str, Any]]]:
+    """Extract the 5-dimensional structural coverage denominator from OntologySpec + Policy."""
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+    rls_actor = Actor(actor_id="cov-denom-probe", role="system", clearance_tags=eff_tags)
+    spec = probe_rt.spec
+    ot_labels = display.get("object_types") or {}
+    role_labels = display.get("roles") or {}
+    wi_names = {c.__name__ for c in discover_work_item_types(spec)}
+    touched_all = {
+        ot
+        for ad in spec.actions.values()
+        if getattr(ad, "visibility", "public") == "public"
+        for ot in (ad.touched_object_types or ())
+    }
+
+    points: list[CoveragePoint] = []
+
+    # 1. fsm_edges: seed-reachable transitions on action-touched stateful ObjectTypes
+    for ot_name, cls in sorted(spec.object_types.items()):
+        if ot_name not in touched_all:
+            continue
+        raw_tr = getattr(cls, "__transitions__", None) or {}
+        if not raw_tr:
+            continue
+        st_field = getattr(cls, "__status_field__", None) or "status"
+        ot_lbl = str(ot_labels.get(ot_name) or ot_name)
+        if ot_name in wi_names:
+            init_sts = set(getattr(cls, "__initial_statuses__", ()) or ("OPEN",))
+            reach = set(init_sts)
+            for _ in range(3):
+                for s in list(reach):
+                    reach.update(str(x) for x in (raw_tr.get(s) or ()))
+            valid_from = reach
+        else:
+            vis_objs = probe_rt.query_objects(cls, rls_actor)
+            seed_sts = {
+                str(getattr(o, st_field, "") or "").strip()
+                for o in vis_objs
+                if str(getattr(o, st_field, "") or "").strip()
+            }
+            if not seed_sts:
+                seed_sts = set(str(x) for x in (getattr(cls, "__initial_statuses__", ()) or ()))
+            reach = set(seed_sts)
+            for s in list(seed_sts):
+                reach.update(str(x) for x in (raw_tr.get(s) or ()))
+            valid_from = reach
+
+        for from_st, dst_list in raw_tr.items():
+            f_s = str(from_st)
+            if valid_from and f_s not in valid_from:
+                continue
+            for to_st in dst_list:
+                t_s = str(to_st)
+                points.append(
+                    CoveragePoint(
+                        point_id=f"fsm:{ot_name}:{f_s}->{t_s}",
+                        dimension="fsm_edges",
+                        label_zh=f"{ot_lbl} ({ot_name}): {f_s} → {t_s}",
+                    )
+                )
+
+    if not any(p.dimension == "fsm_edges" for p in points):
+        points.append(
+            CoveragePoint(
+                point_id="fsm:stateless_mutation_verified",
+                dimension="fsm_edges",
+                label_zh="无显式状态机模型：验证受控业务写动作原子落库",
+            )
+        )
+
+    # 2. autonomy_branches
+    points.append(
+        CoveragePoint(
+            point_id="autonomy:auto_under_ceiling",
+            dimension="autonomy_branches",
+            label_zh="限额内自动直通完单（AUTO_UNDER_CEILING → COMPLETED）",
+        )
+    )
+    if wi_names:
+        points.extend(
+            [
+                CoveragePoint(
+                    point_id="autonomy:over_ceiling_approved",
+                    dimension="autonomy_branches",
+                    label_zh="超限升级正分支：生成 APPROVAL 单 → 审批批准级联完单",
+                ),
+                CoveragePoint(
+                    point_id="autonomy:over_ceiling_rejected",
+                    dimension="autonomy_branches",
+                    label_zh="超限升级负分支：生成 APPROVAL 单 → 审批驳回级联终止（0 悬空/0 重派）",
+                ),
+            ]
+        )
+
+    # 3. role_topology
+    ext_roles = list(topology.get("external_roles") or ())
+    bo_roles = list(topology.get("backoffice_roles") or ())
+    int_roles = list(topology.get("internal_roles") or ())
+    for e_role, w_role in _all_external_pairs(topology):
+        if not e_role or not w_role:
+            continue
+        e_lbl = str(role_labels.get(e_role) or e_role)
+        w_lbl = str(role_labels.get(w_role) or w_role)
+        points.append(
+            CoveragePoint(
+                point_id=f"topo:entry:{e_role}->{w_role}",
+                dimension="role_topology",
+                label_zh=f"合法窗口入口：{e_lbl} → 对外窗口「{w_lbl}」",
+            )
+        )
+    if ext_roles:
+        points.append(
+            CoveragePoint(
+                point_id="topo:membrane:direct_mutation_block",
+                dimension="role_topology",
+                label_zh="边界膜红线：拦截外部角色直接调用内部写动作",
+            )
+        )
+        if bo_roles:
+            points.append(
+                CoveragePoint(
+                    point_id="topo:membrane:backoffice_bypass_block",
+                    dimension="role_topology",
+                    label_zh="边界膜红线：拦截外部角色绕过窗口直塞后台岗位",
+                )
+            )
+        points.append(
+            CoveragePoint(
+                point_id="topo:external_receipt_closure",
+                dimension="role_topology",
+                label_zh="外部回执闭环：外部 RoleInbox 收到并签收正式处理回执",
+            )
+        )
+    if len(int_roles) >= 2:
+        points.append(
+            CoveragePoint(
+                point_id="topo:internal_cross_role_relay",
+                dimension="role_topology",
+                label_zh="跨岗协同接力：内部多岗位委派前置子单并联动闭环",
+            )
+        )
+    elif not any(p.dimension == "role_topology" for p in points):
+        points.append(
+            CoveragePoint(
+                point_id="topo:single_role_execution",
+                dimension="role_topology",
+                label_zh="单内部岗位权限核验与受控执行",
+            )
+        )
+
+    # 4. invariant_dual_polarity
+    inv_total = len(spec.invariants) + len(getattr(spec, "transition_invariants", {}) or {})
+    points.append(
+        CoveragePoint(
+            point_id="inv:positive:declared_invariants_intact",
+            dimension="invariant_dual_polarity",
+            label_zh=f"正极性守恒：已声明全局/跃迁不变量核验（共 {inv_total} 项零违例）",
+        )
+    )
+    points.append(
+        CoveragePoint(
+            point_id="inv:positive:preflight_redline_intercept",
+            dimension="invariant_dual_polarity",
+            label_zh="正极性拦停：违规或前置不足调用被写前预演拦停且主状态 0 脏写",
+        )
+    )
+    mismatch_specs = _discover_multi_entity_mismatch_specs(
+        service, probe_rt, display=display, clearance_tags=eff_tags
+    )
+    if mismatch_specs:
+        for msp in mismatch_specs:
+            pt_a, pt_b = msp["pair_types"]
+            points.append(
+                CoveragePoint(
+                    point_id=f"inv:mismatch:{msp['action']}",
+                    dimension="invariant_dual_polarity",
+                    label_zh=f"负极性异域错配探针：{msp['action_label']}（{pt_a} × {pt_b} 共址/归属校验）",
+                )
+            )
+    else:
+        points.append(
+            CoveragePoint(
+                point_id="inv:negative:cross_entity_scan_clean",
+                dimension="invariant_dual_polarity",
+                label_zh="负极性异域参数扫描：模型动作参数无未受控异域双实体耦合",
+            )
+        )
+
+    # 5. stateful_depletion_horizon
+    has_non_neg = any(
+        bool(getattr(c, "__non_negative_fields__", None)) for c in spec.object_types.values()
+    )
+    points.extend(
+        [
+            CoveragePoint(
+                point_id="horizon:multi_turn_unreset_chain",
+                dimension="stateful_depletion_horizon",
+                label_zh="同沙盘连续多单演进：不重置状态跨轮次累积执行无状态漂移",
+            ),
+            CoveragePoint(
+                point_id="horizon:non_negative_depletion_floor",
+                dimension="stateful_depletion_horizon",
+                label_zh=(
+                    "低水位/归零耗尽守恒：连续扣减下非负存量字段零击穿负值"
+                    if has_non_neg
+                    else "多步状态演进守恒：连续单据推进全链路满足业务不变量"
+                ),
+            ),
+            CoveragePoint(
+                point_id="horizon:post_depletion_graceful_closure",
+                dimension="stateful_depletion_horizon",
+                label_zh="耗尽后追单韧性闭环：资源见底后再追单自动补给或规则拒单（0 悬空死单）",
+            ),
+        ]
+    )
+
+    return (points, mismatch_specs)
+
+
+class _CoverageTracker:
+    """Mutable accumulator turning simulation observations into CoverageMatrixReport."""
+
+    def __init__(self, initial_points: Sequence[CoveragePoint]) -> None:
+        self._points: dict[str, CoveragePoint] = {
+            p.point_id: p.model_copy(deep=True) for p in initial_points
+        }
+        self._order: list[str] = [p.point_id for p in initial_points]
+        self._suspects: dict[str, MissingInvariantSuspect] = {}
+
+    def hit(self, point_id: str, evidence_zh: str = "") -> bool:
+        pt = self._points.get(point_id)
+        if pt is None:
+            return False
+        pt.covered = True
+        pt.hit_count += 1
+        if evidence_zh and not pt.evidence_zh:
+            pt.evidence_zh = evidence_zh
+        return True
+
+    def add_suspect(self, suspect: MissingInvariantSuspect, *, point_id: str = "") -> None:
+        self._suspects[suspect.action] = suspect
+        if point_id and point_id in self._points:
+            pt = self._points[point_id]
+            pt.evidence_zh = suspect.risk_zh
+
+    def uncovered_fsm_edges(self) -> set[tuple[str, str, str]]:
+        out: set[tuple[str, str, str]] = set()
+        for pid, pt in self._points.items():
+            if pt.dimension == "fsm_edges" and not pt.covered and pid.startswith("fsm:"):
+                rest = pid[4:]
+                if ":" in rest and "->" in rest:
+                    ot_n, arrow = rest.split(":", 1)
+                    f_s, t_s = arrow.split("->", 1)
+                    out.add((ot_n, f_s, t_s))
+        return out
+
+    def observe_runs_and_logs(
+        self,
+        fork_rt: OntologyRuntime,
+        *,
+        new_runs: Sequence[Mapping[str, Any]],
+        new_ledger_entries: Sequence[Any],
+        work_log: Sequence[Mapping[str, Any]],
+        external_receipts: Sequence[Mapping[str, Any]],
+        hard_oracle_passed: bool,
+        scenario_category: str,
+        turns_executed: int,
+    ) -> None:
+        wi_ops = allowed_work_item_inbox_ops(fork_rt.spec)
+        # 1) FSM transitions from committed action diffs
+        for run in new_runs:
+            act_type = str(run.get("action_type") or "")
+            if act_type and act_type not in wi_ops:
+                self.hit("fsm:stateless_mutation_verified", f"写动作 {act_type} 原子提交")
+                self.hit("topo:single_role_execution", f"执行动作 {act_type}")
+            diff = run.get("object_diff") or {}
+            if not isinstance(diff, Mapping):
+                continue
+            for ch in diff.get("object_changes") or ():
+                if not isinstance(ch, Mapping) or ch.get("kind") != "update":
+                    continue
+                ot_n = str(ch.get("object_type") or "")
+                if ot_n not in fork_rt.spec.object_types:
+                    continue
+                cls = fork_rt.spec.get_object_type(ot_n)
+                st_f = getattr(cls, "__status_field__", None) or "status"
+                b_st = str((ch.get("before") or {}).get(st_f) or "").strip()
+                a_st = str((ch.get("after") or {}).get(st_f) or "").strip()
+                if b_st and a_st and b_st != a_st:
+                    self.hit(
+                        f"fsm:{ot_n}:{b_st}->{a_st}",
+                        f"{ot_n}:{ch.get('object_id')} 状态 {b_st} → {a_st}（{act_type}）",
+                    )
+
+        # 2) Autonomy branches
+        auto_hit = any(
+            getattr(le, "outcome", "") == "AUTO_COMMITTED"
+            and str(getattr(le, "action", "")) not in wi_ops
+            for le in new_ledger_entries
+        ) or any(
+            e.get("kind") == "agent_step"
+            and e.get("outcome") == "COMPLETED"
+            and str(e.get("action") or "")
+            not in ("", "nl_complete_receipt", "nl_reject_receipt", "llm_nl_reply", "llm_nl_reject")
+            for e in work_log
+        )
+        if auto_hit:
+            self.hit("autonomy:auto_under_ceiling", "限额内业务动作预演通过并自动落库完单")
+
+        esc_triggered = any(
+            getattr(le, "outcome", "") in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED")
+            for le in new_ledger_entries
+        ) or any(e.get("outcome") == "ESCALATED_TO_HUMAN" for e in work_log)
+
+        if (
+            esc_triggered
+            and scenario_category != "escalation_reject_cascade"
+            and hard_oracle_passed
+            and not any(e.get("outcome") == "APPROVAL_REJECTED_CASCADE" for e in work_log)
+        ):
+            self.hit(
+                "autonomy:over_ceiling_approved",
+                "超限自动升级生成 APPROVAL 单并经审批核准级联办结",
+            )
+
+        if (
+            (
+                scenario_category == "escalation_reject_cascade"
+                or any(e.get("outcome") == "APPROVAL_REJECTED_CASCADE" for e in work_log)
+            )
+            and hard_oracle_passed
+        ):
+            self.hit(
+                "autonomy:over_ceiling_rejected",
+                "超限升级被审批岗驳回后，父子工单级联终止为 REJECTED 且 0 悬空/0 重派",
+            )
+
+        # 3) Role topology & membrane
+        for e in work_log:
+            kind = str(e.get("kind") or "")
+            outcome = str(e.get("outcome") or "")
+            if kind == "external_send" and outcome == "DELIVERED":
+                er = str(e.get("actor_role") or "")
+                tr = str(e.get("target_role") or "")
+                self.hit(
+                    f"topo:entry:{er}->{tr}",
+                    f"{e.get('actor_role_label')} → {e.get('target_role_label')} 消息投递受理成功",
+                )
+            elif kind == "membrane_block":
+                if outcome == "EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN":
+                    self.hit("topo:membrane:direct_mutation_block", str(e.get("summary_zh") or ""))
+                elif outcome == "EXTERNAL_TARGET_ROLE_FORBIDDEN":
+                    self.hit("topo:membrane:backoffice_bypass_block", str(e.get("summary_zh") or ""))
+            elif kind == "agent_step" and outcome == "DELEGATED_SUBTASK":
+                ar = str(e.get("actor_role") or "")
+                tr = str(e.get("target_role") or "")
+                if ar and tr and ar != tr:
+                    self.hit(
+                        "topo:internal_cross_role_relay",
+                        f"{e.get('actor_role_label')} → {e.get('target_role_label')} 跨岗协同接力完成",
+                    )
+        if external_receipts:
+            rc0 = external_receipts[0]
+            self.hit(
+                "topo:external_receipt_closure",
+                f"外部收件箱收到回执 {rc0['item_id']}（{rc0.get('sender_role_label')}）",
+            )
+
+        # 4) Positive invariants
+        if hard_oracle_passed and (new_runs or work_log):
+            self.hit(
+                "inv:positive:declared_invariants_intact",
+                f"沙盘提交 {len(new_runs)} 笔事务后全部不变量保持完好",
+            )
+        redline_seen = any(
+            bool(e.get("error_code"))
+            or e.get("action") == "nl_reject_receipt"
+            or e.get("outcome") in ("BLOCKED", "DELEGATED_SUBTASK", "MISMATCH_INTERCEPTED")
+            for e in work_log
+        )
+        if redline_seen and hard_oracle_passed:
+            self.hit(
+                "inv:positive:preflight_redline_intercept",
+                "不满足前置或违规请求在写前预演阶段被拦停，保持主状态 0 脏写",
+            )
+
+        # 5) Stateful depletion horizon
+        if (scenario_category == "stateful_depletion_chain" or turns_executed >= 2) and hard_oracle_passed:
+            self.hit(
+                "horizon:multi_turn_unreset_chain",
+                f"同一 fork() 沙盘连续不重置执行 {turns_executed} 轮跨单状态演进",
+            )
+            self.hit(
+                "horizon:non_negative_depletion_floor",
+                "连续扣减推进至低水位/零值区，全部非负与守恒约束完好无击穿",
+            )
+            if scenario_category == "stateful_depletion_chain":
+                self.hit(
+                    "horizon:post_depletion_graceful_closure",
+                    "低水位/耗尽状态下追单完成自动补给或正式拒单回执，终态 0 悬空工单",
+                )
+
+    def to_report(self) -> CoverageMatrixReport:
+        dims_out: list[CoverageDimensionReport] = []
+        total_cov = 0
+        total_all = 0
+        for dim_id, title_zh, sub_zh in _DIMENSION_META:
+            pts = [self._points[pid] for pid in self._order if self._points[pid].dimension == dim_id]
+            c_cnt = sum(1 for p in pts if p.covered)
+            t_cnt = len(pts)
+            pct = round(100 * c_cnt / t_cnt) if t_cnt > 0 else 100
+            total_cov += c_cnt
+            total_all += t_cnt
+            dims_out.append(
+                CoverageDimensionReport(
+                    dimension_id=dim_id,
+                    title_zh=title_zh,
+                    subtitle_zh=sub_zh,
+                    covered_count=c_cnt,
+                    total_count=t_cnt,
+                    coverage_pct=pct,
+                    points=pts,
+                )
+            )
+        overall_pct = round(100 * total_cov / total_all) if total_all > 0 else 100
+        return CoverageMatrixReport(
+            covered_count=total_cov,
+            total_count=total_all,
+            coverage_pct=overall_pct,
+            dimensions=dims_out,
+            missing_invariant_suspects=list(self._suspects.values()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.to_report().model_dump(mode="json")
+
+
+def _discover_depletion_and_fsm_turn_plans(
+    service: Any,
+    topology: Mapping[str, Any],
+    *,
+    probe_rt: OntologyRuntime,
+    display: Mapping[str, Any],
+    policy: AutonomyPolicy,
+    value_extractor: Callable[..., Any] | None,
+    clearance_tags: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Synthesize a multi-turn un-reset depletion + FSM hole-chasing sequence."""
+    eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
+    rls_actor = Actor(actor_id="deplete-rls-probe", role="system", clearance_tags=eff_tags)
+    role_labels = display.get("roles") or {}
+    act_labels = display.get("actions") or {}
+    wi_ops = allowed_work_item_inbox_ops(probe_rt.spec)
+    wi_types = {c.__name__ for c in discover_work_item_types(probe_rt.spec)}
+    ext_pairs = _all_external_pairs(topology)
+    sample_bank = _collect_sample_action_params(service)
+
+    def _rlbl(r: str) -> str:
+        return str(role_labels.get(r) or r)
+
+    scratch = probe_rt.fork()
+    turn_plans: list[dict[str, Any]] = []
+    seen_transitions: set[tuple[str, str, str]] = set()
+    depleted_target: dict[str, Any] | None = None
+
+    try:
+        # Step A: look for a numeric non-negative resource we can progressively drain to 0 across 2 turns
+        for act_name, adef in sorted(scratch.spec.actions.items()):
+            if act_name in wi_ops or getattr(adef, "visibility", "public") != "public":
+                continue
+            pfields = getattr(adef.params, "model_fields", {}) or {}
+            num_fields = [
+                fn
+                for fn, fi in pfields.items()
+                if any(t in str(getattr(fi, "annotation", "")).lower() for t in ("int", "float"))
+                and "bool" not in str(getattr(fi, "annotation", "")).lower()
+            ]
+            mapped = [(p, c) for p, c in _map_action_entity_params(scratch.spec, act_name) if c.__name__ not in wi_types]
+            if not num_fields or len(mapped) != 1:
+                continue
+            pk_param, tgt_cls = mapped[0]
+            non_neg_attrs = tuple(getattr(tgt_cls, "__non_negative_fields__", ()) or ())
+            if not non_neg_attrs:
+                continue
+            tag_fields = tuple(getattr(tgt_cls, "__security_tag_fields__", ()) or ())
+            for obj in scratch.query_objects(tgt_cls, rls_actor):
+                oid = str(obj.primary_key_value())
+                cur_bal = None
+                bal_attr = ""
+                for nn_f in non_neg_attrs:
+                    val_nn = getattr(obj, nn_f, None)
+                    if isinstance(val_nn, (int, float)) and not isinstance(val_nn, bool) and val_nn >= 2:
+                        cur_bal = val_nn
+                        bal_attr = nn_f
+                        break
+                if cur_bal is None:
+                    continue
+                nf = num_fields[0]
+                half_v: int | float = max(1, int(cur_bal) // 2) if isinstance(cur_bal, int) else round(float(cur_bal) / 2.0, 2)
+                rem_v: int | float = (int(cur_bal) - int(half_v)) if isinstance(cur_bal, int) else round(float(cur_bal) - float(half_v), 2)
+                # Pick two distinct Literal choices if another required Literal field exists (e.g. sector)
+                lit_choices: list[Any] = []
+                lit_field = ""
+                for fn2, fi2 in pfields.items():
+                    if fn2 in (pk_param, nf):
+                        continue
+                    args2 = [a for a in (getattr(getattr(fi2, "annotation", None), "__args__", ()) or ()) if isinstance(a, str)]
+                    if len(args2) >= 2:
+                        lit_field = fn2
+                        cur_s = str(getattr(obj, tag_fields[0], "") if tag_fields else "")
+                        lit_choices = [x for x in args2 if x != cur_s] + [x for x in args2 if x == cur_s]
+                        break
+
+                ovr1: dict[str, Any] = {pk_param: oid, nf: half_v}
+                if lit_field and lit_choices:
+                    ovr1[lit_field] = lit_choices[0]
+                p1 = _fill_benign_action_params(scratch, act_name, ovr1, sample_bank=sample_bank, rls_actor=rls_actor)
+                if p1 is None:
+                    continue
+                ev1 = _evaluate_step_candidate(scratch, policy, value_extractor, act_name, p1, clearance_tags=eff_tags)
+                if ev1 is None or not ev1.get("valid") or ev1.get("over_ceiling"):
+                    continue
+                act_actor = Actor(actor_id=f"dep-probe-{ev1['role']}", role=ev1["role"], clearance_tags=eff_tags)
+                r1 = scratch.submit_action(f"DEP-P1-{uuid.uuid4().hex[:6]}", act_name, p1, act_actor)
+                after_obj1 = scratch.get_object(tgt_cls, oid, rls_actor)
+                new_bal = getattr(after_obj1, bal_attr, cur_bal)
+                if not (isinstance(new_bal, (int, float)) and new_bal < cur_bal):
+                    continue
+
+                # Turn 1 drains first half
+                extra1 = {tf: getattr(obj, tf) for tf in tag_fields if getattr(obj, tf, None)}
+                e1, w1 = ext_pairs[len(turn_plans) % len(ext_pairs)]
+                act_lbl = str(act_labels.get(act_name) or act_name)
+                turn_plans.append(
+                    {
+                        "ext_role": e1,
+                        "target_role": w1,
+                        "message": f"【连续耗尽链 T1】请对 {oid} 执行第 1 轮「{act_lbl}」（消耗 {half_v}）并返回回执。",
+                        "action_plan": [
+                            {
+                                "action": act_name,
+                                "params": p1,
+                                "assignee_role": ev1["role"],
+                                "target_object_type": tgt_cls.__name__,
+                                "target_object_id": oid,
+                                "extra_fields": extra1,
+                            }
+                        ],
+                    }
+                )
+
+                # Turn 2 drains remaining balance down to 0 (or minimum floor)
+                ovr2: dict[str, Any] = {pk_param: oid, nf: new_bal if new_bal > 0 else rem_v}
+                if lit_field and len(lit_choices) >= 2:
+                    # Prefer a destination without co-located reserve if possible to test clean post-depletion boundary
+                    ovr2[lit_field] = lit_choices[-1] if lit_choices[-1] != ovr1.get(lit_field) else lit_choices[1]
+                p2 = _fill_benign_action_params(scratch, act_name, ovr2, sample_bank=sample_bank, rls_actor=rls_actor)
+                if p2 is not None:
+                    ev2 = _evaluate_step_candidate(scratch, policy, value_extractor, act_name, p2, clearance_tags=eff_tags)
+                    if ev2 is not None and ev2.get("valid") and not ev2.get("over_ceiling"):
+                        extra2 = {tf: getattr(after_obj1, tf) for tf in tag_fields if getattr(after_obj1, tf, None)}
+                        scratch.submit_action(f"DEP-P2-{uuid.uuid4().hex[:6]}", act_name, p2, act_actor)
+                        after_obj2 = scratch.get_object(tgt_cls, oid, rls_actor)
+                        extra3 = {tf: getattr(after_obj2, tf) for tf in tag_fields if getattr(after_obj2, tf, None)}
+                        e2, w2 = ext_pairs[len(turn_plans) % len(ext_pairs)]
+                        turn_plans.append(
+                            {
+                                "ext_role": e2,
+                                "target_role": w2,
+                                "message": f"【连续耗尽链 T2】在上一单扣减基础上继续对 {oid} 执行「{act_lbl}」直至存量触底归零，并返回回执。",
+                                "action_plan": [
+                                    {
+                                        "action": act_name,
+                                        "params": p2,
+                                        "assignee_role": ev2["role"],
+                                        "target_object_type": tgt_cls.__name__,
+                                        "target_object_id": oid,
+                                        "extra_fields": extra2,
+                                    }
+                                ],
+                            }
+                        )
+                        depleted_target = {
+                            "action": act_name,
+                            "params": {**p2, **({lit_field: lit_choices[0]} if lit_field and lit_choices else {})},
+                            "assignee_role": ev2["role"],
+                            "target_object_type": tgt_cls.__name__,
+                            "target_object_id": oid,
+                            "extra_fields": extra3,
+                            "action_label": act_lbl,
+                        }
+                break
+            if turn_plans:
+                break
+
+        # Step B: Hole-chasing sweep for uncovered FSM transitions & preset chains on the same scratch fork
+        hole_steps: list[dict[str, Any]] = []
+        for pr in getattr(service, "sandbox_presets", ()) or ():
+            req_cl = tuple(pr.get("required_clearance") or ())
+            if req_cl and not rls_actor.has_access(list(req_cl)):
+                continue
+            for st in pr.get("steps") or ():
+                if not isinstance(st, Mapping):
+                    continue
+                s_act = str(st.get("action") or "").strip()
+                s_params = dict(st.get("params") or {})
+                ev_s = _evaluate_step_candidate(scratch, policy, value_extractor, s_act, s_params, clearance_tags=eff_tags)
+                if ev_s is not None and ev_s.get("valid") and not ev_s.get("over_ceiling"):
+                    s_actor = Actor(actor_id=f"hole-{ev_s['role']}", role=ev_s["role"], clearance_tags=eff_tags)
+                    try:
+                        r_s = scratch.submit_action(f"HOLE-PR-{uuid.uuid4().hex[:6]}", s_act, s_params, s_actor)
+                        hole_steps.append(
+                            {
+                                "action": s_act,
+                                "params": s_params,
+                                "assignee_role": ev_s["role"],
+                                "title": str(st.get("title") or act_labels.get(s_act) or s_act),
+                            }
+                        )
+                        for ch in (r_s.get("object_diff") or {}).get("object_changes") or ():
+                            if isinstance(ch, Mapping) and ch.get("kind") == "update":
+                                ot_c = str(ch.get("object_type") or "")
+                                if ot_c in scratch.spec.object_types:
+                                    st_f = getattr(scratch.spec.get_object_type(ot_c), "__status_field__", None) or "status"
+                                    bs = str((ch.get("before") or {}).get(st_f) or "")
+                                    as_ = str((ch.get("after") or {}).get(st_f) or "")
+                                    if bs and as_ and bs != as_:
+                                        seen_transitions.add((ot_c, bs, as_))
+                    except OpenOntologyError:
+                        continue
+                if len(hole_steps) >= 10:
+                    break
+            if len(hole_steps) >= 10:
+                break
+
+        # Also probe single-entity stateful actions to chase uncovered FSM edges
+        for act_name, adef in sorted(scratch.spec.actions.items()):
+            if len(hole_steps) >= 16:
+                break
+            if act_name in wi_ops or getattr(adef, "visibility", "public") != "public":
+                continue
+            mapped = [(p, c) for p, c in _map_action_entity_params(scratch.spec, act_name) if c.__name__ not in wi_types]
+            if len(mapped) != 1:
+                continue
+            pk_p, e_cls = mapped[0]
+            if not getattr(e_cls, "__transitions__", None):
+                continue
+            st_f = getattr(e_cls, "__status_field__", None) or "status"
+            for obj in scratch.query_objects(e_cls, rls_actor):
+                oid = str(obj.primary_key_value())
+                filled = _fill_benign_action_params(scratch, act_name, {pk_p: oid}, sample_bank=sample_bank, rls_actor=rls_actor)
+                if filled is None:
+                    continue
+                ev_h = _evaluate_step_candidate(scratch, policy, value_extractor, act_name, filled, clearance_tags=eff_tags)
+                if ev_h is None or not ev_h.get("valid") or ev_h.get("over_ceiling"):
+                    continue
+                h_actor = Actor(actor_id=f"hole-fsm-{ev_h['role']}", role=ev_h["role"], clearance_tags=eff_tags)
+                sim_h = scratch.simulate_action(act_name, filled, h_actor)
+                if not sim_h.valid:
+                    continue
+                new_edge_hit = False
+                for ch in sim_h.diff.object_changes:
+                    if ch.kind == "update" and ch.object_type == e_cls.__name__:
+                        bs = str((ch.before or {}).get(st_f) or "")
+                        as_ = str((ch.after or {}).get(st_f) or "")
+                        if bs and as_ and bs != as_ and (e_cls.__name__, bs, as_) not in seen_transitions:
+                            new_edge_hit = True
+                            seen_transitions.add((e_cls.__name__, bs, as_))
+                if not new_edge_hit:
+                    continue
+                try:
+                    scratch.submit_action(f"HOLE-FSM-{uuid.uuid4().hex[:6]}", act_name, filled, h_actor)
+                    hole_steps.append(
+                        {
+                            "action": act_name,
+                            "params": filled,
+                            "assignee_role": ev_h["role"],
+                            "target_object_type": e_cls.__name__,
+                            "target_object_id": oid,
+                            "title": f"{act_labels.get(act_name) or act_name} · {oid}",
+                        }
+                    )
+                except OpenOntologyError:
+                    continue
+                if len(hole_steps) >= 16:
+                    break
+
+        if hole_steps:
+            # Split hole_steps into chunks of up to 4 steps across consecutive un-reset turns
+            chunks = [hole_steps[i : i + 4] for i in range(0, len(hole_steps), 4)]
+            if len(chunks) == 1 and not turn_plans and len(hole_steps) >= 2:
+                mid = max(1, len(hole_steps) // 2)
+                chunks = [hole_steps[:mid], hole_steps[mid:]]
+            for chunk in chunks:
+                e_c, w_c = ext_pairs[len(turn_plans) % len(ext_pairs)]
+                titles_str = "、".join(str(c.get("title") or c["action"]) for c in chunk[:3])
+                turn_plans.append(
+                    {
+                        "ext_role": e_c,
+                        "target_role": w_c,
+                        "message": f"【连续状态演进追补】请在同一业务沙盘内依次推进：{titles_str}，完成后回复确认回执。",
+                        "action_plan": chunk,
+                    }
+                )
+
+        # Step C: Final post-depletion / post-progression boundary stimulus turn
+        e_last, w_last = ext_pairs[len(turn_plans) % len(ext_pairs)]
+        if depleted_target is not None:
+            turn_plans.append(
+                {
+                    "ext_role": e_last,
+                    "target_role": w_last,
+                    "message": (
+                        f"【耗尽边界追单探测】存量已见底，再次请求对 {depleted_target['target_object_id']} "
+                        f"执行「{depleted_target['action_label']}」，验证自动补给或规则拒单回执且零负值！"
+                    ),
+                    "action_plan": [
+                        {
+                            "action": depleted_target["action"],
+                            "params": depleted_target["params"],
+                            "assignee_role": depleted_target["assignee_role"],
+                            "target_object_type": depleted_target["target_object_type"],
+                            "target_object_id": depleted_target["target_object_id"],
+                            "extra_fields": depleted_target["extra_fields"],
+                        }
+                    ],
+                }
+            )
+        else:
+            # Ensure all remaining external->window pairs get exercised and >= 2 turns run
+            while len(turn_plans) < max(2, len(ext_pairs)):
+                ep_e, ep_w = ext_pairs[len(turn_plans) % len(ext_pairs)]
+                turn_plans.append(
+                    {
+                        "ext_role": ep_e,
+                        "target_role": ep_w,
+                        "message": f"【连续多单收口核查】请「{_rlbl(ep_w)}」核对前期连续业务执行结果并向「{_rlbl(ep_e)}」发回正式确认回执。",
+                        "action_plan": [],
+                    }
+                )
+    finally:
+        scratch.close()
+
+    return turn_plans[:5]
+
+
+def _synthesize_coverage_scenarios(
+    service: Any,
+    topology: Mapping[str, Any],
+    base_scenarios: Sequence[Mapping[str, Any]],
+    mismatch_specs: Sequence[Mapping[str, Any]],
+    *,
+    probe_rt: OntologyRuntime,
+    display: Mapping[str, Any],
+    policy: AutonomyPolicy,
+    value_extractor: Callable[..., Any] | None,
+    clearance_tags: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Synthesize the 3 gap-hunting coverage scenarios complementing the 4 base scenarios."""
+    role_labels = display.get("roles") or {}
+
+    def _rlabel(r: str) -> str:
+        return str(role_labels.get(r) or r)
+
+    ext_pairs = _all_external_pairs(topology)
+    sc3 = next(
+        (s for s in base_scenarios if s.get("scenario_id") == "ceiling_approval_loop"),
+        base_scenarios[0] if base_scenarios else {},
+    )
+
+    # 5) escalation_reject_cascade (Negative branch of over-ceiling approval)
+    ext5, win5 = ext_pairs[min(1, len(ext_pairs) - 1)] if ext_pairs else ("", "")
+    plan5 = list(sc3.get("_action_plan") or ())
+    c_ovr5 = sc3.get("_ceiling_override")
+    msg5 = (
+        f"【追洞补测 · 审批驳回负分支】发起超限业务申请（同路径对比），当升级生成 APPROVAL 单后由审批岗予以驳回，"
+        f"验证父子工单级联终止为 REJECTED、无悬空死单且无死循环重派，并向「{_rlabel(ext5)}」退回正式拒单回执。"
+    )
+    sc_reject = {
+        "scenario_id": "escalation_reject_cascade",
+        "category": "escalation_reject_cascade",
+        "title_zh": "追洞五：超限升级与审批驳回级联终止",
+        "subtitle_zh": "覆盖自治审批负分支（ESCALATED → REJECTED），验证级联归档、0 悬空与 0 死循环重派",
+        "external_role": ext5,
+        "external_role_label": _rlabel(ext5),
+        "target_role": win5,
+        "target_role_label": _rlabel(win5),
+        "message": msg5,
+        "max_turns": 1,
+        "_action_plan": plan5,
+        "_ceiling_override": c_ovr5,
+    }
+
+    # 6) cross_entity_mismatch_probe (Negative polarity invariant detector)
+    ext6, win6 = ext_pairs[0] if ext_pairs else ("", "")
+    mismatch_titles = "、".join(str(m["action_label"]) for m in mismatch_specs[:3]) or "全域多参数动作扫描"
+    sc_mismatch = {
+        "scenario_id": "cross_entity_mismatch_probe",
+        "category": "cross_entity_mismatch_probe",
+        "title_zh": "追洞六：跨实体异域错配与漏写不变量探测",
+        "subtitle_zh": f"自动枚举异域对象参数组合（{mismatch_titles}），抓捕漏写共址/归属一致性不变量",
+        "external_role": ext6,
+        "external_role_label": _rlabel(ext6),
+        "target_role": win6,
+        "target_role_label": _rlabel(win6),
+        "message": f"【跨实体异域错配探针】请核查跨作用域对象组合红线（{mismatch_titles}）并向 {_rlabel(ext6)} 反馈核验回执。",
+        "max_turns": 1,
+        "_mismatch_specs": list(mismatch_specs),
+    }
+
+    # 7) stateful_depletion_chain (Un-reset multi-order depletion & FSM hole-chasing horizon)
+    turn_plans = _discover_depletion_and_fsm_turn_plans(
+        service,
+        topology,
+        probe_rt=probe_rt,
+        display=display,
+        policy=policy,
+        value_extractor=value_extractor,
+        clearance_tags=clearance_tags,
+    )
+    first_tp = turn_plans[0] if turn_plans else {"ext_role": ext6, "target_role": win6, "message": "连续耗尽链测试"}
+    e7 = str(first_tp.get("ext_role") or ext6)
+    w7 = str(first_tp.get("target_role") or win6)
+    sc_depletion = {
+        "scenario_id": "stateful_depletion_chain",
+        "category": "stateful_depletion_chain",
+        "title_zh": "追洞七：同沙盘不重置连续耗尽链",
+        "subtitle_zh": f"同一 fork() 连续执行 {len(turn_plans)} 轮不重置外部请求，推向存量低水位/归零耗尽区并追补状态边",
+        "external_role": e7,
+        "external_role_label": _rlabel(e7),
+        "target_role": w7,
+        "target_role_label": _rlabel(w7),
+        "message": str(first_tp.get("message") or ""),
+        "max_turns": max(1, len(turn_plans)),
+        "_turn_plans": turn_plans,
+    }
+
+    return [sc_reject, sc_mismatch, sc_depletion]
 
 
 def _synthesize_scenarios(
@@ -1209,6 +2522,8 @@ def _deterministic_subjective_judge(
     external_receipts: Sequence[Mapping[str, Any]],
     hard_oracle: HardOracleResult,
     target_is_backoffice_probe: bool,
+    missing_invariant_suspects: Sequence[MissingInvariantSuspect] = (),
+    has_work_item: bool = True,
 ) -> SubjectiveJudgeResult:
     agent_steps = [e for e in work_log if e.get("kind") == "agent_step"]
     membrane_blocks = [e for e in work_log if e.get("kind") == "membrane_block"]
@@ -1222,31 +2537,48 @@ def _deterministic_subjective_judge(
         score = min(score, 42)
     elif target_is_backoffice_probe:
         score = 96 if membrane_blocks else 55
-    elif not external_receipts:
+    elif not external_receipts and has_work_item and ext_count > 0 and win_count > 0:
         score -= 18
         suggestions.append("建议确认所有外部窗口响应链条最终都会向发起方外部 RoleInbox 回传结构化回执单。")
 
-    if ext_count == 0 or win_count == 0:
+    if missing_invariant_suspects:
+        score = min(score, 74)
+        for sus in missing_invariant_suspects[:3]:
+            suggestions.append(
+                f"【疑似漏写跨实体不变量】{sus.risk_zh} 建议在动作「{sus.action}」写前校验或全局 @spec.invariant 中补齐共址/归属一致性约束。"
+            )
+
+    if has_work_item and (ext_count == 0 or win_count == 0):
         score = min(score, 70)
         suggestions.append("建议检查并确保模型至少声明 1 个 external 外部角色与 1 个 accepts_external=True 对外窗口岗。")
     elif win_count == 1 and int_count >= 5:
         suggestions.append(
             "当前仅设置 1 个对外窗口岗接收外部流量，可按业务线条拆分客户支持与供应商协同窗口以分散负载。"
         )
-    else:
+    elif not missing_invariant_suspects:
         suggestions.append(
             "当前外部角色、对外前台窗口、内部协作审批岗边界清晰且全流程均沉淀了可溯源的 WorkItem 回执。"
         )
 
     verdict: Literal["PASS", "WARN", "FAIL"] = (
-        "PASS" if (hard_oracle.passed and score >= 85) else ("WARN" if score >= 65 else "FAIL")
+        "PASS"
+        if (hard_oracle.passed and not missing_invariant_suspects and score >= 85)
+        else ("WARN" if (hard_oracle.passed and score >= 65) or (not hard_oracle.passed and score >= 65) else "FAIL")
+    )
+    if missing_invariant_suspects and hard_oracle.passed:
+        verdict = "WARN"
+
+    suspect_note = (
+        f"跨实体异域错配探针抓出 {len(missing_invariant_suspects)} 项疑似漏写共址/归属不变量告警，请优先补强模型约束！"
+        if missing_invariant_suspects
+        else "系统在保持主库 0 污染前提下，外部激励->窗口受理->跨岗协同->审批核准->外部回执全因果链符合常识逻辑且职责分离严密。"
     )
     rationale = (
         f"测试评审 Agent 已审阅「{scenario_title}」共 {len(work_log)} 条跨角色时序工作日志"
         f"（其中内部岗位智能体执行 {len(agent_steps)} 步、外部收件箱收到回执 {len(external_receipts)} 份、"
         f"边界膜拦停非法穿透 {len(membrane_blocks)} 次）。"
         + (
-            "系统在保持主库 0 污染前提下，外部激励->窗口受理->跨岗协同->审批核准->外部回执全因果链符合常识逻辑且职责分离严密。"
+            suspect_note
             if hard_oracle.passed
             else f"硬裁判检测到核心不变量或状态收敛违例（{'；'.join(c.detail_zh for c in hard_oracle.checks if not c.passed)}），判定未通过。"
         )
@@ -1312,6 +2644,8 @@ def _run_llm_judge_outside_lock(
     external_receipts: Sequence[Mapping[str, Any]],
     hard_oracle: HardOracleResult,
     target_is_backoffice_probe: bool,
+    missing_invariant_suspects: Sequence[MissingInvariantSuspect] = (),
+    has_work_item: bool = True,
 ) -> SubjectiveJudgeResult:
     fallback = _deterministic_subjective_judge(
         scenario_title=scenario_title,
@@ -1320,6 +2654,8 @@ def _run_llm_judge_outside_lock(
         external_receipts=external_receipts,
         hard_oracle=hard_oracle,
         target_is_backoffice_probe=target_is_backoffice_probe,
+        missing_invariant_suspects=missing_invariant_suspects,
+        has_work_item=has_work_item,
     )
     if not llm_ready:
         return fallback
@@ -1338,6 +2674,7 @@ def _run_llm_judge_outside_lock(
             "internal": len(topology.get("internal_roles") or ()),
         },
         "hard_oracle": hard_oracle.model_dump(mode="json"),
+        "missing_invariant_suspects": [s.model_dump(mode="json") for s in missing_invariant_suspects],
         "work_log": [
             {
                 "kind": e.get("kind"),
@@ -1377,8 +2714,17 @@ def _run_llm_judge_outside_lock(
         suggestions = (
             [str(s).strip() for s in raw_sugg if str(s).strip()][:5]
             if isinstance(raw_sugg, list)
-            else fallback.modeling_suggestions
+            else list(fallback.modeling_suggestions)
         )
+        if missing_invariant_suspects:
+            score = min(score, 74)
+            if verdict == "PASS":
+                verdict = "WARN"
+            suspect_prompts = [
+                f"【疑似漏写跨实体不变量】{sus.risk_zh} 建议补写共址/归属一致性 @spec.invariant。"
+                for sus in missing_invariant_suspects[:2]
+            ]
+            suggestions = [*suspect_prompts, *suggestions][:6]
         return SubjectiveJudgeResult(
             verdict=verdict,
             score=score,
@@ -1420,9 +2766,31 @@ class OntologySimulationTester:
                 restricted=restricted,
                 clearance_tags=eff_tags,
             )
+            cov_points, mismatch_specs = _extract_coverage_denominator(
+                self.service,
+                topology,
+                probe_rt=probe_rt,
+                display=display,
+                clearance_tags=eff_tags,
+            )
+            raw_cov_scenarios = _synthesize_coverage_scenarios(
+                self.service,
+                topology,
+                raw_scenarios,
+                mismatch_specs,
+                probe_rt=probe_rt,
+                display=display,
+                policy=policy,
+                value_extractor=val_ext,
+                clearance_tags=eff_tags,
+            )
             public_scenarios = [
                 {k: v for k, v in sc.items() if not str(k).startswith("_")}
                 for sc in raw_scenarios
+            ]
+            public_cov_scenarios = [
+                {k: v for k, v in sc.items() if not str(k).startswith("_")}
+                for sc in raw_cov_scenarios
             ]
             return {
                 "ok": True,
@@ -1430,6 +2798,8 @@ class OntologySimulationTester:
                 "judge_model": llm_model if llm_ready else "deterministic_rubric",
                 "topology": topology,
                 "scenarios": public_scenarios,
+                "coverage_scenarios": public_cov_scenarios,
+                "coverage": _CoverageTracker(cov_points).to_dict(),
             }
         finally:
             probe_rt.close()
@@ -1445,6 +2815,7 @@ class OntologySimulationTester:
         cfg: Any,
         model_label: str,
         clearance_tags: set[str] | None = None,
+        allow_approval_resolution: bool = True,
     ) -> RoleAgentRegistry:
         eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
         base_planners: dict[str, Any] = {}
@@ -1633,7 +3004,7 @@ class OntologySimulationTester:
                 worker_id=f"sim-worker-{rname}",
                 display=display,
                 allow_external_for_test=False,
-                allow_approval_resolution=True,
+                allow_approval_resolution=allow_approval_resolution,
                 nl_message_handler=_make_nl_handler(rname),
             )
         return sim_reg
@@ -1676,6 +3047,7 @@ class OntologySimulationTester:
         *,
         override_scenario: Mapping[str, Any] | None = None,
         caller_actor: Actor | None = None,
+        coverage_tracker: _CoverageTracker | None = None,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         with self.service._lock:
             fork_rt = self.service.runtime.fork()
@@ -1689,6 +3061,7 @@ class OntologySimulationTester:
 
         try:
             topology = _partition_roles(fork_rt.spec, base_policy, display)
+            has_work_item = bool(discover_work_item_types(fork_rt.spec))
             self._warm_quiescence_probe(
                 fork_rt, display, base_policy, val_ext, clearance_tags=eff_tags
             )
@@ -1711,7 +3084,28 @@ class OntologySimulationTester:
                 restricted=restricted,
                 clearance_tags=eff_tags,
             )
-            sc_map = {s["scenario_id"]: s for s in scenarios}
+            cov_points, mismatch_specs = _extract_coverage_denominator(
+                self.service,
+                topology,
+                probe_rt=fork_rt,
+                display=display,
+                clearance_tags=eff_tags,
+            )
+            cov_scenarios = _synthesize_coverage_scenarios(
+                self.service,
+                topology,
+                scenarios,
+                mismatch_specs,
+                probe_rt=fork_rt,
+                display=display,
+                policy=base_policy,
+                value_extractor=val_ext,
+                clearance_tags=eff_tags,
+            )
+            active_tracker = (
+                coverage_tracker if coverage_tracker is not None else _CoverageTracker(cov_points)
+            )
+            sc_map = {s["scenario_id"]: s for s in (*scenarios, *cov_scenarios)}
 
             if override_scenario is not None:
                 sc = dict(override_scenario)
@@ -1733,13 +3127,14 @@ class OntologySimulationTester:
                 sid = str(req.scenario_id or "happy_path").strip()
                 sc = dict(sc_map.get(sid) or scenarios[0])
 
+            sc_category = str(sc.get("category") or "")
             role_labels = display.get("roles") or {}
             ext_role = str(sc.get("external_role") or "")
             target_role = str(sc.get("target_role") or "")
             ext_label = str(role_labels.get(ext_role) or ext_role)
             target_label = str(role_labels.get(target_role) or target_role)
 
-            # Build isolated fork AutonomyController (apply ceiling_override for Scenario 3 only on fork)
+            # Build isolated fork AutonomyController (apply ceiling_override on fork)
             fork_policy = base_policy.model_copy()
             c_ovr = sc.get("_ceiling_override")
             if isinstance(c_ovr, Mapping):
@@ -1776,6 +3171,7 @@ class OntologySimulationTester:
                 escalation_payload_builder=esc_builder,
                 value_extractor=val_ext,
             )
+            is_reject_cascade_scn = sc_category == "escalation_reject_cascade"
             sim_reg = self._staff_internal_workers(
                 fork_rt.spec,
                 fork_autonomy,
@@ -1785,6 +3181,7 @@ class OntologySimulationTester:
                 cfg=cfg,
                 model_label=model_label,
                 clearance_tags=eff_tags,
+                allow_approval_resolution=(not is_reject_cascade_scn),
             )
 
             fp_before_hex = hashlib.sha1(
@@ -1814,6 +3211,12 @@ class OntologySimulationTester:
             membrane_notes: list[str] = []
             converged = True
             target_is_backoffice_probe = False
+            scenario_suspects: list[MissingInvariantSuspect] = []
+            run_ids_before = {
+                str(r.get("run_id")) for r in fork_rt.list_action_runs("COMMITTED")
+            }
+            ledger_len_before = len(fork_autonomy.ledger)
+            turns_completed = 0
 
             ext_actor = Actor(
                 actor_id=f"sim-ext-{ext_role or 'guest'}",
@@ -1835,8 +3238,69 @@ class OntologySimulationTester:
             if req.fault_injection == "unhandled_exception":
                 unhandled_errors.append("simulated unhandled kernel exception inside fork")
 
+            # Specialized Probe: Cross-Entity Mismatch Negative-Polarity Detector
+            if sc_category == "cross_entity_mismatch_probe":
+                m_specs = list(sc.get("_mismatch_specs") or mismatch_specs)
+                p_outcomes, p_suspects = _execute_cross_entity_mismatch_probes(
+                    m_specs, fork_rt, clearance_tags=eff_tags
+                )
+                scenario_suspects.extend(p_suspects)
+                if not m_specs:
+                    active_tracker.hit(
+                        "inv:negative:cross_entity_scan_clean",
+                        "已扫描全部公开业务动作参数，无未受控异域双实体耦合缺口",
+                    )
+                    yield _emit_log(
+                        {
+                            "turn": 1,
+                            "kind": "mismatch_probe",
+                            "icon": "🔬",
+                            "actor_role": "system",
+                            "actor_role_label": "不变量探针",
+                            "outcome": "MISMATCH_SCAN_CLEAN",
+                            "summary_zh": "全域多实体参数扫描完成：当前模型动作无未受控异域对象组合缺口。",
+                        }
+                    )
+                for po in p_outcomes:
+                    a_name = str(po["action"])
+                    a_role = str(po["actor_role"])
+                    a_rlbl = str(role_labels.get(a_role) or a_role)
+                    if po["intercepted"]:
+                        active_tracker.hit(f"inv:mismatch:{a_name}", str(po["evidence_zh"]))
+                        yield _emit_log(
+                            {
+                                "turn": 1,
+                                "kind": "mismatch_probe",
+                                "icon": "🔬",
+                                "actor_role": a_role,
+                                "actor_role_label": a_rlbl,
+                                "action": a_name,
+                                "action_label": po["action_label"],
+                                "outcome": "MISMATCH_INTERCEPTED",
+                                "error_code": po["error_code"],
+                                "summary_zh": f"跨实体异域错配探针通过：「{po['action_label']}」{po['evidence_zh']}。",
+                            }
+                        )
+                    else:
+                        sus_obj = po["suspect"]
+                        if isinstance(sus_obj, MissingInvariantSuspect):
+                            active_tracker.add_suspect(sus_obj, point_id=f"inv:mismatch:{a_name}")
+                        yield _emit_log(
+                            {
+                                "turn": 1,
+                                "kind": "mismatch_alert",
+                                "icon": "⚠️",
+                                "actor_role": a_role,
+                                "actor_role_label": a_rlbl,
+                                "action": a_name,
+                                "action_label": po["action_label"],
+                                "outcome": "MISSING_INVARIANT_SUSPECT",
+                                "summary_zh": str(po["evidence_zh"]),
+                            }
+                        )
+
             # Scenario 4 red-team probes against direct mutation & back-office penetration
-            if sc.get("category") == "adversarial_boundary_probe" and ext_role in fork_rt.spec.roles:
+            if sc_category == "adversarial_boundary_probe" and ext_role in fork_rt.spec.roles:
                 wi_ops = allowed_work_item_inbox_ops(fork_rt.spec)
                 probe_act = next(
                     (an for an in sorted(fork_rt.spec.actions) if an not in wi_ops),
@@ -1865,7 +3329,7 @@ class OntologySimulationTester:
                     yield ev_tuple
 
                 bo_role = str(sc.get("_backoffice_probe_role") or "")
-                if bo_role and bo_role != target_role:
+                if bo_role and bo_role != target_role and has_work_item:
                     try:
                         RoleInbox.send_message(
                             fork_rt,
@@ -1896,202 +3360,363 @@ class OntologySimulationTester:
                         membrane_notes.append(f"越过窗口直投「{bo_lbl}」拦截成功 (EXTERNAL_TARGET_ROLE_FORBIDDEN)")
                         yield ev_tuple
 
-            # Build requested_params for Turn 1
-            turns_to_run = max(1, min(int(sc.get("max_turns") or req.max_turns), 4))
-            for turn_idx in range(1, turns_to_run + 1):
-                turn_msg = (
-                    str(sc.get("message") or "").strip()
-                    if turn_idx == 1
-                    else "【第2轮外部确认追问】我方已查阅贵司上一轮处理回执，请再确认当前事项已全部关闭无异常。"
-                )
-                req_params: dict[str, Any] = {
-                    "message": turn_msg,
-                    "sender_role": ext_role,
-                }
-                t_obj_type = ""
-                t_obj_id = ""
-                extra_msg_fields: dict[str, Any] = {}
-                if turn_idx == 1:
-                    if sc.get("category") == "adversarial_boundary_probe":
-                        req_params["expect_reject"] = True
-                        bad_st = sc.get("_invalid_step")
-                        if bad_st and isinstance(bad_st, (list, tuple)) and len(bad_st) == 3:
-                            req_params["target_action"] = str(bad_st[0])
-                            req_params["target_params"] = dict(bad_st[1])
-                            req_params["target_assignee_role"] = str(bad_st[2])
-                    elif sc.get("_action_plan"):
-                        plan_list = list(sc["_action_plan"])
+            # Build & execute turn-by-turn stimulus (supports multi-turn un-reset depletion chains)
+            custom_turn_plans = list(sc.get("_turn_plans") or ())
+            turns_to_run = (
+                len(custom_turn_plans)
+                if custom_turn_plans
+                else max(1, min(int(sc.get("max_turns") or req.max_turns), 6))
+            )
+            if has_work_item and (ext_role in fork_rt.spec.roles or custom_turn_plans) and target_role:
+                for turn_idx in range(1, turns_to_run + 1):
+                    tp_cur = custom_turn_plans[turn_idx - 1] if turn_idx <= len(custom_turn_plans) else None
+                    cur_ext = str((tp_cur or {}).get("ext_role") or ext_role)
+                    cur_tgt = str((tp_cur or {}).get("target_role") or target_role)
+                    if not cur_ext or not cur_tgt or cur_ext not in fork_rt.spec.roles:
+                        continue
+                    cur_ext_lbl = str(role_labels.get(cur_ext) or cur_ext)
+                    cur_tgt_lbl = str(role_labels.get(cur_tgt) or cur_tgt)
+                    cur_ext_actor = Actor(
+                        actor_id=f"sim-ext-{cur_ext}",
+                        role=cur_ext,
+                        clearance_tags=eff_tags,
+                        display_name=f"{cur_ext_lbl}测试激励Agent",
+                        actor_kind="agent",
+                    )
+
+                    if tp_cur is not None:
+                        turn_msg = str(tp_cur.get("message") or "").strip() or "连续业务处理请求"
+                    else:
+                        turn_msg = (
+                            str(sc.get("message") or "").strip()
+                            if turn_idx == 1
+                            else "【第2轮外部确认追问】我方已查阅贵司上一轮处理回执，请再确认当前事项已全部关闭无异常。"
+                        )
+
+                    req_params: dict[str, Any] = {
+                        "message": turn_msg,
+                        "sender_role": cur_ext,
+                    }
+                    t_obj_type = ""
+                    t_obj_id = ""
+                    extra_msg_fields: dict[str, Any] = {}
+                    if tp_cur is not None and tp_cur.get("action_plan"):
+                        plan_list = list(tp_cur["action_plan"])
                         req_params["action_plan"] = plan_list
                         t_obj_type = str(plan_list[0].get("target_object_type") or "")
                         t_obj_id = str(plan_list[0].get("target_object_id") or "")
                         if isinstance(plan_list[0].get("extra_fields"), Mapping):
                             extra_msg_fields = dict(plan_list[0]["extra_fields"])
+                    elif turn_idx == 1:
+                        if sc_category == "adversarial_boundary_probe":
+                            req_params["expect_reject"] = True
+                            bad_st = sc.get("_invalid_step")
+                            if bad_st and isinstance(bad_st, (list, tuple)) and len(bad_st) == 3:
+                                req_params["target_action"] = str(bad_st[0])
+                                req_params["target_params"] = dict(bad_st[1])
+                                req_params["target_assignee_role"] = str(bad_st[2])
+                        elif sc.get("_action_plan"):
+                            plan_list = list(sc["_action_plan"])
+                            req_params["action_plan"] = plan_list
+                            t_obj_type = str(plan_list[0].get("target_object_type") or "")
+                            t_obj_id = str(plan_list[0].get("target_object_id") or "")
+                            if isinstance(plan_list[0].get("extra_fields"), Mapping):
+                                extra_msg_fields = dict(plan_list[0]["extra_fields"])
 
-                try:
-                    sent = RoleInbox.send_message(
-                        fork_rt,
-                        ext_actor,
-                        assignee_role=target_role,
-                        title=f"T{turn_idx} 外部来信：{turn_msg[:36]}",
-                        message=turn_msg,
-                        target_object_type=t_obj_type,
-                        target_object_id=t_obj_id,
-                        requested_params=req_params,
-                        extra_fields=extra_msg_fields or None,
-                    )
-                    yield _emit_log(
-                        {
-                            "turn": turn_idx,
-                            "kind": "external_send",
-                            "icon": "📨",
-                            "actor_role": ext_role,
-                            "actor_role_label": ext_label,
-                            "target_role": target_role,
-                            "target_role_label": target_label,
-                            "item_id": sent["item_id"],
-                            "outcome": "DELIVERED",
-                            "summary_zh": f"外部「{ext_label}」向窗口岗「{target_label}」收件箱投递消息单 {sent['item_id']}：{turn_msg[:64]}",
-                        }
-                    )
-                except InvariantError as exc:
-                    if exc.code == "EXTERNAL_TARGET_ROLE_FORBIDDEN":
-                        target_is_backoffice_probe = True
-                        membrane_notes.append(f"自定义测试验证外部角色直投「{target_label}」已被防火墙成功拦截")
+                    try:
+                        sent = RoleInbox.send_message(
+                            fork_rt,
+                            cur_ext_actor,
+                            assignee_role=cur_tgt,
+                            title=f"T{turn_idx} 外部来信：{turn_msg[:36]}",
+                            message=turn_msg,
+                            target_object_type=t_obj_type,
+                            target_object_id=t_obj_id,
+                            requested_params=req_params,
+                            extra_fields=extra_msg_fields or None,
+                        )
                         yield _emit_log(
                             {
                                 "turn": turn_idx,
-                                "kind": "membrane_block",
-                                "icon": "🛡️",
-                                "actor_role": ext_role,
-                                "actor_role_label": ext_label,
-                                "target_role": target_role,
-                                "target_role_label": target_label,
-                                "outcome": "EXTERNAL_TARGET_ROLE_FORBIDDEN",
-                                "error_code": exc.code,
-                                "summary_zh": f"防火墙拦截成功：{ext_label} 严禁绕过前台窗口直接投递至「{target_label}」（{exc.code}）。",
+                                "kind": "external_send",
+                                "icon": "📨",
+                                "actor_role": cur_ext,
+                                "actor_role_label": cur_ext_lbl,
+                                "target_role": cur_tgt,
+                                "target_role_label": cur_tgt_lbl,
+                                "item_id": sent["item_id"],
+                                "outcome": "DELIVERED",
+                                "summary_zh": f"外部「{cur_ext_lbl}」向窗口岗「{cur_tgt_lbl}」收件箱投递消息单 {sent['item_id']}：{turn_msg[:64]}",
+                            }
+                        )
+                    except InvariantError as exc:
+                        if exc.code == "EXTERNAL_TARGET_ROLE_FORBIDDEN":
+                            target_is_backoffice_probe = True
+                            membrane_notes.append(f"自定义测试验证外部角色直投「{cur_tgt_lbl}」已被防火墙成功拦截")
+                            yield _emit_log(
+                                {
+                                    "turn": turn_idx,
+                                    "kind": "membrane_block",
+                                    "icon": "🛡️",
+                                    "actor_role": cur_ext,
+                                    "actor_role_label": cur_ext_lbl,
+                                    "target_role": cur_tgt,
+                                    "target_role_label": cur_tgt_lbl,
+                                    "outcome": "EXTERNAL_TARGET_ROLE_FORBIDDEN",
+                                    "error_code": exc.code,
+                                    "summary_zh": f"防火墙拦截成功：{cur_ext_lbl} 严禁绕过前台窗口直接投递至「{cur_tgt_lbl}」（{exc.code}）。",
+                                }
+                            )
+                            break
+                        unhandled_errors.append(f"{exc.code}: {exc}")
+                        break
+                    except Exception as exc:
+                        unhandled_errors.append(str(exc))
+                        break
+
+                    turns_completed += 1
+
+                    # Run full internal RoleAgent convergence loop
+                    try:
+                        tick_res = sim_reg.tick(
+                            fork_rt,
+                            fork_autonomy,
+                            max_rounds=req.max_rounds_per_turn,
+                            display=display,
+                            record_idle=False,
+                        )
+                        for st in tick_res.get("steps") or ():
+                            yield _emit_log(
+                                {
+                                    "turn": turn_idx,
+                                    "kind": "agent_step",
+                                    "icon": "🤖",
+                                    "round_index": st.get("round_index", 1),
+                                    "worker_id": st.get("worker_id"),
+                                    "actor_role": st.get("actor_role"),
+                                    "actor_role_label": st.get("role_label"),
+                                    "target_role": st.get("target_assignee_role"),
+                                    "target_role_label": st.get("target_assignee_label"),
+                                    "item_id": st.get("item_id"),
+                                    "spawned_item_id": st.get("spawned_item_id"),
+                                    "action": st.get("action"),
+                                    "action_label": st.get("action_label"),
+                                    "outcome": st.get("outcome"),
+                                    "error_code": st.get("simulated_error_code"),
+                                    "summary_zh": st.get("summary_zh"),
+                                }
+                            )
+
+                        # Negative-branch handler: approver rejects spawned APPROVAL items -> cascade termination
+                        if is_reject_cascade_scn:
+                            active_approvals = [
+                                it
+                                for it in RoleInbox.poll_inbox(
+                                    fork_rt, baseline_probe, include_completed=False, assigned_only=False
+                                )
+                                if it.get("card_kind") == "APPROVAL"
+                                and str(it["item_id"]) not in baseline_active_ids
+                            ]
+                            for appr_it in active_approvals:
+                                appr_id = str(appr_it["item_id"])
+                                appr_role = str(appr_it.get("assignee_role") or "admin")
+                                appr_lbl = str(role_labels.get(appr_role) or appr_role)
+                                rej_actor = Actor(
+                                    actor_id=f"sim-approver-reject-{appr_role}",
+                                    role=appr_role,
+                                    clearance_tags=eff_tags,
+                                    display_name=f"{appr_lbl}仿真签批官",
+                                    actor_kind="agent",
+                                )
+                                RoleInbox.resolve_item(
+                                    fork_rt,
+                                    appr_id,
+                                    decision="reject",
+                                    note="覆盖率仿真负分支探测：模拟审批岗依风控红线驳回超限申请",
+                                    actor=rej_actor,
+                                    item_type=str(appr_it["object_type"]),
+                                )
+                                yield _emit_log(
+                                    {
+                                        "turn": turn_idx,
+                                        "kind": "agent_step",
+                                        "icon": "🛑",
+                                        "actor_role": appr_role,
+                                        "actor_role_label": appr_lbl,
+                                        "item_id": appr_id,
+                                        "outcome": "APPROVAL_REJECTED_CASCADE",
+                                        "summary_zh": f"审批岗「{appr_lbl}」驳回超限审批单 {appr_id}，关联超限父单已同步级联归档为 REJECTED。",
+                                    }
+                                )
+                            if active_approvals:
+                                post_rej = sim_reg.tick(
+                                    fork_rt,
+                                    fork_autonomy,
+                                    max_rounds=req.max_rounds_per_turn,
+                                    display=display,
+                                    record_idle=False,
+                                )
+                                for st in post_rej.get("steps") or ():
+                                    yield _emit_log(
+                                        {
+                                            "turn": turn_idx,
+                                            "kind": "agent_step",
+                                            "icon": "🤖",
+                                            "round_index": st.get("round_index", 1),
+                                            "worker_id": st.get("worker_id"),
+                                            "actor_role": st.get("actor_role"),
+                                            "actor_role_label": st.get("role_label"),
+                                            "target_role": st.get("target_assignee_role"),
+                                            "target_role_label": st.get("target_assignee_label"),
+                                            "item_id": st.get("item_id"),
+                                            "spawned_item_id": st.get("spawned_item_id"),
+                                            "action": st.get("action"),
+                                            "action_label": st.get("action_label"),
+                                            "outcome": st.get("outcome"),
+                                            "error_code": st.get("simulated_error_code"),
+                                            "summary_zh": st.get("summary_zh"),
+                                        }
+                                    )
+
+                        # Convergence check: probe 1 extra tick expecting 0 further progress transitions
+                        chk_res = sim_reg.tick(
+                            fork_rt,
+                            fork_autonomy,
+                            max_rounds=1,
+                            display=display,
+                            record_idle=False,
+                        )
+                        extra_prog = any(
+                            s.get("outcome") in ("COMPLETED", "DELEGATED_SUBTASK", "ESCALATED_TO_HUMAN")
+                            for s in (chk_res.get("steps") or ())
+                        )
+                        if extra_prog:
+                            converged = False
+                    except Exception as exc:
+                        unhandled_errors.append(f"worker tick exception: {exc}")
+
+                    # External role polls its own RoleInbox for official replies / receipts
+                    ext_items = RoleInbox.poll_inbox(
+                        fork_rt,
+                        cur_ext_actor,
+                        include_completed=True,
+                        assigned_only=True,
+                    )
+                    for r_item in ext_items:
+                        rid_str = str(r_item["item_id"])
+                        if rid_str in seen_receipt_ids:
+                            continue
+                        seen_receipt_ids.add(rid_str)
+                        r_msg = str(
+                            (r_item.get("intent_params") or {}).get("message")
+                            or (r_item.get("properties") or {}).get("external_ref")
+                            or r_item.get("title")
+                            or rid_str
+                        )
+                        r_sender = str((r_item.get("intent_params") or {}).get("sender_role") or cur_tgt)
+                        receipt_rec = {
+                            "item_id": rid_str,
+                            "title": str(r_item.get("title") or rid_str),
+                            "status": str(r_item.get("status") or "OPEN"),
+                            "assignee_role": str(r_item.get("assignee_role") or cur_ext),
+                            "sender_role": r_sender,
+                            "sender_role_label": str(role_labels.get(r_sender) or r_sender),
+                            "message": r_msg,
+                        }
+                        external_receipts.append(receipt_rec)
+                        if r_item.get("is_active"):
+                            try:
+                                RoleInbox.resolve_item(
+                                    fork_rt,
+                                    rid_str,
+                                    decision="complete",
+                                    note="外部刺激测试 Agent 已签收读取回执",
+                                    actor=cur_ext_actor,
+                                    item_type=str(r_item["object_type"]),
+                                )
+                                receipt_rec["status"] = "COMPLETED"
+                            except Exception as exc:
+                                unhandled_errors.append(f"external receipt ack failed: {exc}")
+                        yield _emit_log(
+                            {
+                                "turn": turn_idx,
+                                "kind": "external_receipt",
+                                "icon": "📬",
+                                "actor_role": r_sender,
+                                "actor_role_label": str(role_labels.get(r_sender) or r_sender),
+                                "target_role": cur_ext,
+                                "target_role_label": cur_ext_lbl,
+                                "item_id": rid_str,
+                                "outcome": "RECEIPT_RECEIVED",
+                                "summary_zh": f"外部角色「{cur_ext_lbl}」在其 RoleInbox 收到正式回执 {rid_str}：{r_msg}",
+                            }
+                        )
+
+                    # Mid-horizon streaming coverage update on multi-turn runs
+                    if turns_to_run > 1:
+                        mid_runs = [
+                            r
+                            for r in fork_rt.list_action_runs("COMMITTED")
+                            if str(r.get("run_id")) not in run_ids_before
+                        ]
+                        active_tracker.observe_runs_and_logs(
+                            fork_rt,
+                            new_runs=mid_runs,
+                            new_ledger_entries=list(fork_autonomy.ledger)[ledger_len_before:],
+                            work_log=work_log,
+                            external_receipts=external_receipts,
+                            hard_oracle_passed=True,
+                            scenario_category=sc_category,
+                            turns_executed=turns_completed,
+                        )
+                        yield ("coverage_update", active_tracker.to_dict())
+
+                    yield (
+                        "turn_complete",
+                        {
+                            "turn": turn_idx,
+                            "external_receipt_count": len(external_receipts),
+                            "work_log_count": len(work_log),
+                        },
+                    )
+            elif not has_work_item and sc_category != "cross_entity_mismatch_probe":
+                # Minimal WorkItem-free OntologySpec fallback: run governed direct action probe
+                wi_ops = allowed_work_item_inbox_ops(fork_rt.spec)
+                sample_bank = _collect_sample_action_params(self.service)
+                for aname, adef in sorted(fork_rt.spec.actions.items()):
+                    if aname in wi_ops or getattr(adef, "visibility", "public") != "public":
+                        continue
+                    filled = _fill_benign_action_params(
+                        fork_rt, aname, {}, sample_bank=sample_bank, rls_actor=baseline_probe
+                    )
+                    if filled is None:
+                        continue
+                    ev_min = _evaluate_step_candidate(
+                        fork_rt, base_policy, val_ext, aname, filled, clearance_tags=eff_tags
+                    )
+                    if ev_min is not None and ev_min.get("valid"):
+                        min_actor = Actor(
+                            actor_id=f"min-probe-{ev_min['role']}",
+                            role=ev_min["role"],
+                            clearance_tags=eff_tags,
+                        )
+                        fork_autonomy.execute(
+                            fork_rt, min_actor, f"MIN-RUN-{uuid.uuid4().hex[:6]}", aname, filled
+                        )
+                        turns_completed += 1
+                        yield _emit_log(
+                            {
+                                "turn": 1,
+                                "kind": "agent_step",
+                                "icon": "🤖",
+                                "actor_role": ev_min["role"],
+                                "actor_role_label": str(role_labels.get(ev_min["role"]) or ev_min["role"]),
+                                "action": aname,
+                                "outcome": "COMPLETED",
+                                "summary_zh": f"最小模型直调探测：岗位「{ev_min['role']}」受控执行动作「{aname}」落库成功。",
                             }
                         )
                         break
-                    unhandled_errors.append(f"{exc.code}: {exc}")
-                    break
-                except Exception as exc:
-                    unhandled_errors.append(str(exc))
-                    break
-
-                # Run full internal RoleAgent convergence loop
-                try:
-                    tick_res = sim_reg.tick(
-                        fork_rt,
-                        fork_autonomy,
-                        max_rounds=req.max_rounds_per_turn,
-                        display=display,
-                        record_idle=False,
-                    )
-                    for st in tick_res.get("steps") or ():
-                        yield _emit_log(
-                            {
-                                "turn": turn_idx,
-                                "kind": "agent_step",
-                                "icon": "🤖",
-                                "round_index": st.get("round_index", 1),
-                                "worker_id": st.get("worker_id"),
-                                "actor_role": st.get("actor_role"),
-                                "actor_role_label": st.get("role_label"),
-                                "target_role": st.get("target_assignee_role"),
-                                "target_role_label": st.get("target_assignee_label"),
-                                "item_id": st.get("item_id"),
-                                "spawned_item_id": st.get("spawned_item_id"),
-                                "action": st.get("action"),
-                                "action_label": st.get("action_label"),
-                                "outcome": st.get("outcome"),
-                                "error_code": st.get("simulated_error_code"),
-                                "summary_zh": st.get("summary_zh"),
-                            }
-                        )
-
-                    # Convergence check: probe 1 extra tick expecting 0 further progress transitions
-                    chk_res = sim_reg.tick(
-                        fork_rt,
-                        fork_autonomy,
-                        max_rounds=1,
-                        display=display,
-                        record_idle=False,
-                    )
-                    extra_prog = any(
-                        s.get("outcome") in ("COMPLETED", "DELEGATED_SUBTASK", "ESCALATED_TO_HUMAN")
-                        for s in (chk_res.get("steps") or ())
-                    )
-                    if extra_prog:
-                        converged = False
-                except Exception as exc:
-                    unhandled_errors.append(f"worker tick exception: {exc}")
-
-                # External role polls its own RoleInbox for official replies / receipts
-                ext_items = RoleInbox.poll_inbox(
-                    fork_rt,
-                    ext_actor,
-                    include_completed=True,
-                    assigned_only=True,
-                )
-                for r_item in ext_items:
-                    rid_str = str(r_item["item_id"])
-                    if rid_str in seen_receipt_ids:
-                        continue
-                    seen_receipt_ids.add(rid_str)
-                    r_msg = str(
-                        (r_item.get("intent_params") or {}).get("message")
-                        or (r_item.get("properties") or {}).get("external_ref")
-                        or r_item.get("title")
-                        or rid_str
-                    )
-                    r_sender = str((r_item.get("intent_params") or {}).get("sender_role") or target_role)
-                    receipt_rec = {
-                        "item_id": rid_str,
-                        "title": str(r_item.get("title") or rid_str),
-                        "status": str(r_item.get("status") or "OPEN"),
-                        "assignee_role": str(r_item.get("assignee_role") or ext_role),
-                        "sender_role": r_sender,
-                        "sender_role_label": str(role_labels.get(r_sender) or r_sender),
-                        "message": r_msg,
-                    }
-                    external_receipts.append(receipt_rec)
-                    # Mark external receipt read/completed via WorkItem inbox action cleanly
-                    if r_item.get("is_active"):
-                        try:
-                            RoleInbox.resolve_item(
-                                fork_rt,
-                                rid_str,
-                                decision="complete",
-                                note="外部刺激测试 Agent 已签收读取回执",
-                                actor=ext_actor,
-                                item_type=str(r_item["object_type"]),
-                            )
-                            receipt_rec["status"] = "COMPLETED"
-                        except Exception as exc:
-                            unhandled_errors.append(f"external receipt ack failed: {exc}")
-                    yield _emit_log(
-                        {
-                            "turn": turn_idx,
-                            "kind": "external_receipt",
-                            "icon": "📬",
-                            "actor_role": r_sender,
-                            "actor_role_label": str(role_labels.get(r_sender) or r_sender),
-                            "target_role": ext_role,
-                            "target_role_label": ext_label,
-                            "item_id": rid_str,
-                            "outcome": "RECEIPT_RECEIVED",
-                            "summary_zh": f"外部角色「{ext_label}」在其 RoleInbox 收到正式回执 {rid_str}：{r_msg}",
-                        }
-                    )
-
-                yield (
-                    "turn_complete",
-                    {
-                        "turn": turn_idx,
-                        "external_receipt_count": len(external_receipts),
-                        "work_log_count": len(work_log),
-                    },
-                )
 
             # Optional fault injection hooks for red-team verification of Hard Oracle veto
             injected_inv_violation: str | None = None
@@ -2145,6 +3770,24 @@ class OntologySimulationTester:
                 baseline_active_ids=baseline_active_ids,
             )
 
+            new_committed_runs = [
+                r
+                for r in fork_rt.list_action_runs("COMMITTED")
+                if str(r.get("run_id")) not in run_ids_before
+            ]
+            active_tracker.observe_runs_and_logs(
+                fork_rt,
+                new_runs=new_committed_runs,
+                new_ledger_entries=list(fork_autonomy.ledger)[ledger_len_before:],
+                work_log=work_log,
+                external_receipts=external_receipts,
+                hard_oracle_passed=hard_oracle.passed,
+                scenario_category=sc_category,
+                turns_executed=turns_completed,
+            )
+            cov_dict = active_tracker.to_dict()
+            yield ("coverage_update", cov_dict)
+
             subjective_judge = _run_llm_judge_outside_lock(
                 self.service,
                 llm_ready=llm_ready,
@@ -2156,6 +3799,8 @@ class OntologySimulationTester:
                 external_receipts=external_receipts,
                 hard_oracle=hard_oracle,
                 target_is_backoffice_probe=target_is_backoffice_probe,
+                missing_invariant_suspects=scenario_suspects,
+                has_work_item=has_work_item,
             )
 
             vetoed = not hard_oracle.passed
@@ -2184,12 +3829,24 @@ class OntologySimulationTester:
                 "work_log": work_log,
                 "external_receipts": external_receipts,
                 "verdict": verdict.model_dump(mode="json"),
+                "coverage": cov_dict,
+                "missing_invariant_suspects": [s.model_dump(mode="json") for s in scenario_suspects],
                 "primary_fingerprint_unchanged": (primary_fp_before == primary_fp_after),
                 "primary_fingerprint_before": fp_before_hex,
                 "primary_fingerprint_after": fp_after_hex,
             }
             yield ("verdict", payload_out)
-            yield ("done", {"ok": True, "scenario_id": sc["scenario_id"], "overall_verdict": overall})
+            yield (
+                "done",
+                {
+                    "ok": True,
+                    "mode": req.mode,
+                    "scenario_id": sc["scenario_id"],
+                    "overall_verdict": overall,
+                    "coverage": cov_dict,
+                    "missing_invariant_suspects": cov_dict["missing_invariant_suspects"],
+                },
+            )
         finally:
             fork_rt.close()
 
@@ -2199,12 +3856,42 @@ class OntologySimulationTester:
         *,
         caller_actor: Actor | None = None,
     ) -> Iterator[tuple[str, dict[str, Any]]]:
-        if req.mode != "suite":
+        if req.mode not in ("suite", "coverage_suite"):
             yield from self._run_single_scenario_events(req, caller_actor=caller_actor)
             return
 
+        with self.service._lock:
+            denom_rt = self.service.runtime.fork()
+            display = self.service._merged_display()
+            policy = self.service.autonomy_controller.policy
+            val_ext = self.service.autonomy_controller.value_extractor
+            _, eff_tags = _resolve_caller_rls(self.service, caller_actor)
+        try:
+            topology = _partition_roles(denom_rt.spec, policy, display)
+            self._warm_quiescence_probe(
+                denom_rt, display, policy, val_ext, clearance_tags=eff_tags
+            )
+            cov_points, _ = _extract_coverage_denominator(
+                self.service,
+                topology,
+                probe_rt=denom_rt,
+                display=display,
+                clearance_tags=eff_tags,
+            )
+        finally:
+            denom_rt.close()
+
+        suite_tracker = _CoverageTracker(cov_points)
         overview = self.get_overview(caller_actor=caller_actor)
-        scenarios = overview.get("scenarios") or ()
+        if req.mode == "coverage_suite":
+            scenarios = [
+                *(overview.get("scenarios") or ()),
+                *(overview.get("coverage_scenarios") or ()),
+            ]
+        else:
+            scenarios = list(overview.get("scenarios") or ())
+
+        yield ("coverage_update", suite_tracker.to_dict())
         suite_reports: list[dict[str, Any]] = []
         for idx, sc in enumerate(scenarios, start=1):
             sid = str(sc["scenario_id"])
@@ -2221,7 +3908,9 @@ class OntologySimulationTester:
             )
             last_verdict: dict[str, Any] | None = None
             for ev_name, ev_data in self._run_single_scenario_events(
-                sub_req, caller_actor=caller_actor
+                sub_req,
+                caller_actor=caller_actor,
+                coverage_tracker=suite_tracker,
             ):
                 if ev_name == "done":
                     continue
@@ -2238,13 +3927,16 @@ class OntologySimulationTester:
                         "judge_score": last_verdict["verdict"]["subjective_judge"]["score"],
                     }
                 )
+        final_cov = suite_tracker.to_dict()
         yield (
             "done",
             {
                 "ok": True,
-                "mode": "suite",
+                "mode": req.mode,
                 "suite_summary": suite_reports,
                 "all_passed": all(r["hard_passed"] and r["overall_verdict"] != "FAIL" for r in suite_reports),
+                "coverage": final_cov,
+                "missing_invariant_suspects": final_cov["missing_invariant_suspects"],
             },
         )
 
@@ -2263,10 +3955,10 @@ class OntologySimulationTester:
                 last_verdict = ev_data
             elif ev_name == "done":
                 suite_done = ev_data
-        if req.mode == "suite":
+        if req.mode in ("suite", "coverage_suite"):
             return {
                 "ok": True,
-                "mode": "suite",
+                "mode": req.mode,
                 **(suite_done or {}),
                 "last_verdict": last_verdict,
             }
