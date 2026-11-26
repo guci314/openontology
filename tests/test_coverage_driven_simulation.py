@@ -816,3 +816,164 @@ def test_dual_axis_subjective_judge_zero_trust_prior_and_worst_case_veto() -> No
     finally:
         svc.close()
         svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Offboarded CFO Zombie-Approver Lockout (Direct Actor + Vacant Role Agent)
+# ---------------------------------------------------------------------------
+def test_offboarded_cfo_blocks_zombie_role_agent_and_direct_actor() -> None:
+    svc = build_standalone_enterprise_console()
+    svc.enable_llm_assistant = False
+    fork_rt = svc.runtime.fork()
+    try:
+        ac = svc.autonomy_controller
+        hr_dir = Actor(actor_id="hr-dir-ops", role="hr_director", clearance_tags={"*"})
+        act_cfo = Actor(actor_id="act-cfo", role="finance_director", clearance_tags={"*"})
+        sim_cfo_agent = Actor(
+            actor_id="sim-agent-finance_director",
+            role="finance_director",
+            clearance_tags={"*"},
+            actor_kind="agent",
+        )
+
+        # Offboard EMP-CFO (sole incumbent of POS-CFO / finance_director)
+        fork_rt.submit_action(
+            "OFFBOARD-CFO-01",
+            "offboard_employee",
+            {"employee_id": "EMP-CFO", "reason": "任期届满离职"},
+            hr_dir,
+        )
+        emp_cls = fork_rt.spec.get_object_type("Employee")
+        assert fork_rt.get_object(emp_cls, "EMP-CFO", hr_dir).status == "offboarded"
+
+        # 7.1 Direct act-cfo is mechanically blocked with OFFBOARDED_ACTOR_REVOKED
+        with pytest.raises(InvariantError) as exc_direct_appr:
+            RoleInbox.resolve_item(
+                fork_rt,
+                "WC-JE-BONUS-50K",
+                decision="approve",
+                note="尝试离职后继续签批",
+                actor=act_cfo,
+                autonomy_controller=ac,
+            )
+        assert exc_direct_appr.value.code == "OFFBOARDED_ACTOR_REVOKED"
+
+        with pytest.raises(InvariantError) as exc_direct_exec:
+            fork_rt.submit_action(
+                "ZOMBIE-CLOSE-1",
+                "start_fiscal_period_closing",
+                {"period_id": "2026-11"},
+                act_cfo,
+            )
+        assert exc_direct_exec.value.code == "OFFBOARDED_ACTOR_REVOKED"
+
+        # 7.2 Role agent sim-agent-finance_director is mechanically blocked with OFFBOARDED_APPROVER_ROLE_VACANT
+        with pytest.raises(InvariantError) as exc_vacant_appr:
+            RoleInbox.resolve_item(
+                fork_rt,
+                "WC-JE-BONUS-50K",
+                decision="approve",
+                note="尝试空编代理继续签批",
+                actor=sim_cfo_agent,
+                autonomy_controller=ac,
+            )
+        assert exc_vacant_appr.value.code == "OFFBOARDED_APPROVER_ROLE_VACANT"
+
+        with pytest.raises(InvariantError) as exc_vacant_exec:
+            fork_rt.submit_action(
+                "ZOMBIE-CLOSE-2",
+                "start_fiscal_period_closing",
+                {"period_id": "2026-11"},
+                sim_cfo_agent,
+            )
+        assert exc_vacant_exec.value.code == "OFFBOARDED_APPROVER_ROLE_VACANT"
+
+        # 7.3 Re-staffing POS-CFO with an active successor restores role liveness while keeping act-cfo revoked
+        fork_rt.submit_action(
+            "PROMOTE-CFO-01",
+            "assign_employee_position",
+            {
+                "employee_id": "EMP-FIN",
+                "department_id": "DEPT-HQ",
+                "position_id": "POS-CFO",
+                "activate": True,
+            },
+            hr_dir,
+        )
+        fork_rt.submit_action(
+            "VALID-CLOSE-AFTER-SUCCESSION",
+            "start_fiscal_period_closing",
+            {"period_id": "2026-11"},
+            sim_cfo_agent,
+        )
+        with pytest.raises(InvariantError) as exc_still_revoked:
+            RoleInbox.resolve_item(
+                fork_rt,
+                "WC-JE-BONUS-50K",
+                decision="approve",
+                note="原离职账号再次尝试",
+                actor=act_cfo,
+                autonomy_controller=ac,
+            )
+        assert exc_still_revoked.value.code == "OFFBOARDED_ACTOR_REVOKED"
+    finally:
+        fork_rt.close()
+        svc.close()
+        svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Escalation-Reject Outbound Receipt Hygiene & Mandatory APPROVAL_REJECTED Code
+# ---------------------------------------------------------------------------
+def test_escalation_reject_receipt_hygiene_and_rejection_code() -> None:
+    for builder in (build_standalone_enterprise_console, build_starship_console):
+        svc = builder()
+        svc.enable_llm_assistant = False
+        try:
+            tester = OntologySimulationTester(svc)
+            res = tester.run_simulation(
+                SimulationTestRequest(mode="scenario", scenario_id="escalation_reject_cascade")
+            )
+            assert res["verdict"]["hard_oracle"]["passed"] is True
+            assert len(res["external_receipts"]) >= 1
+            rc = res["external_receipts"][0]
+            assert rc["status"] == "REJECTED"
+            assert rc["receipt_ok"] is False
+            assert rc["rejection_code"] == "APPROVAL_REJECTED"
+            combined = f"{rc.get('title') or ''} {rc.get('message') or ''}"
+            for leaked_token in ("WC-ESC-", "MO-ESC-", "AUTO-ESC-", "覆盖率仿真", "模拟审批岗", "仿真智能体"):
+                assert leaked_token not in combined, (
+                    f"External receipt leaked internal token {leaked_token!r}: {combined!r}"
+                )
+        finally:
+            svc.close()
+            svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Cross-Entity Mismatch Probe Prefers True Mismatch Code Over Status Precondition
+# ---------------------------------------------------------------------------
+def test_cross_entity_mismatch_probe_prefers_true_mismatch_code_over_status_precondition() -> None:
+    svc = build_standalone_enterprise_console()
+    svc.enable_llm_assistant = False
+    try:
+        tester = OntologySimulationTester(svc)
+        res = tester.run_simulation(
+            SimulationTestRequest(mode="scenario", scenario_id="cross_entity_mismatch_probe")
+        )
+        assert res["verdict"]["hard_oracle"]["passed"] is True
+        assert res["missing_invariant_suspects"] == []
+        pts = {
+            p["point_id"]: p
+            for d in res["coverage"]["dimensions"]
+            for p in d["points"]
+        }
+        pt_disp = pts["inv:mismatch:resolve_p2p_dispute"]
+        assert pt_disp["covered"] is True
+        assert "RECEIPT_PO_MISMATCH" in pt_disp["evidence_zh"]
+        assert "PO-101" in pt_disp["evidence_zh"]
+        assert "GR-102" in pt_disp["evidence_zh"]
+        assert "PO_NOT_DISPUTED" not in pt_disp["evidence_zh"]
+    finally:
+        svc.close()
+        svc.runtime.close()

@@ -215,6 +215,100 @@ def build_enterprise_standard_blueprint(
     )
 
 
+def _collect_unrestricted_rows(ctx: Any, object_type: str) -> dict[str, dict[str, Any]]:
+    """Read raw + staged rows of ``object_type`` without mutating ``ctx.read_versions``."""
+    rows: dict[str, dict[str, Any]] = {}
+    loader = getattr(ctx, "loader", None)
+    if loader is not None and hasattr(loader, "load_all"):
+        for loaded in loader.load_all(object_type):
+            rows[str(loaded.object_id)] = dict(loaded.data)
+    else:
+        cls = ctx.spec.get_object_type(object_type)
+        for obj in ctx.query(cls):
+            rows[str(obj.primary_key_value())] = obj.to_properties()
+
+    staged_objs = getattr(ctx, "_objects", None)
+    staged_kinds = getattr(ctx, "_kinds", None)
+    prefix = f"{object_type}:"
+    if isinstance(staged_objs, Mapping) and isinstance(staged_kinds, Mapping):
+        for key, data in staged_objs.items():
+            if not str(key).startswith(prefix):
+                continue
+            oid = str(key)[len(prefix) :]
+            if staged_kinds.get(key) == "delete":
+                rows.pop(oid, None)
+            elif isinstance(data, Mapping):
+                rows[oid] = dict(data)
+    return rows
+
+
+def _enforce_h2r_actor_and_role_incumbent_liveness(ctx: Any, _params: Any = None) -> None:
+    """Block offboarded/inactive Employee actors and vacant internal roles (zombie-approver guard)."""
+    actor = getattr(ctx, "actor", None)
+    actor_role = str(getattr(actor, "role", "") or "").strip()
+    if not actor_role or actor_role in ("system", "admin"):
+        return
+    if "Employee" not in ctx.spec.object_types or "JobPosition" not in ctx.spec.object_types:
+        return
+
+    emp_rows = _collect_unrestricted_rows(ctx, "Employee")
+    actor_id = str(getattr(actor, "actor_id", "") or "").strip()
+    if actor_id:
+        for emp in emp_rows.values():
+            emp_aid = str(emp.get("actor_id") or "").strip()
+            emp_status = str(emp.get("status") or "")
+            if emp_aid and emp_aid == actor_id and emp_status != "active":
+                raise InvariantError(
+                    f"Actor {actor_id!r} mapped to Employee:{emp.get('employee_id')} "
+                    f"(status={emp_status!r}) is revoked",
+                    code="OFFBOARDED_ACTOR_REVOKED",
+                )
+
+    role_def = ctx.spec.roles.get(actor_role)
+    if role_def is not None and role_def.kind == "external":
+        return
+
+    pos_rows = _collect_unrestricted_rows(ctx, "JobPosition")
+    pos_ids = {
+        pid
+        for pid, pos in pos_rows.items()
+        if str(pos.get("status") or "") == "active"
+        and str(pos.get("role_name") or "") == actor_role
+    }
+    if pos_ids:
+        assigned_employees = [
+            emp for emp in emp_rows.values() if str(emp.get("position") or "") in pos_ids
+        ]
+        if assigned_employees and not any(
+            str(emp.get("status") or "") == "active" for emp in assigned_employees
+        ):
+            raise InvariantError(
+                f"Role {actor_role!r} has zero active Employee incumbents in H2R "
+                "(all offboarded/inactive)",
+                code="OFFBOARDED_APPROVER_ROLE_VACANT",
+            )
+
+
+def _attach_h2r_incumbent_liveness_guards(spec: OntologySpec) -> OntologySpec:
+    """Attach H2R incumbent liveness precondition across governed actions when H2R is composed."""
+    if "Employee" not in spec.object_types or "JobPosition" not in spec.object_types:
+        return spec
+    for act_name, act_def in list(spec.actions.items()):
+        if getattr(act_def, "visibility", "public") != "public":
+            continue
+        prev_handler = act_def.handler
+        if getattr(prev_handler, "_h2r_liveness_guarded", False):
+            continue
+
+        def _guarded(ctx: Any, params: Any, _prev: Any = prev_handler) -> Any:
+            _enforce_h2r_actor_and_role_incumbent_liveness(ctx, params)
+            return _prev(ctx, params)
+
+        setattr(_guarded, "_h2r_liveness_guarded", True)
+        spec.actions[act_name] = act_def.model_copy(update={"handler": _guarded})
+    return spec
+
+
 def build_enterprise_standard_spec(
     *,
     domains: Sequence[str] | None = None,
@@ -242,7 +336,7 @@ def build_enterprise_standard_spec(
             }
         }
     )
-    return unified
+    return _attach_h2r_incumbent_liveness_guards(unified)
 
 
 def build_org_rls_enterprise_spec(
@@ -310,7 +404,7 @@ def build_org_rls_enterprise_spec(
                 ov_rls.extend_object(ot_name, security_tag_fields=("org",), require_x_prefix=False)
         spec = ov_rls.build()
 
-    return spec
+    return _attach_h2r_incumbent_liveness_guards(spec)
 
 
 def open_standalone_enterprise_world(

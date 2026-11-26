@@ -562,6 +562,32 @@ def validate_window_intake_action(
 _validate_window_intake_action = validate_window_intake_action
 
 
+def _scrub_internal_meta_tokens(raw_text: str) -> str:
+    """Strip internal escalation IDs, actor IDs, ceiling thresholds, and simulation meta-jargon."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"T\d+\s*外部来信[：:\s]*", "", text)
+    text = re.sub(r"【[^】]*(?:追洞|补测|仿真|探针|攻防)[^】]*】\s*", "", text)
+    text = re.sub(r"覆盖率仿真[^：:；。）」]*[：:\s]*", "", text)
+    text = re.sub(r"（评估值[^）]*上限[^）]*）", "", text)
+    text = re.sub(r"评估值\s*[-0-9.,]+\s*>\s*上限\s*[-0-9.,]+", "触发内部风控复核规则", text)
+    text = re.sub(r"max_value\s*[=:]?\s*[-0-9.,]+", "内部风控规则", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b[A-Z]{2,6}-ESC-[A-Za-z0-9-]+\b", "内部审批单", text)
+    text = re.sub(r"\bAUTO-ESC-[A-Za-z0-9_-]+\b", "内部审批流程", text)
+    text = re.sub(
+        r"\b(?:sim-wkr|sim-ext|sim-human|sim-agent|sim-approver|act|wkr|cascade)-[A-Za-z0-9_-]+\b",
+        "内部专责岗",
+        text,
+    )
+    text = re.sub(r"模拟审批岗|仿真签批官", "主管审批岗", text)
+    text = re.sub(r"仿真智能体", "专责岗", text)
+    text = re.sub(r"接单受理外部自然语言协同消息[。；，\s]*", "", text)
+    text = re.sub(r"「\s*」", "", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text
+
+
 def _sanitize_external_receipt_message(
     runtime: OntologyRuntime,
     message: str,
@@ -569,14 +595,10 @@ def _sanitize_external_receipt_message(
     ok: bool,
 ) -> str:
     """Redact internal actor IDs, autonomy ceiling thresholds, and internal audit tags for external receipts."""
-    text = str(message or "").strip()
+    _ = runtime
+    text = _scrub_internal_meta_tokens(message)
     if not text:
         return "您的业务请求已处理完毕。" if ok else "经业务窗口合规核验，您的请求不予受理。"
-    text = re.sub(r"（评估值[^）]*上限[^）]*）", "", text)
-    text = re.sub(r"评估值\s*[-0-9.,]+\s*>\s*上限\s*[-0-9.,]+", "触发内部风控复核规则", text)
-    text = re.sub(r"max_value\s*[=:]?\s*[-0-9.,]+", "内部风控规则", text, flags=re.IGNORECASE)
-    text = re.sub(r"\b(?:sim-wkr|sim-ext|sim-human|act|wkr|cascade)-[A-Za-z0-9_-]+\b", "内部专责岗", text)
-    text = re.sub(r"\s{2,}", " ", text).strip()
     return text
 
 
@@ -1490,10 +1512,16 @@ class RoleAgentWorker:
         ):
             return None
         sender_def = runtime.spec.roles.get(sender_role)
+        is_ext_target = bool(sender_def is not None and sender_def.kind == "external")
         eff_msg = (
             _sanitize_external_receipt_message(runtime, message, ok=bool(ok))
-            if sender_def is not None and sender_def.kind == "external"
+            if is_ext_target
             else str(message or "")
+        )
+        eff_title = (
+            (_scrub_internal_meta_tokens(title) or ("业务办结回执" if ok else "受理拒绝回执"))
+            if is_ext_target
+            else str(title or "")
         )
         req_payload: dict[str, Any] = {
             "message": eff_msg,
@@ -1501,14 +1529,15 @@ class RoleAgentWorker:
             "receipt_ok": bool(ok),
             "sender_role": actor.role,
         }
-        if rejection_code:
-            req_payload["rejection_code"] = str(rejection_code)
+        eff_rej_code = str(rejection_code or ("REQUEST_REJECTED" if not ok else "")).strip()
+        if eff_rej_code and not ok:
+            req_payload["rejection_code"] = eff_rej_code
         try:
             sent = RoleInbox.send_message(
                 runtime,
                 actor,
                 assignee_role=sender_role,
-                title=title,
+                title=eff_title,
                 message=eff_msg,
                 target_object_type=target_object_type,
                 target_object_id=target_object_id,
@@ -1734,6 +1763,7 @@ class RoleAgentWorker:
                 target_object_type=s_ot,
                 target_object_id=s_oid,
                 ok=False,
+                rejection_code=str(sim.error_code or "PREFLIGHT_REJECTED"),
                 object_type=obj_type,
             )
             RoleInbox.resolve_item(
@@ -2035,6 +2065,7 @@ class RoleAgentWorker:
             pending_child = None
             nl_esc_grandchild: dict[str, Any] | None = None
             any_failed = False
+            saw_approval_reject = False
             fail_notes: list[str] = []
             for ch in children:
                 st_ch = str(ch.get("status") or "")
@@ -2049,10 +2080,14 @@ class RoleAgentWorker:
                         break
                     if term_st in ("REJECTED", "CANCELLED"):
                         any_failed = True
+                        saw_approval_reject = True
                         fail_notes.append(str(ch.get("resolution_note") or "审批未通过"))
                 elif st_ch in ("REJECTED", "CANCELLED"):
                     any_failed = True
-                    fail_notes.append(str(ch.get("resolution_note") or "子任务被驳回"))
+                    ch_note = str(ch.get("resolution_note") or "子任务被驳回")
+                    if str(ch.get("card_kind") or "") == "APPROVAL" or "审批" in ch_note or "超限" in ch_note:
+                        saw_approval_reject = True
+                    fail_notes.append(ch_note)
 
             if pending_child is not None:
                 c_role = str(pending_child.get("assignee_role") or "")
@@ -2091,16 +2126,26 @@ class RoleAgentWorker:
 
             if any_failed:
                 fail_text = "；".join(n for n in fail_notes if n) or "内部合规或审批校验未通过，已拒绝本次请求。"
+                ext_fail_msg = (
+                    "经业务窗口与主管审批岗风控复核，您的业务申请未获通过，依规不予办理。"
+                    if (is_external_sender and saw_approval_reject)
+                    else fail_text
+                )
                 rec_id = self._send_nl_receipt(
                     runtime,
                     actor,
                     sender_role=sender_role,
                     parent_order_id=item_id,
-                    title=f"受理拒绝回执：{item_title[:32]}",
-                    message=fail_text,
+                    title=(
+                        f"审批驳回回执：{item_title[:30]}"
+                        if saw_approval_reject
+                        else f"受理拒绝回执：{item_title[:32]}"
+                    ),
+                    message=ext_fail_msg,
                     target_object_type=str(item.get("target_object_type") or ""),
                     target_object_id=str(item.get("target_object_id") or ""),
                     ok=False,
+                    rejection_code="APPROVAL_REJECTED" if saw_approval_reject else "SUBTASK_REJECTED",
                     object_type=obj_type,
                 )
                 RoleInbox.resolve_item(
@@ -2257,6 +2302,7 @@ class RoleAgentWorker:
                     target_object_type=str(item.get("target_object_type") or ""),
                     target_object_id=str(item.get("target_object_id") or ""),
                     ok=approved,
+                    rejection_code="" if approved else "APPROVAL_REJECTED",
                     object_type=obj_type,
                 )
                 RoleInbox.resolve_item(
@@ -2449,6 +2495,7 @@ class RoleAgentWorker:
                 target_object_type=cand_ot,
                 target_object_id=cand_oid,
                 ok=False,
+                rejection_code=str(sim_code or "GUARDRAIL_REJECTED"),
                 object_type=obj_type,
             )
             RoleInbox.resolve_item(
@@ -2683,6 +2730,7 @@ class RoleAgentWorker:
                 target_object_type=cand_ot,
                 target_object_id=cand_oid,
                 ok=False,
+                rejection_code=str(sim.error_code or "PREFLIGHT_REJECTED"),
                 object_type=obj_type,
             )
             RoleInbox.resolve_item(

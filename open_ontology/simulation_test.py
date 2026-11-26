@@ -1066,9 +1066,9 @@ def _discover_multi_entity_mismatch_specs(
                         ],
                     }
                 )
-                if len(candidate_pairs) >= 4:
+                if len(candidate_pairs) >= 12:
                     break
-            if len(candidate_pairs) >= 4:
+            if len(candidate_pairs) >= 12:
                 break
 
         if not candidate_pairs:
@@ -1091,12 +1091,14 @@ def _execute_cross_entity_mismatch_probes(
     mismatch_specs: Sequence[Mapping[str, Any]],
     fork_rt: OntologyRuntime,
     *,
+    seed_rt: OntologyRuntime | None = None,
     clearance_tags: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[MissingInvariantSuspect]]:
     """Run negative-polarity cross-entity mismatch probes inside isolated sub-forks."""
     eff_tags = set(clearance_tags) if clearance_tags is not None else {"*"}
     probe_outcomes: list[dict[str, Any]] = []
     suspects: list[MissingInvariantSuspect] = []
+    base_rts = [seed_rt, fork_rt] if seed_rt is not None else [fork_rt]
 
     for mspec in mismatch_specs:
         act_name = str(mspec["action"])
@@ -1111,27 +1113,50 @@ def _execute_cross_entity_mismatch_probes(
         blocked_code = ""
         blocked_pair_desc = ""
 
-        for cand in mspec.get("candidate_pairs") or ():
-            sub_fork = fork_rt.fork()
-            try:
-                ep = list(cand["entity_pair"])
-                pair_desc = (
-                    f"{ep[0]['object_type']}:{ep[0]['object_id']}({','.join(ep[0]['tags'])}) × "
-                    f"{ep[1]['object_type']}:{ep[1]['object_id']}({','.join(ep[1]['tags'])})"
-                )
-                sim = sub_fork.simulate_action(act_name, dict(cand["params"]), probe_actor)
-                if sim.valid:
-                    leaked_pair = {"cand": cand, "pair_desc": pair_desc}
-                    break
-                if not blocked_code:
-                    blocked_code = str(sim.error_code or "INVARIANT_REJECTED")
-                    blocked_pair_desc = pair_desc
-            except OpenOntologyError as exc:
-                if not blocked_code:
-                    blocked_code = str(getattr(exc, "code", None) or "REJECTED")
-                    blocked_pair_desc = "跨作用域参数组合"
-            finally:
-                sub_fork.close()
+        def _is_mismatch_specific(code_str: str) -> bool:
+            up = str(code_str or "").upper()
+            return any(tok in up for tok in ("MISMATCH", "CROSS_", "SECTOR", "SCOPE"))
+
+        for base_rt in base_rts:
+            for cand in mspec.get("candidate_pairs") or ():
+                sub_fork = base_rt.fork()
+                try:
+                    ep = list(cand["entity_pair"])
+                    o1_cls = sub_fork.spec.get_object_type(str(ep[0]["object_type"]))
+                    o2_cls = sub_fork.spec.get_object_type(str(ep[1]["object_type"]))
+                    o1_live = sub_fork.get_object(o1_cls, str(ep[0]["object_id"]), probe_actor)
+                    o2_live = sub_fork.get_object(o2_cls, str(ep[1]["object_id"]), probe_actor)
+                    if o1_live is None or o2_live is None:
+                        continue
+                    t1_live = _extract_object_scope_tags(o1_live)
+                    t2_live = _extract_object_scope_tags(o2_live)
+                    if not t1_live or not t2_live or not t1_live.isdisjoint(t2_live):
+                        continue
+                    pair_desc = (
+                        f"{ep[0]['object_type']}:{ep[0]['object_id']}({','.join(sorted(t1_live))}) × "
+                        f"{ep[1]['object_type']}:{ep[1]['object_id']}({','.join(sorted(t2_live))})"
+                    )
+                    sim = sub_fork.simulate_action(act_name, dict(cand["params"]), probe_actor)
+                    if sim.valid:
+                        leaked_pair = {"cand": cand, "pair_desc": pair_desc}
+                        break
+                    cur_code = str(sim.error_code or "INVARIANT_REJECTED")
+                    if not blocked_code or (
+                        not _is_mismatch_specific(blocked_code) and _is_mismatch_specific(cur_code)
+                    ):
+                        blocked_code = cur_code
+                        blocked_pair_desc = pair_desc
+                except OpenOntologyError as exc:
+                    cur_exc_code = str(getattr(exc, "code", None) or "REJECTED")
+                    if not blocked_code or (
+                        not _is_mismatch_specific(blocked_code) and _is_mismatch_specific(cur_exc_code)
+                    ):
+                        blocked_code = cur_exc_code
+                        blocked_pair_desc = "跨作用域参数组合"
+                finally:
+                    sub_fork.close()
+            if leaked_pair is not None:
+                break
 
         if leaked_pair is not None:
             cand = leaked_pair["cand"]
@@ -2161,11 +2186,25 @@ def _discover_internal_ops_governance_steps(
             if not progressed:
                 break
 
-        # Phase 3: High-impact zero-dollar COPILOT_ESCALATE actions (run close_* last so periods stay open earlier!)
-        gov_actions_ordered = sorted(
-            scratch.spec.actions.items(),
-            key=lambda kv: (1 if kv[0].startswith("close_") else 0, kv[0]),
-        )
+        # Phase 3: High-impact zero-dollar COPILOT_ESCALATE actions
+        # Order: regular governance -> close_* -> offboard_*/deactivate_* last, and avoid vacating approver roles!
+        all_approver_roles = {
+            str(r.escalation_assignee_role)
+            for r in policy.rules
+            if r.escalation_assignee_role
+        }
+        if policy.default_escalation_assignee_role:
+            all_approver_roles.add(str(policy.default_escalation_assignee_role))
+
+        def _gov_order_key(kv: tuple[str, Any]) -> tuple[int, str]:
+            an = kv[0]
+            if an.startswith(("offboard_", "deactivate_", "revoke_", "suspend_")):
+                return (2, an)
+            if an.startswith("close_"):
+                return (1, an)
+            return (0, an)
+
+        gov_actions_ordered = sorted(scratch.spec.actions.items(), key=_gov_order_key)
         for _gov_pass in range(2):
             for act_name, adef in gov_actions_ordered:
                 if len(ops_steps) >= 18:
@@ -2181,7 +2220,8 @@ def _discover_internal_ops_governance_steps(
                 if not mapped:
                     continue
                 pk_p, e_cls = mapped[0]
-                best_gov_cand: tuple[int, str, dict[str, Any], str] | None = None
+                approver_r = rule_g.escalation_assignee_role or policy.default_escalation_assignee_role or ""
+                best_gov_cand: tuple[tuple[int, int], str, dict[str, Any], str] | None = None
                 for obj in scratch.query_objects(e_cls, rls_actor):
                     oid = str(obj.primary_key_value())
                     filled = _fill_benign_action_params(scratch, act_name, {pk_p: oid}, sample_bank=sample_bank, rls_actor=rls_actor)
@@ -2202,13 +2242,48 @@ def _discover_internal_ops_governance_steps(
                             as_ = str((ch.after or {}).get(st_f) or "")
                             if bs and as_ and bs != as_ and (ch.object_type, bs, as_) not in seen_transitions:
                                 edge_gain += 1
-                    if edge_gain > 0 and (best_gov_cand is None or edge_gain > best_gov_cand[0]):
-                        best_gov_cand = (edge_gain, oid, filled, ev_g["role"])
+                    if edge_gain <= 0:
+                        continue
+                    # Probe in sub-fork whether committing this candidate locks out any escalation approver role
+                    vacates_approver = False
+                    if all_approver_roles and wi_types:
+                        cand_fork = scratch.fork()
+                        try:
+                            eff_exec_r = (
+                                approver_r
+                                if (approver_r and (not adef.allowed_roles or approver_r in adef.allowed_roles))
+                                else ev_g["role"]
+                            )
+                            cand_fork.submit_action(
+                                f"OPS-CHK-{uuid.uuid4().hex[:6]}",
+                                act_name,
+                                filled,
+                                Actor(actor_id=f"ops-chk-{eff_exec_r}", role=eff_exec_r, clearance_tags=eff_tags),
+                            )
+                            for ar in all_approver_roles:
+                                if ar in cand_fork.spec.roles and ar not in ("admin", "system"):
+                                    try:
+                                        RoleInbox.send_message(
+                                            cand_fork,
+                                            Actor(actor_id=f"ops-live-{ar}", role=ar, clearance_tags=eff_tags),
+                                            assignee_role=ar,
+                                            title="liveness-check",
+                                            message="liveness-check",
+                                        )
+                                    except OpenOntologyError:
+                                        vacates_approver = True
+                                        break
+                        except OpenOntologyError:
+                            continue
+                        finally:
+                            cand_fork.close()
+                    cand_rank = (0 if vacates_approver else 1, edge_gain)
+                    if best_gov_cand is None or cand_rank > best_gov_cand[0]:
+                        best_gov_cand = (cand_rank, oid, filled, ev_g["role"])
                 if best_gov_cand is not None:
                     _, g_oid, g_filled, g_role = best_gov_cand
-                    # Also ensure approver role can execute when escalated
-                    approver_r = rule_g.escalation_assignee_role or policy.default_escalation_assignee_role or g_role
-                    exec_r = approver_r if (not adef.allowed_roles or approver_r in adef.allowed_roles) else g_role
+                    eff_approver_r = approver_r or g_role
+                    exec_r = eff_approver_r if (not adef.allowed_roles or eff_approver_r in adef.allowed_roles) else g_role
                     g_exec_actor = Actor(actor_id=f"ops-gov-exec-{exec_r}", role=exec_r, clearance_tags=eff_tags)
                     try:
                         r_g = scratch.submit_action(f"OPS-GOV-{uuid.uuid4().hex[:6]}", act_name, g_filled, g_exec_actor)
@@ -2219,7 +2294,7 @@ def _discover_internal_ops_governance_steps(
                                 "params": g_filled,
                                 "assignee_role": g_role,
                                 "requires_copilot_approval": True,
-                                "approver_role": approver_r,
+                                "approver_role": eff_approver_r,
                                 "target_object_type": e_cls.__name__,
                                 "target_object_id": g_oid,
                                 "title": f"{act_labels.get(act_name) or act_name} · {g_oid}",
@@ -3442,7 +3517,7 @@ def _build_authority_ground_truth(spec: Any, policy: AutonomyPolicy | None) -> d
         for an, ad in sorted(spec.actions.items())
         if an not in wi_ops and getattr(ad, "visibility", "public") == "public" and not ad.allow_external_origin
     ]
-    external_scoped_actions = {
+    external_window_requestable_actions = {
         an: list(ad.allowed_external_roles)
         for an, ad in sorted(spec.actions.items())
         if an not in wi_ops and getattr(ad, "visibility", "public") == "public" and ad.allowed_external_roles
@@ -3456,8 +3531,12 @@ def _build_authority_ground_truth(spec: Any, policy: AutonomyPolicy | None) -> d
         "external_roles": ext_roles,
         "window_roles": win_roles,
         "internal_only_actions": internal_only_actions,
-        "external_scoped_actions": external_scoped_actions,
+        "external_window_requestable_actions": external_window_requestable_actions,
         "mandatory_copilot_escalate_actions": sorted(copilot_actions),
+        "authority_note": (
+            "external_window_requestable_actions 仅约束外部角色通过窗口可申请的动作范围；"
+            "内部获授权岗位在内部运营排程中始终可合法执行本岗授权动作且无需向外部发回执。"
+        ),
     }
 
 
@@ -3687,7 +3766,7 @@ def _call_llm_json(
     messages: Sequence[Mapping[str, Any]],
     *,
     max_tokens: int = 8192,
-    timeout_s: float = 90.0,
+    timeout_s: float = 180.0,
 ) -> dict[str, Any] | None:
     """Lock-free LLM JSON helper supporting reasoning models (e.g. moonshotai/kimi-k3.1-pro)."""
     body: dict[str, Any] = {
@@ -3806,7 +3885,7 @@ def _run_llm_judge_outside_lock(
                     {"role": "user", "content": serialized_user},
                 ],
                 max_tokens=8192,
-                timeout_s=90.0,
+                timeout_s=180.0,
             )
             if not parsed:
                 return fb_axis
@@ -3885,6 +3964,13 @@ class OntologySimulationTester:
         )
         try:
             topology = _partition_roles(probe_rt.spec, policy, display)
+            cov_points, mismatch_specs = _extract_coverage_denominator(
+                self.service,
+                topology,
+                probe_rt=probe_rt,
+                display=display,
+                clearance_tags=eff_tags,
+            )
             self._warm_quiescence_probe(
                 probe_rt, display, policy, val_ext, clearance_tags=eff_tags
             )
@@ -3896,13 +3982,6 @@ class OntologySimulationTester:
                 policy=policy,
                 value_extractor=val_ext,
                 restricted=restricted,
-                clearance_tags=eff_tags,
-            )
-            cov_points, mismatch_specs = _extract_coverage_denominator(
-                self.service,
-                topology,
-                probe_rt=probe_rt,
-                display=display,
                 clearance_tags=eff_tags,
             )
             raw_cov_scenarios = _synthesize_coverage_scenarios(
@@ -4234,6 +4313,7 @@ class OntologySimulationTester:
             self.service, req.judge_model
         )
 
+        raw_seed_rt = fork_rt.fork()
         try:
             topology = _partition_roles(fork_rt.spec, base_policy, display)
             has_work_item = bool(discover_work_item_types(fork_rt.spec))
@@ -4262,7 +4342,7 @@ class OntologySimulationTester:
             cov_points, mismatch_specs = _extract_coverage_denominator(
                 self.service,
                 topology,
-                probe_rt=fork_rt,
+                probe_rt=raw_seed_rt,
                 display=display,
                 clearance_tags=eff_tags,
             )
@@ -4417,7 +4497,7 @@ class OntologySimulationTester:
             if sc_category == "cross_entity_mismatch_probe":
                 m_specs = list(sc.get("_mismatch_specs") or mismatch_specs)
                 p_outcomes, p_suspects = _execute_cross_entity_mismatch_probes(
-                    m_specs, fork_rt, clearance_tags=eff_tags
+                    m_specs, fork_rt, seed_rt=raw_seed_rt, clearance_tags=eff_tags
                 )
                 scenario_suspects.extend(p_suspects)
                 if not m_specs:
@@ -4985,7 +5065,7 @@ class OntologySimulationTester:
                                     fork_rt,
                                     appr_id,
                                     decision="reject",
-                                    note="覆盖率仿真负分支探测：模拟审批岗依风控红线驳回超限申请",
+                                    note="触发超限风控复核规则，经主管审批岗审慎评估不予放行",
                                     actor=rej_actor,
                                     item_type=str(appr_it["object_type"]),
                                 )
@@ -5325,6 +5405,7 @@ class OntologySimulationTester:
                 },
             )
         finally:
+            raw_seed_rt.close()
             fork_rt.close()
 
     def stream_simulation(
@@ -5341,13 +5422,9 @@ class OntologySimulationTester:
             denom_rt = self.service.runtime.fork()
             display = self.service._merged_display()
             policy = self.service.autonomy_controller.policy
-            val_ext = self.service.autonomy_controller.value_extractor
             _, eff_tags = _resolve_caller_rls(self.service, caller_actor)
         try:
             topology = _partition_roles(denom_rt.spec, policy, display)
-            self._warm_quiescence_probe(
-                denom_rt, display, policy, val_ext, clearance_tags=eff_tags
-            )
             cov_points, _ = _extract_coverage_denominator(
                 self.service,
                 topology,
