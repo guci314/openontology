@@ -647,7 +647,8 @@ class RoleInbox:
                 )
 
         if status_val not in set(desc.active_statuses) and not (
-            status_val == "ESCALATED" and clean_decision in ("approve", "accept", "reject", "decline")
+            status_val == "ESCALATED"
+            and clean_decision in ("approve", "accept", "complete", "reject", "decline")
         ):
             raise InvariantError(
                 f"{desc.object_type}:{item_id} status={status_val!r} is not actionable",
@@ -725,6 +726,16 @@ class RoleInbox:
                 rej_params,
                 actor,
             )
+            casc_rej = cascade_settle_escalated_parent(
+                runtime,
+                desc,
+                resolved_item_id=item_id,
+                resolved_card_kind=card_kind,
+                parent_item_id=str(norm.get("parent_order_id") or ""),
+                is_approved=False,
+                actor=actor,
+                rejection_reason=clean_note or "审核驳回",
+            )
             return {
                 "ok": True,
                 "committed": True,
@@ -733,6 +744,7 @@ class RoleInbox:
                 "item_id": item_id,
                 "object_type": desc.object_type,
                 "item_run": run,
+                **({"cascaded_parent_run": casc_rej} if casc_rej is not None else {}),
             }
 
         # Accept / Approve / Complete
@@ -773,6 +785,7 @@ class RoleInbox:
                         f"INBOX-PRV-{uuid.uuid4().hex[:8]}",
                         intent_action,
                         intent_params,
+                        parent_item_id=item_id,
                     )
                 finally:
                     fork_rt.close()
@@ -789,6 +802,7 @@ class RoleInbox:
                         f"INBOX-ACT-{uuid.uuid4().hex[:10]}",
                         intent_action,
                         intent_params,
+                        parent_item_id=item_id,
                     )
                     return {
                         "ok": True,
@@ -809,6 +823,7 @@ class RoleInbox:
                 act_run_id,
                 intent_action,
                 intent_params,
+                parent_item_id=item_id,
             )
             if dec.outcome == "AUTO_COMMITTED" and dec.committed:
                 comp_params = _build_op_params(
@@ -842,6 +857,31 @@ class RoleInbox:
 
             if dec.outcome in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED"):
                 esc_run = None
+                spawned_esc_id = _extract_created_work_item_id(dec.run, desc.object_type)
+                if not spawned_esc_id and isinstance(dec.escalation, Mapping):
+                    esc_pl = dec.escalation.get("payload")
+                    if isinstance(esc_pl, Mapping):
+                        spawned_esc_id = str(
+                            esc_pl.get(desc.id_param)
+                            or esc_pl.get("order_id")
+                            or esc_pl.get("card_id")
+                            or ""
+                        ).strip()
+                if dec.evaluated_value is not None and dec.max_value is not None:
+                    esc_note = (
+                        f"超出本岗自动上限（评估值 {dec.evaluated_value:g} > 上限 {dec.max_value:g}），"
+                        + (
+                            f"已升级生成审批单 {spawned_esc_id} 转交审批"
+                            if spawned_esc_id
+                            else "已转交人工审批"
+                        )
+                    )
+                else:
+                    esc_note = (
+                        f"触发人工复核护栏，已升级生成审批单 {spawned_esc_id} 转交审批"
+                        if spawned_esc_id
+                        else "超出自动执行限额，已转人工审批"
+                    )
                 if desc.escalate_op:
                     esc_params = _build_op_params(
                         runtime.spec,
@@ -849,7 +889,7 @@ class RoleInbox:
                         id_param=desc.id_param,
                         item_id=item_id,
                         note_param=desc.note_param,
-                        note=clean_note or "超出自动执行限额，已转人工审批",
+                        note=esc_note,
                     )
                     esc_run = runtime.submit_action(
                         f"INBOX-ESC-{uuid.uuid4().hex[:10]}",
@@ -927,6 +967,16 @@ class RoleInbox:
                     fin_params,
                     actor,
                 )
+                casc_src = cascade_settle_escalated_parent(
+                    runtime,
+                    desc,
+                    resolved_item_id=item_id,
+                    resolved_card_kind=card_kind,
+                    parent_item_id=str(norm.get("parent_order_id") or ""),
+                    is_approved=True,
+                    actor=actor,
+                    settled_run_id=str(settled_run.get("run_id") or ""),
+                )
                 return {
                     "ok": True,
                     "committed": True,
@@ -937,6 +987,7 @@ class RoleInbox:
                     "action": intent_action,
                     "action_run": settled_run,
                     "item_run": comp_run,
+                    **({"cascaded_parent_run": casc_src} if casc_src is not None else {}),
                 }
 
             touched_non_queue = any(
@@ -971,6 +1022,16 @@ class RoleInbox:
                     intent_params,
                     actor,
                 )
+                casc_fol = cascade_settle_escalated_parent(
+                    runtime,
+                    desc,
+                    resolved_item_id=item_id,
+                    resolved_card_kind=card_kind,
+                    parent_item_id=str(norm.get("parent_order_id") or ""),
+                    is_approved=True,
+                    actor=actor,
+                    settled_run_id=str(follow_run.get("run_id") or ""),
+                )
                 return {
                     "ok": True,
                     "committed": True,
@@ -981,6 +1042,7 @@ class RoleInbox:
                     "action": intent_action,
                     "action_run": follow_run,
                     "item_run": comp_run,
+                    **({"cascaded_parent_run": casc_fol} if casc_fol is not None else {}),
                 }
 
         comp_run = runtime.submit_action(
@@ -988,6 +1050,16 @@ class RoleInbox:
             desc.accept_op,
             base_comp_params,
             actor,
+        )
+        casc_done = cascade_settle_escalated_parent(
+            runtime,
+            desc,
+            resolved_item_id=item_id,
+            resolved_card_kind=card_kind,
+            parent_item_id=str(norm.get("parent_order_id") or ""),
+            is_approved=True,
+            actor=actor,
+            settled_run_id=str(comp_run.get("run_id") or ""),
         )
         return {
             "ok": True,
@@ -998,7 +1070,103 @@ class RoleInbox:
             "object_type": desc.object_type,
             "action": intent_action or desc.accept_op,
             "item_run": comp_run,
+            **({"cascaded_parent_run": casc_done} if casc_done is not None else {}),
         }
+
+
+def _extract_created_work_item_id(run: Mapping[str, Any] | None, object_type: str) -> str:
+    if not isinstance(run, Mapping):
+        return ""
+    diff = run.get("object_diff")
+    if not isinstance(diff, Mapping):
+        return ""
+    for ch in diff.get("object_changes") or ():
+        if (
+            isinstance(ch, Mapping)
+            and ch.get("kind") == "create"
+            and ch.get("object_type") == object_type
+        ):
+            oid = str(ch.get("object_id") or "").strip()
+            if oid:
+                return oid
+    return ""
+
+
+def cascade_settle_escalated_parent(
+    runtime: OntologyRuntime,
+    desc: WorkItemDescriptor,
+    *,
+    resolved_item_id: str,
+    resolved_card_kind: str,
+    parent_item_id: str,
+    is_approved: bool,
+    actor: Actor,
+    settled_run_id: str = "",
+    rejection_reason: str = "",
+) -> dict[str, Any] | None:
+    """When an ``APPROVAL`` grandchild is approved or rejected, cascade settlement to its ``ESCALATED`` parent."""
+    clean_parent = str(parent_item_id or "").strip()
+    if resolved_card_kind != "APPROVAL" or not clean_parent:
+        return None
+    loaded = runtime.load_object(desc.object_type, clean_parent)
+    if loaded is None:
+        return None
+    p_data = loaded.data or {}
+    p_status = str(p_data.get(desc.status_field) or "").strip()
+    p_kind = str(p_data.get(desc.kind_field) or "").strip()
+    if p_status != "ESCALATED" and not (
+        desc.escalate_op is None and p_status == "IN_PROGRESS" and p_kind != "APPROVAL"
+    ):
+        return None
+
+    op_name = desc.accept_op if is_approved else desc.decline_op
+    if not op_name or op_name not in runtime.spec.actions:
+        return None
+
+    op_allowed = set(runtime.spec.get_action(op_name).allowed_roles or ())
+    p_assignee = str(p_data.get(desc.assignee_role_field) or "").strip()
+    p_requester = str(p_data.get(desc.requester_field) or "").strip()
+    if not op_allowed or "admin" in op_allowed:
+        eff_role = "admin"
+    elif p_assignee and p_assignee in op_allowed:
+        eff_role = p_assignee
+    else:
+        eff_role = actor.role
+    eff_actor_id = (
+        actor.actor_id
+        if not p_requester or actor.actor_id != p_requester
+        else f"cascade-{actor.actor_id}"
+    )
+    cascade_actor = Actor(
+        actor_id=eff_actor_id,
+        role=eff_role,
+        clearance_tags={"*"},
+        display_name=actor.display_name,
+        actor_kind=actor.actor_kind,
+    )
+
+    if is_approved:
+        cascade_note = f"关联超限审批单 {resolved_item_id} 已获核准并完成执行"
+    else:
+        reason_txt = str(rejection_reason or "").strip() or "审核驳回"
+        cascade_note = f"关联超限审批单 {resolved_item_id} 已被驳回：{reason_txt}"
+
+    cascade_params = _build_op_params(
+        runtime.spec,
+        op_name,
+        id_param=desc.id_param,
+        item_id=clean_parent,
+        note_param=desc.note_param,
+        note=cascade_note,
+        settled_run_param=desc.settled_run_param,
+        settled_run_id=settled_run_id if is_approved else "",
+    )
+    return runtime.submit_action(
+        f"INBOX-CASC-{uuid.uuid4().hex[:10]}",
+        op_name,
+        cascade_params,
+        cascade_actor,
+    )
 
 
 def _build_op_params(
@@ -1035,6 +1203,7 @@ __all__ = [
     "WorkItemDescriptor",
     "allowed_work_item_inbox_ops",
     "assert_external_actor_boundary",
+    "cascade_settle_escalated_parent",
     "discover_work_item_types",
     "infer_work_item_descriptor",
     "register_work_item_interface",

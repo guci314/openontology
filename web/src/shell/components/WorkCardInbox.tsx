@@ -318,6 +318,66 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
     return map;
   }, [items]);
 
+  const childrenByParent = useMemo(() => {
+    const map: Record<string, RecordInstance[]> = {};
+    for (const it of items) {
+      const pid = String(it.properties['parent_order_id'] || '').trim();
+      if (pid) {
+        if (!map[pid]) map[pid] = [];
+        map[pid].push(it);
+      }
+    }
+    return map;
+  }, [items]);
+
+  const findDownstreamActiveApproval = useCallback(
+    (rootItem: RecordInstance): RecordInstance | null => {
+      if (!effectiveQueue) return null;
+      const visited = new Set<string>([rootItem.object_id]);
+      const queue: Array<{ cur: RecordInstance; depth: number }> = (
+        childrenByParent[rootItem.object_id] || []
+      ).map((ch) => ({ cur: ch, depth: 1 }));
+      while (queue.length > 0) {
+        const next = queue.shift()!;
+        if (visited.has(next.cur.object_id)) continue;
+        visited.add(next.cur.object_id);
+        const kindVal = String(next.cur.properties[effectiveQueue.kind_field] || '');
+        const stVal = String(next.cur.properties[effectiveQueue.status_field] || '');
+        if (kindVal === 'APPROVAL' && activeSet.has(stVal)) {
+          return next.cur;
+        }
+        if (next.depth < 4) {
+          for (const gc of childrenByParent[next.cur.object_id] || []) {
+            queue.push({ cur: gc, depth: next.depth + 1 });
+          }
+        }
+      }
+      // Fallback for legacy ESCALATED items without explicit parent_order_id on APPROVAL card
+      const rootStatus = String(rootItem.properties[effectiveQueue.status_field] || '');
+      if (rootStatus === 'ESCALATED') {
+        const rootAct = String(rootItem.properties[effectiveQueue.intent_action_field] || '');
+        const rootTarget = String(rootItem.properties[effectiveQueue.target_id_field] || '');
+        const legacyMatch = items.find((cand) => {
+          const cKind = String(cand.properties[effectiveQueue.kind_field] || '');
+          const cSt = String(cand.properties[effectiveQueue.status_field] || '');
+          const cPid = String(cand.properties['parent_order_id'] || '').trim();
+          const cAct = String(cand.properties[effectiveQueue.intent_action_field] || '');
+          const cTarget = String(cand.properties[effectiveQueue.target_id_field] || '');
+          return (
+            cKind === 'APPROVAL' &&
+            activeSet.has(cSt) &&
+            !cPid &&
+            cAct === rootAct &&
+            (!rootTarget || cTarget === rootTarget)
+          );
+        });
+        if (legacyMatch) return legacyMatch;
+      }
+      return null;
+    },
+    [effectiveQueue, childrenByParent, activeSet, items]
+  );
+
   if (!effectiveQueue) {
     return (
       <div className="rounded-xl border border-slate-200/80 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -344,8 +404,11 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
         );
 
   const visibleItems = roleFilteredItems.filter((it) => {
+    if (showCompleted) return true;
     const st = String(it.properties[effectiveQueue.status_field] || '');
-    return showCompleted ? true : activeSet.has(st);
+    if (activeSet.has(st)) return true;
+    if (st === 'ESCALATED' && findDownstreamActiveApproval(it) !== null) return true;
+    return false;
   });
 
   const activeCountInTab = roleFilteredItems.filter((it) =>
@@ -536,6 +599,16 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
               (resolvedById && agentDirectoryMap.has(resolvedById) && resolvedById) ||
               roleAgents[0]?.actor_id ||
               '';
+            const downstreamApproval =
+              stVal === 'ESCALATED' || stVal === 'CLAIMED' || stVal === 'IN_PROGRESS'
+                ? findDownstreamActiveApproval(it)
+                : null;
+            const downstreamApproverRole = downstreamApproval
+              ? String(downstreamApproval.properties[effectiveQueue.assignee_role_field] || '')
+              : '';
+            const downstreamApproverLabel = downstreamApproverRole
+              ? displayRoleName(downstreamApproverRole, meta.display)
+              : '审批负责岗';
 
             return (
               <div
@@ -652,6 +725,35 @@ export const WorkCardInbox: React.FC<WorkCardInboxProps> = ({
                     </button>
                   )}
                 </div>
+
+                {downstreamApproval && (
+                  <button
+                    type="button"
+                    data-testid={`escalation-banner-${it.object_id}`}
+                    onClick={() => {
+                      setExpandedOverrides({});
+                      setSearchParams((prev) => {
+                        const next = new URLSearchParams(prev);
+                        if (downstreamApproverRole && roleList.includes(downstreamApproverRole)) {
+                          next.set('role', downstreamApproverRole);
+                        } else {
+                          next.set('role', 'ALL');
+                        }
+                        next.set('focus', downstreamApproval.object_id);
+                        return next;
+                      });
+                    }}
+                    className="mt-2.5 flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-left text-xs font-semibold text-amber-900 shadow-sm transition hover:bg-amber-100"
+                  >
+                    <span>
+                      ⏳ 已超限升级至「{downstreamApproverLabel}」收件箱待批（
+                      {downstreamApproval.object_id}）
+                    </span>
+                    <span className="shrink-0 font-bold text-amber-800 underline decoration-amber-400 underline-offset-2">
+                      点击前往签批 →
+                    </span>
+                  </button>
+                )}
 
                 {/* Row 4: Preview & Action bar (1 Role = 1 Inbox) or Spectator banner */}
                 {isActive ? (

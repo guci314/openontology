@@ -581,6 +581,7 @@ def _enterprise_escalation_builder(**ctx: Any) -> dict[str, Any]:
         "requested_action": action_name,
         "requested_params_json": json.dumps(params, ensure_ascii=False),
         "assignee_role": assignee,
+        "parent_order_id": str(ctx.get("parent_order_id") or ctx.get("parent_item_id") or ""),
         "external_ref": f"AUTO-ESC-{action_name}",
     }
 
@@ -1854,6 +1855,7 @@ def _starship_escalation_builder(**ctx: Any) -> dict[str, Any]:
         "requested_action": action_name,
         "requested_params_json": json.dumps(params, ensure_ascii=False),
         "assignee_role": assignee,
+        "parent_order_id": str(ctx.get("parent_order_id") or ctx.get("parent_item_id") or ""),
         "external_ref": f"超过岗位自动上限{extra_hint}",
         "sector": "",
     }
@@ -2178,6 +2180,11 @@ def build_starship_console(
             raise InvariantError("added_cells must be positive", code="INVALID_FUEL_AMOUNT")
         ship = ctx.require(Starship, params.ship_id)
         depot = ctx.require(FuelDepot, params.depot_id)
+        if ship.sector != depot.sector:
+            raise InvariantError(
+                f"Starship:{ship.ship_id} in sector {ship.sector!r} cannot refuel from FuelDepot:{depot.depot_id} in sector {depot.sector!r}",
+                code="DEPOT_SECTOR_MISMATCH",
+            )
         if depot.status != "online":
             raise InvariantError(
                 f"FuelDepot:{depot.depot_id} status={depot.status!r} is offline",
@@ -2610,6 +2617,7 @@ def build_starship_console(
                 "INSUFFICIENT_FUEL": "当前战舰燃料不足，无法直接完成本次跃迁，需先由轮机岗从补给站充能。",
                 "WARP_CORE_OVERHEAT": "曲速核心热负荷已超 85% 安全阈值，需先由轮机岗降温维护。",
                 "DEPOT_OFFLINE": "目标星域补给站当前处于停机检修状态，无法供能。",
+                "DEPOT_SECTOR_MISMATCH": "目标补给站与战舰不在同一星域，无法跨星域隔空输注燃料。",
                 "INSUFFICIENT_DEPOT_RESERVE": "补给站剩余燃料储备不足，请减少单次充能格数或更换补给站。",
                 "SOD_SELF_APPROVAL_FORBIDDEN": "遵循职责分离原则，审批指令单不能由原发起者本人自批通过。",
             },
@@ -2735,6 +2743,10 @@ def build_starship_console(
         actor=adm,
     )
     rt.put_object(
+        FuelDepot(depot_id="DEPOT-OMEGA", name="Omega 中继补给站", sector="omega", reserve_cells=24, status="online"),
+        actor=adm,
+    )
+    rt.put_object(
         TelemetryLog(
             log_id="TEL-SEED-01",
             ship_id="SS-01",
@@ -2843,10 +2855,7 @@ def build_starship_console(
             chosen_depot = next(
                 (d for d in online_depots if d.sector == ship.sector and int(d.reserve_cells) >= needed),
                 None,
-            ) or next(
-                (d for d in online_depots if int(d.reserve_cells) >= needed),
-                None,
-            ) or (online_depots[0] if online_depots else None)
+            )
             if chosen_depot is None:
                 return None
             return RemediationPlan(

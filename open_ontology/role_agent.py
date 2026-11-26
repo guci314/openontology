@@ -351,12 +351,12 @@ def _load_child_items(
     return [it for it in all_visible if it.get("parent_order_id") == parent_id]
 
 
-def _matching_approval_status(
+def _find_child_approval_items(
     runtime: OntologyRuntime,
     desc: WorkItemDescriptor,
     child_item: Mapping[str, Any],
-) -> tuple[bool, str | None]:
-    """Check whether an ``ESCALATED`` child still has an active approval or settled outcome."""
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return ``(active_approval_grandchild, settled_terminal_status)`` for ``child_item``."""
     sys_probe = Actor(actor_id="inbox-approval-probe", role="system", clearance_tags={"*"})
     all_items = RoleInbox.poll_inbox(
         runtime,
@@ -365,12 +365,31 @@ def _matching_approval_status(
         assigned_only=False,
         object_type=desc.object_type,
     )
+    child_id = str(child_item.get("item_id") or "").strip()
     c_act = str(child_item.get("intent_action") or "").strip()
     c_tid = str(child_item.get("target_object_id") or "").strip()
     c_params = dict(child_item.get("intent_params") or {})
+
+    # Priority 1: exact parent_order_id link (approval.parent_order_id == child_id)
+    direct_matches = [
+        it
+        for it in all_items
+        if it.get("card_kind") == "APPROVAL"
+        and child_id
+        and str(it.get("parent_order_id") or "").strip() == child_id
+    ]
+    if direct_matches:
+        for it in direct_matches:
+            if it.get("is_active"):
+                return (it, str(it.get("status") or "OPEN"))
+        return (None, str(direct_matches[-1].get("status") or "COMPLETED"))
+
+    # Priority 2: legacy fallback only when parent_order_id is unset on candidate APPROVAL cards
     matched_terminal: str | None = None
     for it in all_items:
         if it.get("card_kind") != "APPROVAL":
+            continue
+        if str(it.get("parent_order_id") or "").strip():
             continue
         if str(it.get("intent_action") or "").strip() != c_act:
             continue
@@ -380,9 +399,21 @@ def _matching_approval_status(
         if not c_tid and dict(it.get("intent_params") or {}) != c_params:
             continue
         if it.get("is_active"):
-            return (True, str(it.get("status") or "OPEN"))
+            return (it, str(it.get("status") or "OPEN"))
         matched_terminal = str(it.get("status") or "COMPLETED")
-    return (False, matched_terminal)
+    return (None, matched_terminal)
+
+
+def _matching_approval_status(
+    runtime: OntologyRuntime,
+    desc: WorkItemDescriptor,
+    child_item: Mapping[str, Any],
+) -> tuple[bool, str | None]:
+    """Check whether an ``ESCALATED`` child still has an active approval or settled outcome."""
+    active_appr, terminal_st = _find_child_approval_items(runtime, desc, child_item)
+    if active_appr is not None:
+        return (True, str(active_appr.get("status") or "OPEN"))
+    return (False, terminal_st)
 
 
 def _requester_approval_items(
@@ -917,28 +948,32 @@ class RoleAgentWorker:
             # Preflight failed: inspect existing child prerequisites or delegate a prerequisite WorkItem
             children = _load_child_items(runtime, desc, item_id, actor)
             pending_child = None
-            rejected_same_action = False
+            esc_grandchild: dict[str, Any] | None = None
+            rejected_child: dict[str, Any] | None = None
             for ch in children:
                 st_ch = str(ch.get("status") or "")
                 if st_ch in desc.active_statuses:
                     pending_child = ch
                     break
                 if st_ch == "ESCALATED":
-                    is_waiting_appr, appr_terminal = _matching_approval_status(runtime, desc, ch)
-                    if is_waiting_appr:
+                    active_appr, appr_terminal = _find_child_approval_items(runtime, desc, ch)
+                    if active_appr is not None:
                         pending_child = ch
+                        esc_grandchild = active_appr
                         break
-                    if appr_terminal == "REJECTED":
-                        rejected_same_action = True
-                elif st_ch == "REJECTED":
-                    rejected_same_action = True
+                    if appr_terminal in ("REJECTED", "CANCELLED"):
+                        rejected_child = ch
+                elif st_ch in ("REJECTED", "CANCELLED"):
+                    rejected_child = ch
 
-            if rejected_same_action and pending_child is None:
+            if rejected_child is not None and pending_child is None:
+                rej_child_id = str(rejected_child.get("item_id") or "")
+                rej_child_note = str(rejected_child.get("resolution_note") or "已驳回")
                 RoleInbox.resolve_item(
                     runtime,
                     item_id,
                     decision="reject",
-                    note=f"{self.display_name} 协同前置未获批准或被驳回，自动终止当前工单",
+                    note=f"前置协同子单 {rej_child_id} 未获通过（{rej_child_note}），本单联动终止",
                     actor=actor,
                     item_type=obj_type,
                 )
@@ -957,7 +992,10 @@ class RoleAgentWorker:
                         outcome="COMPLETED",
                         committed=True,
                         simulated_error_code=sim.error_code,
-                        summary_zh=f"{self.display_name} 检测到上游/审批子单被驳回，已同步驳回工单 {item_title}。",
+                        summary_zh=(
+                            f"{self.display_name} 检测到前置协同子单 {rej_child_id} 未获通过（{rej_child_note}），"
+                            f"已联动终止并驳回母单 {item_title}，不重复派生子单。"
+                        ),
                     )
                 )
                 continue
@@ -965,6 +1003,23 @@ class RoleAgentWorker:
             if pending_child is not None:
                 child_role = str(pending_child.get("assignee_role") or "")
                 child_role_label = str(role_labels.get(child_role) or child_role)
+                if str(pending_child.get("status") or "") == "ESCALATED" and esc_grandchild is not None:
+                    grandchild_id = str(esc_grandchild.get("item_id") or "")
+                    grandchild_role = str(esc_grandchild.get("assignee_role") or "")
+                    grandchild_role_label = str(
+                        role_labels.get(grandchild_role) or grandchild_role or "审批负责岗"
+                    )
+                    wait_summary = (
+                        f"{self.display_name} 派出的前置子单 {pending_child['item_id']} 因超限已转交"
+                        f"「{grandchild_role_label}」审批（审批单 {grandchild_id}），正等待人工签批后继续推进。"
+                    )
+                    eff_wait_role = grandchild_role or child_role or None
+                else:
+                    wait_summary = (
+                        f"{self.display_name} 挂起等待「{child_role_label}」完成前置工单"
+                        f" {pending_child['item_id']}（当前状态：{pending_child.get('status')}）。"
+                    )
+                    eff_wait_role = child_role or None
                 reports.append(
                     WorkerStepReport(
                         step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
@@ -980,12 +1035,9 @@ class RoleAgentWorker:
                         outcome="WAITING_SUBTASK",
                         committed=False,
                         spawned_item_id=str(pending_child["item_id"]),
-                        target_assignee_role=child_role or None,
+                        target_assignee_role=eff_wait_role,
                         simulated_error_code=sim.error_code,
-                        summary_zh=(
-                            f"{self.display_name} 挂起等待「{child_role_label}」完成前置工单"
-                            f" {pending_child['item_id']}（当前状态：{pending_child.get('status')}）。"
-                        ),
+                        summary_zh=wait_summary,
                     )
                 )
                 continue
@@ -1670,6 +1722,7 @@ class RoleAgentWorker:
 
         if children:
             pending_child = None
+            nl_esc_grandchild: dict[str, Any] | None = None
             any_failed = False
             fail_notes: list[str] = []
             for ch in children:
@@ -1678,20 +1731,33 @@ class RoleAgentWorker:
                     pending_child = ch
                     break
                 if st_ch == "ESCALATED":
-                    is_wait, term_st = _matching_approval_status(runtime, desc, ch)
-                    if is_wait:
+                    active_appr, term_st = _find_child_approval_items(runtime, desc, ch)
+                    if active_appr is not None:
                         pending_child = ch
+                        nl_esc_grandchild = active_appr
                         break
-                    if term_st == "REJECTED":
+                    if term_st in ("REJECTED", "CANCELLED"):
                         any_failed = True
                         fail_notes.append(str(ch.get("resolution_note") or "审批未通过"))
-                elif st_ch == "REJECTED":
+                elif st_ch in ("REJECTED", "CANCELLED"):
                     any_failed = True
                     fail_notes.append(str(ch.get("resolution_note") or "子任务被驳回"))
 
             if pending_child is not None:
                 c_role = str(pending_child.get("assignee_role") or "")
                 c_label = str(role_labels.get(c_role) or c_role)
+                if str(pending_child.get("status") or "") == "ESCALATED" and nl_esc_grandchild is not None:
+                    gc_id = str(nl_esc_grandchild.get("item_id") or "")
+                    gc_role = str(nl_esc_grandchild.get("assignee_role") or "")
+                    gc_label = str(role_labels.get(gc_role) or gc_role or "审批负责岗")
+                    nl_wait_msg = (
+                        f"{self.display_name} 派出的前置子单 {pending_child['item_id']} 因超限已转交"
+                        f"「{gc_label}」审批（审批单 {gc_id}），正等待人工签批后继续推进。"
+                    )
+                    nl_wait_role = gc_role or c_role or None
+                else:
+                    nl_wait_msg = f"{self.display_name} 正在等待「{c_label}」完成协同工单 {pending_child['item_id']}。"
+                    nl_wait_role = c_role or None
                 return [
                     WorkerStepReport(
                         step_id=f"STP-{uuid.uuid4().hex[:8].upper()}",
@@ -1707,8 +1773,8 @@ class RoleAgentWorker:
                         outcome="WAITING_SUBTASK",
                         committed=False,
                         spawned_item_id=str(pending_child["item_id"]),
-                        target_assignee_role=c_role or None,
-                        summary_zh=f"{self.display_name} 正在等待「{c_label}」完成协同工单 {pending_child['item_id']}。",
+                        target_assignee_role=nl_wait_role,
+                        summary_zh=nl_wait_msg,
                     )
                 ]
 

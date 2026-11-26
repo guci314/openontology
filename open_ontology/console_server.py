@@ -56,6 +56,7 @@ from .drivers import DeviceDriverRegistry
 from .inbox import (
     allowed_work_item_inbox_ops,
     assert_external_actor_boundary,
+    cascade_settle_escalated_parent,
     infer_work_item_descriptor,
 )
 from .model_views import describe_behavior, describe_tbox
@@ -3180,6 +3181,10 @@ class ConsoleService:
                 except Exception:
                     preflight_changes = []
 
+            parent_item_id = str(props.get("parent_order_id") or "").strip()
+            wi_desc = infer_work_item_descriptor(self.runtime.spec, object_type=type_name)
+            clean_note_str = (payload.note or "").strip() or ("核准通过" if is_accept else "审核驳回")
+
             run_id = f"WQ-{uuid.uuid4().hex[:12]}"
             target_act = self.runtime.spec.actions.get(intent_action) if intent_action else None
             needs_followup = False
@@ -3204,7 +3209,23 @@ class ConsoleService:
                         comp_run = self.runtime.submit_action(run_id, op_name, comp_params, actor)
                     except InvariantError as exc:
                         return self._rejected_resolution(intent_action, run_id, exc.code, str(exc))
-                    return self._committed_resolution(op_name, comp_run, follow_up_run=settled_run)
+                    casc_run = (
+                        cascade_settle_escalated_parent(
+                            self.runtime,
+                            wi_desc,
+                            resolved_item_id=item_id,
+                            resolved_card_kind=item_kind,
+                            parent_item_id=parent_item_id,
+                            is_approved=True,
+                            actor=actor,
+                            settled_run_id=str(settled_run.get("run_id", act_rid)),
+                        )
+                        if wi_desc is not None
+                        else None
+                    )
+                    return self._committed_resolution(
+                        op_name, comp_run, follow_up_run=settled_run, cascaded_parent_run=casc_run
+                    )
 
                 touched_non_queue = any(
                     ch.object_type != wb.object_type for ch in sim_accept.diff.object_changes
@@ -3225,18 +3246,51 @@ class ConsoleService:
 
                 comp_run = self.runtime.submit_action(run_id, op_name, base_params, actor)
                 follow_run = self.runtime.submit_action(
-                    f"WQ-INT-{uuid.uuid4().hex[:12]}",
+                    f"{run_id}-INT-{uuid.uuid4().hex[:8]}",
                     intent_action,
                     intent_params,
                     actor,
                 )
-                return self._committed_resolution(op_name, comp_run, follow_up_run=follow_run)
+                casc_run = (
+                    cascade_settle_escalated_parent(
+                        self.runtime,
+                        wi_desc,
+                        resolved_item_id=item_id,
+                        resolved_card_kind=item_kind,
+                        parent_item_id=parent_item_id,
+                        is_approved=True,
+                        actor=actor,
+                        settled_run_id=str(follow_run.get("run_id") or ""),
+                    )
+                    if wi_desc is not None
+                    else None
+                )
+                return self._committed_resolution(
+                    op_name, comp_run, follow_up_run=follow_run, cascaded_parent_run=casc_run
+                )
 
             try:
                 comp_run = self.runtime.submit_action(run_id, op_name, base_params, actor)
             except InvariantError as exc:
                 return self._rejected_resolution(op_name, run_id, exc.code, str(exc))
-            res_payload = self._committed_resolution(op_name, comp_run)
+            casc_run = (
+                cascade_settle_escalated_parent(
+                    self.runtime,
+                    wi_desc,
+                    resolved_item_id=item_id,
+                    resolved_card_kind=item_kind,
+                    parent_item_id=parent_item_id,
+                    is_approved=is_accept,
+                    actor=actor,
+                    settled_run_id=str(comp_run.get("run_id") or "") if is_accept else "",
+                    rejection_reason=clean_note_str,
+                )
+                if wi_desc is not None
+                else None
+            )
+            res_payload = self._committed_resolution(
+                op_name, comp_run, cascaded_parent_run=casc_run
+            )
             if not is_accept:
                 t_type = str(props.get(wb.target_type_field, "") or "")
                 t_blocked = self._blocked_fields_for_actor(t_type, actor)
@@ -3293,9 +3347,21 @@ class ConsoleService:
         run: dict[str, Any],
         *,
         follow_up_run: dict[str, Any] | None = None,
+        cascaded_parent_run: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.notify_workers()
-        diff_dict = run.get("object_diff") or {"object_changes": [], "link_changes": []}
+        base_diff = run.get("object_diff") or {"object_changes": [], "link_changes": []}
+        merged_obj_changes = list(base_diff.get("object_changes") or ())
+        merged_link_changes = list(base_diff.get("link_changes") or ())
+        if isinstance(cascaded_parent_run, Mapping):
+            c_diff = cascaded_parent_run.get("object_diff")
+            if isinstance(c_diff, Mapping):
+                merged_obj_changes.extend(c_diff.get("object_changes") or ())
+                merged_link_changes.extend(c_diff.get("link_changes") or ())
+        diff_dict = {
+            "object_changes": merged_obj_changes,
+            "link_changes": merged_link_changes,
+        }
         return {
             "ok": True,
             "committed": True,
@@ -3304,6 +3370,7 @@ class ConsoleService:
             "run_id": run.get("run_id"),
             "run": run,
             "follow_up_run": follow_up_run,
+            **({"cascaded_parent_run": cascaded_parent_run} if cascaded_parent_run is not None else {}),
             "diff": diff_dict,
             "changes": _diff_summary(diff_dict),
             "zero_external_dirty_write": True,

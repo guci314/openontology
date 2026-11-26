@@ -1342,24 +1342,121 @@ def _collect_app_causal_context(
     clean_focus = str(focus_item_id or "").strip()
     focused_item = item_by_id.get(clean_focus) if clean_focus else None
 
-    # Resolve relevant causal step chain (focus-aware, including parent & spawned approval links)
+    def _expand_causal_chain(seed_ids: Sequence[str]) -> set[str]:
+        expanded: set[str] = {s for s in seed_ids if s and s in item_by_id}
+        queue: list[str] = list(expanded)
+        hops = 0
+        while queue and hops < 24:
+            cur = queue.pop(0)
+            hops += 1
+            cur_it = item_by_id.get(cur)
+            if cur_it is not None:
+                p_id = str(cur_it.get("parent_order_id") or "").strip()
+                if p_id and p_id in item_by_id and p_id not in expanded:
+                    expanded.add(p_id)
+                    queue.append(p_id)
+            for ch_it in children_by_parent.get(cur, ()):
+                ch_id = str(ch_it.get("item_id") or "").strip()
+                if ch_id and ch_id in item_by_id and ch_id not in expanded:
+                    expanded.add(ch_id)
+                    queue.append(ch_id)
+            for st in all_visible_steps:
+                s_iid = str(st.get("item_id") or "").strip()
+                s_sid = str(st.get("spawned_item_id") or "").strip()
+                if cur in (s_iid, s_sid):
+                    for linked in (s_iid, s_sid):
+                        if linked and linked in item_by_id and linked not in expanded:
+                            expanded.add(linked)
+                            queue.append(linked)
+        return expanded
+
+    # Resolve multi-hop causal chain (root -> escalated child -> approval grandchild)
     focus_ids: set[str] = set()
     if focused_item is not None:
-        focus_ids.add(clean_focus)
-        if focused_item.get("parent_order_id"):
-            focus_ids.add(str(focused_item["parent_order_id"]))
-        for ch_it in children_by_parent.get(clean_focus, ()):
-            focus_ids.add(str(ch_it["item_id"]))
-        # Trace backwards from approval card (spawned_item_id == clean_focus) -> step -> parent_order
-        for st in all_visible_steps:
-            if st.get("spawned_item_id") == clean_focus or st.get("item_id") == clean_focus:
-                if st.get("item_id"):
-                    focus_ids.add(str(st["item_id"]))
-                    p_item = item_by_id.get(str(st["item_id"]))
-                    if p_item and p_item.get("parent_order_id"):
-                        focus_ids.add(str(p_item["parent_order_id"]))
-                if st.get("spawned_item_id"):
-                    focus_ids.add(str(st["spawned_item_id"]))
+        focus_ids = _expand_causal_chain([clean_focus])
+
+    default_seeds: list[str] = [
+        str(it["item_id"])
+        for it in visible_items
+        if (it.get("is_active") and it.get("assignee_role") == worker_actor.role)
+        or str(it.get("claimed_by_actor_id") or "") == worker_actor.actor_id
+        or str(it.get("requester_actor_id") or "") == worker_actor.actor_id
+    ]
+    for ws in worker_steps[:6]:
+        if ws.get("item_id"):
+            default_seeds.append(str(ws["item_id"]))
+        if ws.get("spawned_item_id"):
+            default_seeds.append(str(ws["spawned_item_id"]))
+    worker_chain_ids = _expand_causal_chain(default_seeds)
+    scope_chain_ids = focus_ids if focus_ids else worker_chain_ids
+
+    # Detect active 2-hop / 3-hop pending APPROVAL escalations within dual-RLS scope
+    pending_escalations: list[dict[str, Any]] = []
+    seen_esc_children: set[str] = set()
+    for cid in sorted(scope_chain_ids):
+        c_it = item_by_id.get(cid)
+        if c_it is None or str(c_it.get("status") or "") != "ESCALATED":
+            continue
+        if cid in seen_esc_children:
+            continue
+        appr_it = next(
+            (
+                gc
+                for gc in children_by_parent.get(cid, ())
+                if gc.get("card_kind") == "APPROVAL" and gc.get("is_active")
+            ),
+            None,
+        )
+        if appr_it is None:
+            for st in all_visible_steps:
+                if (
+                    st.get("outcome") == "ESCALATED_TO_HUMAN"
+                    and str(st.get("item_id") or "") == cid
+                    and st.get("spawned_item_id")
+                ):
+                    cand_appr = item_by_id.get(str(st["spawned_item_id"]))
+                    if cand_appr is not None and cand_appr.get("is_active"):
+                        appr_it = cand_appr
+                        break
+        if appr_it is None:
+            continue
+        seen_esc_children.add(cid)
+        p_oid = str(c_it.get("parent_order_id") or "").strip()
+        root_it = item_by_id.get(p_oid) if p_oid else None
+        c_act = str(c_it.get("intent_action") or "").strip()
+        c_role = str(c_it.get("assignee_role") or "").strip()
+        led_m = next(
+            (
+                le
+                for le in visible_ledger
+                if le.get("action") == c_act
+                and le.get("outcome") in ("ESCALATED_COMMITTED", "ESCALATION_REQUIRED")
+            ),
+            None,
+        )
+        ev_v = led_m.get("evaluated_value") if led_m else None
+        cap_v = (
+            led_m.get("ceiling_max_value")
+            if led_m and led_m.get("ceiling_max_value") is not None
+            else ctrl.policy.resolve(c_act or "*", c_role or worker_actor.role).max_value
+        )
+        appr_role = str(appr_it.get("assignee_role") or "").strip()
+        pending_escalations.append(
+            {
+                "root_id": str(root_it["item_id"]) if root_it is not None else "",
+                "root_title": str(root_it.get("title") or "") if root_it is not None else "",
+                "child_id": cid,
+                "child_title": str(c_it.get("title") or cid),
+                "child_role": c_role,
+                "child_role_label": str(role_labels.get(c_role) or c_role or "协作岗位"),
+                "child_action_label": str(act_labels.get(c_act) or c_act or "前置补齐动作"),
+                "approval_id": str(appr_it["item_id"]),
+                "approver_role": appr_role,
+                "approver_role_label": str(role_labels.get(appr_role) or appr_role or "审批负责人"),
+                "evaluated_value": ev_v,
+                "ceiling_max_value": cap_v,
+            }
+        )
 
     def _enrich_step_causal(st: Mapping[str, Any]) -> dict[str, Any]:
         iid = str(st.get("item_id") or "")
@@ -1465,7 +1562,18 @@ def _collect_app_causal_context(
             if st.get("item_id") in focus_ids or st.get("spawned_item_id") in focus_ids
         ][:8]
     if not selected_steps:
-        selected_steps = [_enrich_step_causal(st) for st in worker_steps[:6]]
+        merged_raw_steps: list[dict[str, Any]] = list(worker_steps[:6])
+        seen_step_ids = {str(s.get("step_id") or "") for s in merged_raw_steps}
+        for st in all_visible_steps:
+            if str(st.get("step_id") or "") in seen_step_ids:
+                continue
+            if st.get("outcome") == "ESCALATED_TO_HUMAN" and (
+                st.get("item_id") in worker_chain_ids
+                or st.get("spawned_item_id") in worker_chain_ids
+            ):
+                merged_raw_steps.append(st)
+                seen_step_ids.add(str(st.get("step_id") or ""))
+        selected_steps = [_enrich_step_causal(st) for st in merged_raw_steps[:8]]
 
     assigned_active = [
         {
@@ -1498,6 +1606,7 @@ def _collect_app_causal_context(
         "halt_reason": str(ctrl.policy.halt_reason or ""),
         "focus_item_id": clean_focus if focused_item is not None else "",
         "focused_item": focused_item,
+        "pending_escalations": pending_escalations,
         "causal_steps": selected_steps,
         "assigned_active": assigned_active,
         "activity_basis": basis_items,
@@ -1516,6 +1625,10 @@ def _compose_app_causal_reply(
     max_val = ctx.get("max_value")
     unit_lbl = str(ctx.get("unit_label") or "")
     halted = bool(ctx.get("halted"))
+    pending_escalations: list[dict[str, Any]] = list(ctx.get("pending_escalations") or ())
+    esc_by_child_id: dict[str, dict[str, Any]] = {
+        str(pe["child_id"]): pe for pe in pending_escalations if pe.get("child_id")
+    }
     causal_steps: list[dict[str, Any]] = list(ctx.get("causal_steps") or ())
     assigned_active: list[dict[str, Any]] = list(ctx.get("assigned_active") or ())
     focus_item_id = str(ctx.get("focus_item_id") or "")
@@ -1533,9 +1646,33 @@ def _compose_app_causal_reply(
     if focus_item_id:
         lines.append(f"围绕您关注的协同事项 **{focus_item_id}**：")
 
-    if causal_steps:
+    if causal_steps or pending_escalations:
         lines.append("")
         lines.append("### 刚才的处理链路与原因说明")
+        for pe in pending_escalations:
+            ev_v = pe.get("evaluated_value")
+            cap_v = pe.get("ceiling_max_value")
+            ev_disp = int(ev_v) if isinstance(ev_v, float) and ev_v.is_integer() else ev_v
+            cap_disp = int(cap_v) if isinstance(cap_v, float) and cap_v.is_integer() else cap_v
+            val_vs_max = (
+                f"（{ev_disp} > {cap_disp}）"
+                if ev_disp is not None and cap_disp is not None
+                else ""
+            )
+            if pe.get("root_id") and pe.get("child_role_label") != r_label:
+                lines.append(
+                    f"- **当前等待人工签批说明**：我派给「{pe['child_role_label']}」的前置子单 "
+                    f"**{pe['child_id']}**（执行「{pe['child_action_label']}」）因超出「{pe['child_role_label']}」自动授权上限"
+                    f"{val_vs_max}，已由「{pe['child_role_label']}」自动升级为审批单 **{pe['approval_id']}** 转入"
+                    f"「**{pe['approver_role_label']}**」收件箱——目前并非卡死，而是**正等待「{pe['approver_role_label']}」签批 "
+                    f"{pe['approval_id']}**；一旦批准我将自动续办完结原单 **{pe['root_id']}**，若驳回我将联动终止本单。"
+                )
+            else:
+                lines.append(
+                    f"- **当前等待人工签批说明**：事项 **{pe['child_id']}**（执行「{pe['child_action_label']}」）"
+                    f"因超出自动授权上限{val_vs_max}，已升级为审批单 **{pe['approval_id']}** 转入"
+                    f"「**{pe['approver_role_label']}**」收件箱，**正等待「{pe['approver_role_label']}」签批 {pe['approval_id']}**。"
+                )
         seen_keys: set[tuple[str, str, str]] = set()
         for cs in causal_steps:
             k = (cs["outcome"], cs["item_id"], cs["spawned_item_id"])
@@ -1562,12 +1699,18 @@ def _compose_app_causal_reply(
                 if not reason_parts and cs["error_hint_zh"]:
                     reason_parts.append(cs["error_hint_zh"])
                 reason_txt = "，".join(reason_parts) or "前置资源尚未满足直接执行条件"
+                esc_follow = esc_by_child_id.get(sp_id)
+                tail_txt = (
+                    f"，该子单现已因超限升级为审批单 **{esc_follow['approval_id']}**，正等待「**{esc_follow['approver_role_label']}**」签批后我将自动续办原单。"
+                    if esc_follow is not None
+                    else "，待前置完成后我将自动继续办结原单。"
+                )
                 lines.append(
                     f"- **发起跨岗前置协作**（{actor_label}）：在办理 **{iid}**（「{ititle}」）时，"
                     f"写前预演发现{reason_txt}，若强行执行会触发安全红线。因此我保持原记录零改动，"
                     f"并向「**{sp_role}**」派发了前置补齐子单 **{sp_id}**（执行「{sp_act}」"
                     + (f"，参数：{sp_params}" if sp_params else "")
-                    + "），待前置完成后我将自动继续办结原单。"
+                    + f"）{tail_txt}"
                 )
             elif outcome == "ESCALATED_TO_HUMAN":
                 sp_id = cs["spawned_item_id"]
@@ -1599,9 +1742,17 @@ def _compose_app_causal_reply(
                     + "。"
                 )
             elif outcome == "WAITING_SUBTASK":
-                lines.append(
-                    f"- **等待前置协作完成**（{actor_label}）：当前仍在等待 **{iid}**（「{ititle}」）关联的前置子单办结，暂不重复执行。"
-                )
+                esc_wait = esc_by_child_id.get(cs["spawned_item_id"])
+                if esc_wait is not None:
+                    lines.append(
+                        f"- **等待人工审批放行**（{actor_label}）：母单 **{iid}**（「{ititle}」）派出的前置子单 "
+                        f"**{esc_wait['child_id']}** 已超限转交「**{esc_wait['approver_role_label']}**」签批"
+                        f"（审批单 **{esc_wait['approval_id']}**），一旦签批通过我将自动续办，若驳回我将联动终止。"
+                    )
+                else:
+                    lines.append(
+                        f"- **等待前置协作完成**（{actor_label}）：当前仍在等待 **{iid}**（「{ititle}」）关联的前置子单办结，暂不重复执行。"
+                    )
             elif outcome == "EMERGENCY_HALTED":
                 lines.append(
                     f"- **受急停保护止步**（{actor_label}）：办理 **{iid}**（「{ititle}」）时系统已开启安全急停，保持零写入等待恢复。"
@@ -1743,7 +1894,8 @@ def stream_app_worker_chat(
             "严格遵守安全与零黑话纪律：\n"
             "1. 只能依据下面经过权限裁剪后的真实依据作答，绝不编造任何未发生的记录；\n"
             "2. 严禁输出任何英文技术词、模型内部名词或系统字段名（严禁出现 ObjectType、ActionDef、TBox、ABox、Overlay、Ontology、OpenOntology、RLS、RBAC、SoD、SQL、JSON、Actor、M0、M1、InvariantError、本体、不变量、状态机、沙盘内核 等词）；\n"
-            "3. 严禁直接修改任何业务数据。\n\n"
+            "3. 严禁直接修改任何业务数据；\n"
+            "4. 若真实行动事实中包含「当前等待人工签批说明」（即派出的前置子单已超限升级为待批审批单），必须明确点出具体审批单号与待签批岗位名称，告知用户正等待该岗位签批（批准后自动续办、驳回则联动终止），严禁误导说只需等待原协作岗位自行办完而无需人工签批。\n\n"
             f"当前权限视野内经核验的真实行动事实如下：\n{facts_brief}"
         )
 
@@ -1769,7 +1921,11 @@ def stream_app_worker_chat(
                 )
                 if t_name == "get_my_recent_work_and_reasons":
                     return (
-                        {"ok": True, "causal_steps": fresh["causal_steps"]},
+                        {
+                            "ok": True,
+                            "pending_escalations": fresh["pending_escalations"],
+                            "causal_steps": fresh["causal_steps"],
+                        },
                         f"核对近期行动依据（{len(fresh['causal_steps'])} 条）",
                         False,
                     )

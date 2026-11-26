@@ -538,7 +538,10 @@ def test_playwright_fde_debug_chat_and_app_causal_drawer_e2e() -> None:
 
             # Also chat with Astra under cmd-picard so Astra general thread has Picard-scoped messages
             page.select_option('[data-testid="app-agent-chat-select"]', "agent-nav-fleet")
-            page.fill('[data-testid="role-agent-chat-input"]', "Picard专属追问标记：请汇报刚才经办事项")
+            page.fill(
+                '[data-testid="role-agent-chat-input"]',
+                "Picard专属追问标记：请一并汇报 MO-BOOT-01 与 Voyager 号情况",
+            )
             page.get_by_test_id("role-agent-chat-send").click()
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid=\"role-agent-chat-msg-assistant\"]').length >= 1 "
@@ -583,7 +586,9 @@ def test_playwright_fde_debug_chat_and_app_causal_drawer_e2e() -> None:
             # P1-2: Zero Picard message residue in DOM and zero history leaked in first request payload!
             alpha_drawer_msgs = page.inner_text('[data-testid="role-agent-chat-messages"]')
             assert "Picard专属追问标记" not in alpha_drawer_msgs
-            assert esc_id not in alpha_drawer_msgs
+            assert "MO-BOOT-01" not in alpha_drawer_msgs
+            assert "Voyager" not in alpha_drawer_msgs
+            assert esc_id in alpha_drawer_msgs
             assert page.locator('[data-testid="role-agent-chat-focus-item"]').count() == 0
             assert page.locator('[data-testid="role-agent-chat-msg-user"]').count() == 1
             assert page.locator('[data-testid="role-agent-chat-msg-assistant"]').count() == 1

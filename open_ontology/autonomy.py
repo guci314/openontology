@@ -329,7 +329,9 @@ class AutonomyRampController:
         rule: ActionAutonomyRule,
         reason: str,
         evaluated_value: float | None,
+        parent_item_id: str = "",
     ) -> dict[str, Any]:
+        clean_parent = str(parent_item_id or "").strip()
         ctx = {
             "run_id": run_id,
             "action": action,
@@ -339,16 +341,21 @@ class AutonomyRampController:
             "rule": rule,
             "reason": reason,
             "evaluated_value": evaluated_value,
+            "parent_item_id": clean_parent,
+            "parent_order_id": clean_parent,
         }
         builder = self.escalation_payload_builder
         if builder is None:
-            return {
+            fallback_payload: dict[str, Any] = {
                 "requested_action": action,
                 "requested_params": dict(params),
                 "requester_actor_id": actor.actor_id,
                 "assignee_role": rule.escalation_assignee_role or "",
                 "reason": reason,
             }
+            if clean_parent:
+                fallback_payload["parent_order_id"] = clean_parent
+            return fallback_payload
         sig = inspect.signature(builder)
         positional = [
             p
@@ -377,7 +384,9 @@ class AutonomyRampController:
         *,
         reason: str,
         evaluated_value: float | None = None,
+        parent_item_id: str = "",
     ) -> AutonomyDecision:
+        clean_parent = str(parent_item_id or "").strip()
         payload = self._build_escalation_payload(
             run_id=run_id,
             action=action,
@@ -387,8 +396,17 @@ class AutonomyRampController:
             rule=rule,
             reason=reason,
             evaluated_value=evaluated_value,
+            parent_item_id=clean_parent,
         )
         esc_action = rule.escalation_action
+        if clean_parent:
+            if esc_action and esc_action in runtime.spec.actions:
+                esc_fields = set(runtime.spec.get_action(esc_action).params.model_fields.keys())
+                for p_key in ("parent_order_id", "parent_item_id"):
+                    if p_key in esc_fields and not str(payload.get(p_key) or "").strip():
+                        payload[p_key] = clean_parent
+            elif not str(payload.get("parent_order_id") or "").strip():
+                payload["parent_order_id"] = clean_parent
         if esc_action:
             esc_run_id = f"{run_id}:escalate"
             esc_run = runtime.submit_action(esc_run_id, esc_action, payload, actor)
@@ -477,6 +495,8 @@ class AutonomyRampController:
         run_id: str,
         action: str,
         params: Mapping[str, Any] | None = None,
+        *,
+        parent_item_id: str = "",
     ) -> AutonomyDecision:
         """Evaluate ``action`` under the resolved autonomy rule without leaking unsafe writes."""
         with self._lock:
@@ -605,6 +625,7 @@ class AutonomyRampController:
                     sim,
                     rule,
                     reason="policy_requires_escalation",
+                    parent_item_id=parent_item_id,
                 )
 
             # AUTO_UNDER_CEILING: fail-closed whenever metric missing or exceeds max_value
@@ -620,6 +641,7 @@ class AutonomyRampController:
                     rule,
                     reason="missing_ceiling_metric",
                     evaluated_value=evaluated,
+                    parent_item_id=parent_item_id,
                 )
             if float(evaluated) > float(rule.max_value):
                 return self._escalate(
@@ -632,6 +654,7 @@ class AutonomyRampController:
                     rule,
                     reason="ceiling_exceeded",
                     evaluated_value=evaluated,
+                    parent_item_id=parent_item_id,
                 )
 
             run = runtime.submit_action(run_id, action, params_dict, actor)

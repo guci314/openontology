@@ -603,8 +603,13 @@ def _synthesize_scenarios(
         not q.get("triggers_escalation") and q.get("_co_located", True)
         for q in qo_remediable
     )
-    if not has_clean_relay and base_planners:
+    has_clean_esc = any(
+        bool(q.get("triggers_escalation")) and q.get("_co_located", True)
+        for q in qo_remediable
+    )
+    if (not has_clean_relay or not has_clean_esc) and base_planners:
         adapted_candidates: list[tuple[int, int, dict[str, Any]]] = []
+        adapted_esc_candidates: list[tuple[int, dict[str, Any]]] = []
         for qo in quick_orders:
             params = dict(qo.get("params") or {})
             req_act = str(params.get("requested_action") or "").strip()
@@ -672,6 +677,8 @@ def _synthesize_scenarios(
                 if p1 is not None and not p1["triggers_escalation"]:
                     adapted_candidates.append((1 if p1.get("_co_located") else 0, 1, p1))
                     continue
+                if p1 is not None and p1["triggers_escalation"]:
+                    adapted_esc_candidates.append((1 if p1.get("_co_located") else 0, p1))
 
                 # Pass 2: adapt numeric parameter down into planner's non-escalating window
                 rule_cap = (
@@ -710,9 +717,12 @@ def _synthesize_scenarios(
                             adapted_candidates.append((1 if p2.get("_co_located") else 0, 0, p2))
                             break
 
-        if adapted_candidates:
+        if adapted_candidates and not has_clean_relay:
             adapted_candidates.sort(key=lambda item: (-item[0], -item[1]))
             qo_remediable.insert(0, adapted_candidates[0][2])
+        if adapted_esc_candidates and not has_clean_esc:
+            adapted_esc_candidates.sort(key=lambda item: -item[0])
+            qo_remediable.append(adapted_esc_candidates[0][1])
 
     preset_chains: list[list[dict[str, Any]]] = []
     highest_preset_step: dict[str, Any] | None = None
@@ -1057,6 +1067,7 @@ def _evaluate_hard_oracle(
     membrane_notes: Sequence[str],
     injected_invariant_violation: str | None = None,
     clearance_tags: set[str] | None = None,
+    baseline_active_ids: set[str] | None = None,
 ) -> HardOracleResult:
     # 1) zero_unhandled_exceptions
     c1 = HardOracleCheck(
@@ -1109,6 +1120,8 @@ def _evaluate_hard_oracle(
     for item in RoleInbox.poll_inbox(
         fork_rt, sys_probe, include_completed=False, assigned_only=False
     ):
+        if baseline_active_ids and str(item["item_id"]) in baseline_active_ids:
+            continue
         arole = str(item.get("assignee_role") or "").strip()
         rdef = fork_rt.spec.roles.get(arole)
         if rdef is None or rdef.kind == "internal":
@@ -1679,6 +1692,15 @@ class OntologySimulationTester:
             self._warm_quiescence_probe(
                 fork_rt, display, base_policy, val_ext, clearance_tags=eff_tags
             )
+            baseline_probe = Actor(
+                actor_id="sim-baseline-probe", role="system", clearance_tags=eff_tags
+            )
+            baseline_active_ids = {
+                str(it["item_id"])
+                for it in RoleInbox.poll_inbox(
+                    fork_rt, baseline_probe, include_completed=False, assigned_only=False
+                )
+            }
             scenarios = _synthesize_scenarios(
                 self.service,
                 topology,
@@ -2120,6 +2142,7 @@ class OntologySimulationTester:
                 membrane_notes=membrane_notes,
                 injected_invariant_violation=injected_inv_violation,
                 clearance_tags=eff_tags,
+                baseline_active_ids=baseline_active_ids,
             )
 
             subjective_judge = _run_llm_judge_outside_lock(
