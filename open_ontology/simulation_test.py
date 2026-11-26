@@ -3943,6 +3943,9 @@ def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+_JUDGE_LLM_SEMAPHORE = threading.Semaphore(4)
+
+
 def _call_llm_json(
     service: Any,
     cfg: Any,
@@ -3979,11 +3982,18 @@ def _call_llm_json(
             if isinstance(msg, Mapping):
                 raw_content = str(msg.get("content") or "").strip()
     elif cfg is not None:
-        for attempt_idx in range(2):
+        strip_thinking_fallback = False
+        skip_sleep = bool(
+            os.environ.get("PYTEST_CURRENT_TEST")
+            and not os.environ.get("OPEN_ONTOLOGY_ALLOW_KEYCHAIN_IN_TEST")
+        )
+        for attempt_idx in range(3):
+            if attempt_idx > 0 and not skip_sleep:
+                time.sleep(1.2 * attempt_idx)
             raw_content = ""
             req_body = (
                 {k: v for k, v in body.items() if k != "thinking"}
-                if attempt_idx > 0 and "thinking" in body
+                if strip_thinking_fallback and "thinking" in body
                 else body
             )
             try:
@@ -3992,7 +4002,10 @@ def _call_llm_json(
                         msg = ev.get("message")
                         if isinstance(msg, Mapping):
                             raw_content = str(msg.get("content") or "").strip()
-            except Exception:
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if "thinking" in err_low or "http 400" in err_low:
+                    strip_thinking_fallback = True
                 raw_content = ""
             parsed_live = _extract_json_dict(raw_content)
             if parsed_live is not None:
@@ -4116,17 +4129,18 @@ def _run_llm_judge_outside_lock(
         fb_axis: SubjectiveAxisResult,
     ) -> SubjectiveAxisResult:
         try:
-            parsed = _call_llm_json(
-                service,
-                cfg,
-                model_label,
-                [
-                    {"role": "system", "content": sys_prompt_txt},
-                    {"role": "user", "content": serialized_user},
-                ],
-                max_tokens=8192,
-                timeout_s=180.0,
-            )
+            with _JUDGE_LLM_SEMAPHORE:
+                parsed = _call_llm_json(
+                    service,
+                    cfg,
+                    model_label,
+                    [
+                        {"role": "system", "content": sys_prompt_txt},
+                        {"role": "user", "content": serialized_user},
+                    ],
+                    max_tokens=8192,
+                    timeout_s=180.0,
+                )
             if not parsed:
                 return fb_axis
             v_raw = str(parsed.get("verdict") or fb_axis.verdict).strip().upper()

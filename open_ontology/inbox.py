@@ -2128,8 +2128,8 @@ def _build_op_params(
         params[note_param] = note
     elif "resolution_note" in fields:
         params["resolution_note"] = note
-    elif "external_ref" in fields and note:
-        params["external_ref"] = note
+    elif "note" in fields:
+        params["note"] = note
     if settled_run_id and settled_run_param in fields:
         params[settled_run_param] = settled_run_id
     return params

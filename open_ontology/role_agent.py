@@ -593,9 +593,17 @@ def _scrub_internal_meta_tokens(raw_text: str) -> str:
         text,
     )
     text = re.sub(r"模拟审批岗|仿真签批官", "主管审批岗", text)
+    text = re.sub(
+        r"[^\s「」，。；：]*?(?:仿真智能体|专责岗|岗位智能体)\s*#\d+\s*原子抢单认领[。；，\s]*",
+        "",
+        text,
+    )
+    text = re.sub(r"原子抢单认领[。；，\s]*", "", text)
+    text = re.sub(r"(?:仿真智能体|专责岗|岗位智能体)\s*#\d+", "专责岗", text)
     text = re.sub(r"仿真智能体", "专责岗", text)
+    text = re.sub(r"#\d+\b", "", text)
     text = re.sub(r"接单受理外部自然语言协同消息[。；，\s]*", "", text)
-    text = re.sub(r"「\s*」", "", text)
+    text = re.sub(r"「\s*」", "「业务事项」", text)
     text = re.sub(r"\s{2,}", " ", text).strip()
     return text
 
@@ -1440,14 +1448,25 @@ class RoleAgentWorker:
             if plan is not None and desc.create_op:
                 plan_act_label = str(act_labels.get(plan.action) or plan.action)
                 if item.get("status") in ("OPEN", "CLAIMED", "IN_PROGRESS") and desc.claim_op:
-                    RoleInbox.resolve_item(
-                        runtime,
-                        item_id,
-                        decision="claim",
-                        note=f"等待跨岗协同前置：{plan_act_label}",
-                        actor=actor,
-                        item_type=obj_type,
-                    )
+                    claim_fields = set(runtime.spec.get_action(desc.claim_op).params.model_fields.keys())
+                    cur_ext_ref = str((item.get("properties") or {}).get("external_ref") or "").strip()
+                    wait_note = f"等待跨岗协同前置：{plan_act_label}"
+                    if "external_ref" in claim_fields and not cur_ext_ref:
+                        runtime.submit_action(
+                            f"WKR-WAIT-{uuid.uuid4().hex[:8]}",
+                            desc.claim_op,
+                            {desc.id_param: item_id, "external_ref": wait_note},
+                            actor,
+                        )
+                    else:
+                        RoleInbox.resolve_item(
+                            runtime,
+                            item_id,
+                            decision="claim",
+                            note=wait_note,
+                            actor=actor,
+                            item_type=obj_type,
+                        )
 
                 create_def = runtime.spec.get_action(desc.create_op)
                 create_fields = set(create_def.params.model_fields.keys())
@@ -1981,7 +2000,9 @@ class RoleAgentWorker:
             and runtime.spec.roles.get(sender_role) is not None
             and runtime.spec.roles[sender_role].kind == "external"
         )
-        short_title_ap = item_title[:28] + ("…" if len(item_title) > 28 else "")
+        raw_req_msg_ap = str((item.get("intent_params") or {}).get("message") or "").strip()
+        base_title_ap = _scrub_internal_meta_tokens(raw_req_msg_ap or item_title) or item_id
+        short_title_ap = base_title_ap[:28] + ("…" if len(base_title_ap) > 28 else "")
         if is_ext_rcpt:
             ext_acts: list[str] = []
             for ch in children:
@@ -2378,7 +2399,8 @@ class RoleAgentWorker:
                     display=display,
                 )
 
-            short_title_nl = item_title[:28] + ("…" if len(item_title) > 28 else "")
+            base_title_nl = _scrub_internal_meta_tokens(msg_text or item_title) or item_id
+            short_title_nl = base_title_nl[:28] + ("…" if len(base_title_nl) > 28 else "")
             if is_external_sender:
                 ext_acts_done: list[str] = []
                 for ch in children:

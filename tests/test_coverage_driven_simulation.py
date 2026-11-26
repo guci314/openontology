@@ -1625,6 +1625,87 @@ def test_deepseek_flash_non_thinking_action_catalog_round_robin_digest_and_consu
             assert "动态授权委派凭证" not in rec_msg
             assert "法人核算主体" not in rec_msg
             assert "未变更业务单据状态" in rec_msg
+
+            # 5) Claim note hygiene: RoleInbox.resolve_item(decision="claim") & multi-role relay preserve original external_ref
+            from open_ontology.inbox import RoleInbox
+            from open_ontology.role_agent import RoleAgentRegistry
+
+            wh_actor = Actor(actor_id="sim-agent-warehouse-1", role="warehouse", clearance_tags={"*"})
+            sales_slot2 = Actor(actor_id="sim-agent-sales_rep-2", role="sales_rep", clearance_tags={"*"})
+            orig_ext_ref = "客户来信：请协助确认发货单 DEL-301 已送达签收"
+            fork_rt.submit_action(
+                "OPEN-RELAY-CLAIM-HYGIENE",
+                "open_work_card",
+                {
+                    "card_id": "WC-CLAIM-HYGIENE-01",
+                    "card_kind": "MESSAGE",
+                    "assignee_role": "sales_rep",
+                    "requested_action": "",
+                    "requested_params_json": json.dumps(
+                        {
+                            "sender_role": "external_customer",
+                            "message": orig_ext_ref,
+                            "action_plan": [
+                                {
+                                    "action": "complete_o2c_delivery",
+                                    "params": {"delivery_id": "DEL-301"},
+                                    "assignee_role": "warehouse",
+                                    "target_object_type": "O2cDelivery",
+                                    "target_object_id": "DEL-301",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "external_ref": orig_ext_ref,
+                },
+                ext_cust,
+            )
+            RoleInbox.resolve_item(
+                fork_rt,
+                "WC-CLAIM-HYGIENE-01",
+                decision="claim",
+                note="销售代表仿真智能体#2 原子抢单认领",
+                actor=sales_slot2,
+                item_type="WorkCard",
+            )
+            claimed_wc = fork_rt.get_object(WorkCard, "WC-CLAIM-HYGIENE-01", sales_slot2)
+            assert claimed_wc.external_ref == orig_ext_ref
+            assert "原子抢单认领" not in claimed_wc.external_ref
+
+            relay_reg = RoleAgentRegistry()
+            relay_reg.register(
+                RoleAgentWorker(
+                    worker_id="w-sales-2",
+                    display_name="销售代表仿真智能体#2",
+                    actor=sales_slot2,
+                )
+            )
+            relay_reg.register(
+                RoleAgentWorker(
+                    worker_id="w-wh-1",
+                    display_name="仓储专员仿真智能体#1",
+                    actor=wh_actor,
+                )
+            )
+            relay_reg.tick(
+                fork_rt,
+                svc.autonomy_controller,
+                max_rounds=4,
+                parallel_workers=True,
+                display=display,
+            )
+            relay_rcpts = [
+                c
+                for c in fork_rt.query_objects(WorkCard, sales_slot2)
+                if c.parent_order_id == "WC-CLAIM-HYGIENE-01" and c.assignee_role == "external_customer"
+            ]
+            assert len(relay_rcpts) == 1
+            relay_msg = str(json.loads(relay_rcpts[0].requested_params_json or "{}").get("message") or "")
+            assert "DEL-301" in relay_msg
+            assert "客户来信：请协助确认发货单 DEL-301" in relay_msg
+            assert "原子抢单认领" not in relay_msg
+            assert "#2" not in relay_msg
         finally:
             fork_rt.close()
     finally:
