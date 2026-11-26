@@ -428,10 +428,25 @@ def _assert_approval_resolver_role(ctx: Any, card: WorkCard) -> None:
         )
 
 
+def _assert_not_claimed_by_other(ctx: Any, card: WorkCard) -> None:
+    existing_claimed = str(card.claimed_by_actor_id or "").strip()
+    if (
+        existing_claimed
+        and existing_claimed != ctx.actor.actor_id
+        and ctx.actor.role != "admin"
+    ):
+        raise InvariantError(
+            f"WorkCard:{card.card_id} is already claimed by {existing_claimed!r}; "
+            f"actor {ctx.actor.actor_id!r} cannot hijack or settle it",
+            code="WORK_ITEM_ALREADY_CLAIMED",
+        )
+
+
 def _complete_work_card(ctx: Any, params: CompleteWorkCardParams) -> None:
     card = ctx.require(WorkCard, params.card_id)
     _assert_approval_resolver_role(ctx, card)
     _assert_work_card_assignee_and_sod(ctx, card, enforce_sod=True)
+    _assert_not_claimed_by_other(ctx, card)
     if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
         raise InvariantError(
             f"WorkCard:{card.card_id} illegal transition {card.status!r} -> 'COMPLETED'",
@@ -586,6 +601,13 @@ def register_work_card_primitives(
     def _claim_work_card(ctx: Any, params: ClaimWorkCardParams) -> None:
         card = ctx.require(WorkCard, params.card_id)
         _check_assignee(ctx, card)
+        _assert_approval_resolver_role(ctx, card)
+        if card.card_kind == "APPROVAL" and ctx.actor.actor_id == card.requester_actor_id:
+            raise InvariantError(
+                f"SoD: requester {ctx.actor.actor_id!r} cannot claim own APPROVAL WorkCard:{card.card_id}",
+                code="SOD_SELF_APPROVAL_FORBIDDEN",
+            )
+        _assert_not_claimed_by_other(ctx, card)
         if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
             raise InvariantError(
                 f"WorkCard:{card.card_id} status={card.status!r} cannot be claimed",
@@ -621,6 +643,7 @@ def register_work_card_primitives(
                 code="SOD_SELF_APPROVAL_FORBIDDEN",
             )
         _check_assignee(ctx, card)
+        _assert_not_claimed_by_other(ctx, card)
         if card.status not in ("OPEN", "IN_PROGRESS", "SLA_BREACHED"):
             raise InvariantError(
                 f"WorkCard:{card.card_id} status={card.status!r} cannot be rejected",

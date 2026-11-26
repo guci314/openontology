@@ -574,13 +574,23 @@ class _LlmEndpointConfig:
 
 
 def _normalize_llm_model_name(base_url: str, raw_model: str) -> str:
-    """Normalize provider model aliases so official DeepSeek API accepts flash names."""
+    """Normalize provider model aliases so official DeepSeek & OpenRouter APIs resolve cleanly."""
     model_str = str(raw_model or "").strip()
-    if "api.deepseek.com" in str(base_url or "").lower() and model_str.lower() in (
+    low_base = str(base_url or "").lower()
+    low_model = model_str.lower()
+    if "api.deepseek.com" in low_base and low_model in (
+        "deepseek",
         "deepseek-v4.1-flash",
         "deepseek/deepseek-v4.1-flash",
     ):
         return "deepseek-flash"
+    if "openrouter.ai" in low_base and low_model in (
+        "deepseek",
+        "deepseek-flash",
+        "deepseek-chat",
+        "deepseek-v4.1-flash",
+    ):
+        return "deepseek/deepseek-v4.1-flash"
     return model_str
 
 
@@ -654,7 +664,7 @@ def _resolve_llm_assistant_config(
             model=_normalize_llm_model_name(base_url, raw_model),
         )
 
-    or_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    or_key = _read_openrouter_api_key()
     if or_key:
         base_url = (
             base_override

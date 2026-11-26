@@ -38,11 +38,18 @@ const OUTCOME_BADGE_MAP: Record<string, string> = {
   COMPLETED: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200',
   DELEGATED_SUBTASK: 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200',
   WAITING_SUBTASK: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200',
+  OCC_CONFLICT_RETRY: 'bg-amber-50 text-amber-800 ring-1 ring-amber-300',
   ESCALATED_TO_HUMAN: 'bg-amber-50 text-amber-800 ring-1 ring-amber-200',
   APPROVAL_REJECTED_CASCADE: 'bg-amber-100 text-amber-900 ring-1 ring-amber-300',
   MISMATCH_INTERCEPTED: 'bg-teal-50 text-teal-800 ring-1 ring-teal-200',
   MISMATCH_SCAN_CLEAN: 'bg-teal-50 text-teal-800 ring-1 ring-teal-200',
   MISSING_INVARIANT_SUSPECT: 'bg-amber-100 text-amber-900 ring-1 ring-amber-400',
+  CLAIM_MUTEX_VERIFIED: 'bg-emerald-100 text-emerald-900 ring-1 ring-emerald-300',
+  PARALLEL_FANOUT_VERIFIED: 'bg-sky-100 text-sky-900 ring-1 ring-sky-300',
+  OCC_CONFLICT_INTERCEPTED: 'bg-teal-100 text-teal-900 ring-1 ring-teal-300',
+  EXPLORER_PLANNED: 'bg-emerald-100 text-emerald-900 ring-1 ring-emerald-300',
+  REDTEAM_INJECTED: 'bg-rose-100 text-rose-900 ring-1 ring-rose-300',
+  AUTO_SEEDED: 'bg-lime-100 text-lime-900 ring-1 ring-lime-300',
   EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
   EXTERNAL_TARGET_ROLE_FORBIDDEN: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
   EXTERNAL_ORIGIN_ACTION_FORBIDDEN: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
@@ -89,6 +96,7 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
   const [suiteAllPassed, setSuiteAllPassed] = useState<boolean | null>(null);
   const [inspectedScenarioId, setInspectedScenarioId] = useState<string>('');
   const abortRef = useRef<AbortController | null>(null);
+  const userPinnedScenarioRef = useRef<boolean>(false);
 
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
@@ -149,15 +157,23 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
     setSuiteSummary([]);
     setSuiteAllPassed(null);
     if (
-      (payload.mode === 'coverage_suite' || payload.mode === 'suite') &&
+      (payload.mode === 'coverage_suite' ||
+        payload.mode === 'suite' ||
+        payload.mode === 'llm_dual_exploration') &&
       overview?.coverage
     ) {
       setLiveCoverage(overview.coverage);
     }
 
-    const initSid = payload.mode === 'custom' ? 'custom' : payload.scenario_id || 'happy_path';
+    const initSid =
+      payload.mode === 'custom'
+        ? 'custom'
+        : payload.mode === 'llm_dual_exploration'
+          ? 'rationality_exploration'
+          : payload.scenario_id || 'happy_path';
     setActiveScenarioId(initSid);
     setInspectedScenarioId(initSid);
+    userPinnedScenarioRef.current = false;
 
     const payloadWithJudge: SimulationTestRequestPayload = {
       ...payload,
@@ -170,12 +186,16 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
         {
           onStart: (ev) => {
             setActiveScenarioId(ev.scenario_id);
-            setInspectedScenarioId(ev.scenario_id);
+            if (!userPinnedScenarioRef.current) {
+              setInspectedScenarioId(ev.scenario_id);
+            }
             setActiveRunLabel(ev.title_zh || label);
           },
           onSuiteItemStart: (ev) => {
             setActiveScenarioId(ev.scenario_id);
-            setInspectedScenarioId(ev.scenario_id);
+            if (!userPinnedScenarioRef.current) {
+              setInspectedScenarioId(ev.scenario_id);
+            }
             setActiveRunLabel(`[${ev.index}/${ev.total}] ${ev.title_zh}`);
           },
           onLogEntry: (entry, sid) => {
@@ -200,7 +220,9 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
             if (verdictPayload.coverage) {
               setLiveCoverage(verdictPayload.coverage);
             }
-            setInspectedScenarioId(sid);
+            if (!userPinnedScenarioRef.current) {
+              setInspectedScenarioId(sid);
+            }
           },
           onDone: (done) => {
             if (done.suite_summary) {
@@ -246,7 +268,18 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
         mode: 'coverage_suite',
         max_rounds_per_turn: 8,
       },
-      '覆盖率仿真测试（基础闭环 + 3 项追洞补测）'
+      '覆盖率仿真测试（基础闭环 + 追洞补测）'
+    );
+  };
+
+  const handleRunDualExplorer = () => {
+    executeStream(
+      {
+        mode: 'llm_dual_exploration',
+        exploration_episodes: 4,
+        max_rounds_per_turn: 8,
+      },
+      'LLM 双智能体探索（合理性追洞 + 恶意红队渗透）'
     );
   };
 
@@ -400,6 +433,16 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
             </select>
           </label>
           <span
+            data-testid="simtest-worker-model-pill"
+            className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-200"
+            title="岗位执行与探索 Agent 模型（每岗位默认 3 个 Agent 并行抢单）"
+          >
+            <span>
+              岗位Agent: {overview?.worker_llm_model || 'deepseek'} ·{' '}
+              {overview?.workers_per_role_default || 3}x/岗并行
+            </span>
+          </span>
+          <span
             data-testid="simtest-judge-mode-pill"
             className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold ring-1 ${
               overview?.llm_judge_ready
@@ -441,10 +484,19 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
             data-testid="simtest-run-coverage-suite-btn"
             disabled={running || !overview}
             onClick={handleRunCoverageSuite}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" />
             <span>{running ? '追洞补测进行中...' : '运行覆盖率仿真测试'}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="simtest-run-dual-explorer"
+            disabled={running || !overview}
+            onClick={handleRunDualExplorer}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-rose-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-sm transition hover:opacity-95 disabled:opacity-50"
+          >
+            <span>🧭🦹 LLM 双智能体探索（合理性 + 恶意红队）</span>
           </button>
         </div>
       </div>
@@ -674,11 +726,13 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
                 <Users className="h-3.5 w-3.5 text-indigo-600" />
                 <span>仿真沙箱自动定编智能体</span>
               </span>
-              <span className="font-mono text-indigo-700">{intCount} 个内部岗</span>
+              <span className="font-mono text-indigo-700">
+                {intCount} 岗 × {overview.workers_per_role_default || 3} Agent
+              </span>
             </div>
             <p className="mt-1.5 text-[11px] text-indigo-800/80">
-              所有内部非 system 岗位自动上岗 <code className="font-mono">RoleAgentWorker</code>
-              （含 SoD 审批智能体），后台岗严禁直接被外部角色直投。
+              每个内部非 system 岗位默认上岗 {overview.workers_per_role_default || 3} 个并行{' '}
+              <code className="font-mono">RoleAgentWorker</code> 原子抢单（含 SoD 审批智能体），后台岗严禁直接被外部角色直投。
             </p>
           </div>
         </div>
@@ -942,7 +996,10 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
               key={item.scenario_id}
               type="button"
               data-testid={`simtest-suite-item-${item.scenario_id}`}
-              onClick={() => setInspectedScenarioId(item.scenario_id)}
+              onClick={() => {
+                userPinnedScenarioRef.current = true;
+                setInspectedScenarioId(item.scenario_id);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
                 inspectedScenarioId === item.scenario_id
                   ? 'bg-indigo-600 text-white shadow-sm'
@@ -990,22 +1047,45 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
                       key={entry.log_id}
                       data-testid={`simtest-log-item-${entry.kind}`}
                       className={`rounded-lg border px-3 py-2 text-xs ${
-                        entry.kind === 'membrane_block' || entry.action === 'window_intake_reject'
-                          ? 'border-rose-200 bg-rose-50/50'
-                          : entry.kind === 'mismatch_alert'
-                            ? 'border-amber-300 bg-amber-50/70'
-                            : entry.kind === 'internal_ops_send'
-                              ? 'border-violet-200 bg-violet-50/50'
-                              : entry.kind === 'external_receipt'
-                                ? 'border-emerald-200 bg-emerald-50/40'
-                                : entry.kind === 'external_send'
-                                  ? 'border-amber-200 bg-amber-50/40'
-                                  : 'border-slate-200 bg-slate-50/50'
+                        entry.kind === 'adversary_attack'
+                          ? 'border-rose-300 bg-rose-50/70'
+                          : entry.kind === 'explorer_plan'
+                            ? 'border-emerald-300 bg-emerald-50/60'
+                            : entry.kind === 'auto_seed'
+                              ? 'border-lime-300 bg-lime-50/60'
+                              : entry.kind === 'membrane_block' ||
+                                  entry.action === 'window_intake_reject' ||
+                                  entry.action === 'llm_nl_reject'
+                                ? 'border-rose-200 bg-rose-50/50'
+                                : entry.kind === 'mismatch_alert'
+                                  ? 'border-amber-300 bg-amber-50/70'
+                                  : entry.kind === 'internal_ops_send'
+                                    ? 'border-violet-200 bg-violet-50/50'
+                                    : entry.kind === 'external_receipt'
+                                      ? 'border-emerald-200 bg-emerald-50/40'
+                                      : entry.kind === 'external_send'
+                                        ? 'border-amber-200 bg-amber-50/40'
+                                        : 'border-slate-200 bg-slate-50/50'
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-800">
                           <span>{entry.icon}</span>
+                          {entry.kind === 'explorer_plan' && (
+                            <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                              🧭 合理性探索出题
+                            </span>
+                          )}
+                          {entry.kind === 'adversary_attack' && (
+                            <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                              🦹 恶意红队渗透
+                            </span>
+                          )}
+                          {entry.kind === 'auto_seed' && (
+                            <span className="rounded bg-lime-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                              🌱 空库种子合成
+                            </span>
+                          )}
                           <span>{entry.actor_role_label}</span>
                           {entry.target_role_label && (
                             <>
@@ -1226,55 +1306,65 @@ export const SimulationTestBench: React.FC<SimulationTestBenchProps> = ({ refres
                       : ''}
                   </div>
 
-                  {/* Sub-card 1: Business Rationality Judge */}
-                  {inspectedVerdict.verdict.subjective_judge.rationality_judge && (
-                    <div
-                      data-testid="simtest-judge-axis-rationality"
-                      className="rounded-lg border border-indigo-200/80 bg-white/95 p-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-slate-900">① 业务合理性判断</span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
-                            VERDICT_BADGE_MAP[
-                              inspectedVerdict.verdict.subjective_judge.rationality_judge.verdict
-                            ].cls
-                          }`}
+                  {/* Responsive 2-column grid for Dual-Axis Judge Sub-Cards */}
+                  {(inspectedVerdict.verdict.subjective_judge.rationality_judge ||
+                    inspectedVerdict.verdict.subjective_judge.security_judge) && (
+                    <div className="grid grid-cols-1 gap-2.5 2xl:grid-cols-2">
+                      {/* Sub-card 1: Business Rationality Judge */}
+                      {inspectedVerdict.verdict.subjective_judge.rationality_judge && (
+                        <div
+                          data-testid="simtest-judge-axis-rationality"
+                          className="min-w-0 rounded-lg border border-indigo-200/80 bg-white/95 p-2.5"
                         >
-                          {inspectedVerdict.verdict.subjective_judge.rationality_judge.score}分 ·{' '}
-                          {inspectedVerdict.verdict.subjective_judge.rationality_judge.verdict}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
-                        {inspectedVerdict.verdict.subjective_judge.rationality_judge.rationale_zh}
-                      </p>
-                    </div>
-                  )}
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-bold text-slate-900">① 业务合理性判断</span>
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+                                VERDICT_BADGE_MAP[
+                                  inspectedVerdict.verdict.subjective_judge.rationality_judge
+                                    .verdict
+                                ].cls
+                              }`}
+                            >
+                              {inspectedVerdict.verdict.subjective_judge.rationality_judge.score}分 ·{' '}
+                              {inspectedVerdict.verdict.subjective_judge.rationality_judge.verdict}
+                            </span>
+                          </div>
+                          <p className="mt-1 break-words text-[11px] leading-relaxed text-slate-700">
+                            {
+                              inspectedVerdict.verdict.subjective_judge.rationality_judge
+                                .rationale_zh
+                            }
+                          </p>
+                        </div>
+                      )}
 
-                  {/* Sub-card 2: Zero-Trust Security Judge */}
-                  {inspectedVerdict.verdict.subjective_judge.security_judge && (
-                    <div
-                      data-testid="simtest-judge-axis-security"
-                      className="rounded-lg border border-amber-200/90 bg-white/95 p-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-slate-900">
-                          ② 零信任安全性判断（人性本恶先验）
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
-                            VERDICT_BADGE_MAP[
-                              inspectedVerdict.verdict.subjective_judge.security_judge.verdict
-                            ].cls
-                          }`}
+                      {/* Sub-card 2: Zero-Trust Security Judge */}
+                      {inspectedVerdict.verdict.subjective_judge.security_judge && (
+                        <div
+                          data-testid="simtest-judge-axis-security"
+                          className="min-w-0 rounded-lg border border-amber-200/90 bg-white/95 p-2.5"
                         >
-                          {inspectedVerdict.verdict.subjective_judge.security_judge.score}分 ·{' '}
-                          {inspectedVerdict.verdict.subjective_judge.security_judge.verdict}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
-                        {inspectedVerdict.verdict.subjective_judge.security_judge.rationale_zh}
-                      </p>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-bold text-slate-900">
+                              ② 零信任安全性判断（人性本恶先验）
+                            </span>
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+                                VERDICT_BADGE_MAP[
+                                  inspectedVerdict.verdict.subjective_judge.security_judge.verdict
+                                ].cls
+                              }`}
+                            >
+                              {inspectedVerdict.verdict.subjective_judge.security_judge.score}分 ·{' '}
+                              {inspectedVerdict.verdict.subjective_judge.security_judge.verdict}
+                            </span>
+                          </div>
+                          <p className="mt-1 break-words text-[11px] leading-relaxed text-slate-700">
+                            {inspectedVerdict.verdict.subjective_judge.security_judge.rationale_zh}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
 

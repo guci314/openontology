@@ -42,6 +42,7 @@ const OUTCOME_BADGE: Record<
   DELEGATED_SUBTASK: { label: '跨岗派单', cls: 'bg-indigo-100 text-indigo-800' },
   ESCALATED_TO_HUMAN: { label: '转人工审批', cls: 'bg-amber-100 text-amber-800' },
   WAITING_SUBTASK: { label: '等待前置', cls: 'bg-sky-100 text-sky-800' },
+  OCC_CONFLICT_RETRY: { label: 'OCC 冲突重试', cls: 'bg-amber-100 text-amber-800' },
   EMERGENCY_HALTED: { label: '急停熔断', cls: 'bg-rose-100 text-rose-800' },
   SHADOW_RECORDED: { label: '观望记录', cls: 'bg-slate-100 text-slate-700' },
   BLOCKED: { label: '护栏拦停', cls: 'bg-rose-100 text-rose-700' },

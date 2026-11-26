@@ -289,11 +289,12 @@ class AutonomyRampController:
             return self.policy
 
     def _append_ledger(self, entry: ShadowLedgerEntry) -> None:
-        self._ledger.append(entry)
-        if self.ledger_path is not None:
-            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry.model_dump(mode="json"), ensure_ascii=False) + "\n")
+        with self._lock:
+            self._ledger.append(entry)
+            if self.ledger_path is not None:
+                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.ledger_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry.model_dump(mode="json"), ensure_ascii=False) + "\n")
 
     def _extract_metric_value(
         self,
@@ -500,164 +501,16 @@ class AutonomyRampController:
     ) -> AutonomyDecision:
         """Evaluate ``action`` under the resolved autonomy rule without leaking unsafe writes."""
         with self._lock:
-            params_dict = dict(params or {})
-            rule = self.policy.resolve(action, actor.role)
+            cur_policy = self.policy
+        params_dict = dict(params or {})
+        rule = cur_policy.resolve(action, actor.role)
 
-            if self.policy.emergency_halt or actor.role in self.policy.halted_roles:
-                halt_msg = self.policy.halt_reason or (
-                    f"role {actor.role!r} is halted"
-                    if actor.role in self.policy.halted_roles
-                    else "global emergency halt active"
-                )
-                self._append_ledger(
-                    ShadowLedgerEntry(
-                        timestamp=_utc_now_iso(),
-                        run_id=run_id,
-                        action=action,
-                        actor_id=actor.actor_id,
-                        actor_role=actor.role,
-                        mode=rule.mode,
-                        effective_mode=rule.mode,
-                        outcome="EMERGENCY_HALTED",
-                        valid=False,
-                        committed=False,
-                        error_code="EMERGENCY_HALTED",
-                        error_message=halt_msg,
-                        params=params_dict,
-                        diff={},
-                    )
-                )
-                return AutonomyDecision(
-                    mode=rule.mode,
-                    effective_mode=rule.mode,
-                    outcome="EMERGENCY_HALTED",
-                    action=action,
-                    run_id=run_id,
-                    committed=False,
-                    valid=False,
-                    simulated={
-                        "valid": False,
-                        "error_code": "EMERGENCY_HALTED",
-                        "error": halt_msg,
-                        "diff": {"object_changes": [], "link_changes": []},
-                    },
-                    run=None,
-                    error_code="EMERGENCY_HALTED",
-                    error_message=halt_msg,
-                )
-
-            sim = runtime.simulate_action(action, params_dict, actor)
-
-            if rule.mode == "SHADOW":
-                outcome = "SHADOW_RECORDED" if sim.valid else "SHADOW_WOULD_REJECT"
-                self._append_ledger(
-                    ShadowLedgerEntry(
-                        timestamp=_utc_now_iso(),
-                        run_id=run_id,
-                        action=action,
-                        actor_id=actor.actor_id,
-                        actor_role=actor.role,
-                        mode=rule.mode,
-                        effective_mode="SHADOW",
-                        outcome=outcome,
-                        valid=bool(sim.valid),
-                        committed=False,
-                        error_code=sim.error_code,
-                        error_message=sim.error,
-                        params=params_dict,
-                        diff=sim.diff.to_dict(),
-                    )
-                )
-                return AutonomyDecision(
-                    mode=rule.mode,
-                    effective_mode="SHADOW",
-                    outcome=outcome,
-                    action=action,
-                    run_id=run_id,
-                    committed=False,
-                    valid=bool(sim.valid),
-                    simulated=sim.to_dict(),
-                    run=None,
-                    error_code=sim.error_code,
-                    error_message=sim.error,
-                )
-
-            if not sim.valid:
-                self._append_ledger(
-                    ShadowLedgerEntry(
-                        timestamp=_utc_now_iso(),
-                        run_id=run_id,
-                        action=action,
-                        actor_id=actor.actor_id,
-                        actor_role=actor.role,
-                        mode=rule.mode,
-                        effective_mode=rule.mode,
-                        outcome="COPILOT_REJECTED" if rule.mode == "COPILOT_ESCALATE" else "AUTO_REJECTED",
-                        valid=False,
-                        committed=False,
-                        error_code=sim.error_code,
-                        error_message=sim.error,
-                        params=params_dict,
-                        diff=sim.diff.to_dict(),
-                    )
-                )
-                return AutonomyDecision(
-                    mode=rule.mode,
-                    effective_mode=rule.mode,
-                    outcome="COPILOT_REJECTED" if rule.mode == "COPILOT_ESCALATE" else "AUTO_REJECTED",
-                    action=action,
-                    run_id=run_id,
-                    committed=False,
-                    valid=False,
-                    simulated=sim.to_dict(),
-                    run=None,
-                    error_code=sim.error_code,
-                    error_message=sim.error,
-                )
-
-            if rule.mode == "COPILOT_ESCALATE":
-                return self._escalate(
-                    runtime,
-                    actor,
-                    run_id,
-                    action,
-                    params_dict,
-                    sim,
-                    rule,
-                    reason="policy_requires_escalation",
-                    parent_item_id=parent_item_id,
-                )
-
-            # AUTO_UNDER_CEILING: fail-closed whenever metric missing or exceeds max_value
-            evaluated = self._extract_metric_value(rule, params_dict, sim)
-            if rule.max_value is None or evaluated is None:
-                return self._escalate(
-                    runtime,
-                    actor,
-                    run_id,
-                    action,
-                    params_dict,
-                    sim,
-                    rule,
-                    reason="missing_ceiling_metric",
-                    evaluated_value=evaluated,
-                    parent_item_id=parent_item_id,
-                )
-            if float(evaluated) > float(rule.max_value):
-                return self._escalate(
-                    runtime,
-                    actor,
-                    run_id,
-                    action,
-                    params_dict,
-                    sim,
-                    rule,
-                    reason="ceiling_exceeded",
-                    evaluated_value=evaluated,
-                    parent_item_id=parent_item_id,
-                )
-
-            run = runtime.submit_action(run_id, action, params_dict, actor)
+        if cur_policy.emergency_halt or actor.role in cur_policy.halted_roles:
+            halt_msg = cur_policy.halt_reason or (
+                f"role {actor.role!r} is halted"
+                if actor.role in cur_policy.halted_roles
+                else "global emergency halt active"
+            )
             self._append_ledger(
                 ShadowLedgerEntry(
                     timestamp=_utc_now_iso(),
@@ -666,29 +519,178 @@ class AutonomyRampController:
                     actor_id=actor.actor_id,
                     actor_role=actor.role,
                     mode=rule.mode,
-                    effective_mode="AUTO_UNDER_CEILING",
-                    outcome="AUTO_COMMITTED",
-                    valid=True,
-                    committed=True,
+                    effective_mode=rule.mode,
+                    outcome="EMERGENCY_HALTED",
+                    valid=False,
+                    committed=False,
+                    error_code="EMERGENCY_HALTED",
+                    error_message=halt_msg,
                     params=params_dict,
-                    diff=sim.diff.to_dict(),
-                    evaluated_value=evaluated,
-                    ceiling_max_value=rule.max_value,
+                    diff={},
                 )
             )
             return AutonomyDecision(
                 mode=rule.mode,
-                effective_mode="AUTO_UNDER_CEILING",
-                outcome="AUTO_COMMITTED",
+                effective_mode=rule.mode,
+                outcome="EMERGENCY_HALTED",
                 action=action,
                 run_id=run_id,
-                committed=True,
-                valid=True,
-                simulated=sim.to_dict(),
-                run=run,
-                evaluated_value=evaluated,
-                max_value=rule.max_value,
+                committed=False,
+                valid=False,
+                simulated={
+                    "valid": False,
+                    "error_code": "EMERGENCY_HALTED",
+                    "error": halt_msg,
+                    "diff": {"object_changes": [], "link_changes": []},
+                },
+                run=None,
+                error_code="EMERGENCY_HALTED",
+                error_message=halt_msg,
             )
+
+        sim = runtime.simulate_action(action, params_dict, actor)
+
+        if rule.mode == "SHADOW":
+            outcome = "SHADOW_RECORDED" if sim.valid else "SHADOW_WOULD_REJECT"
+            self._append_ledger(
+                ShadowLedgerEntry(
+                    timestamp=_utc_now_iso(),
+                    run_id=run_id,
+                    action=action,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    mode=rule.mode,
+                    effective_mode="SHADOW",
+                    outcome=outcome,
+                    valid=bool(sim.valid),
+                    committed=False,
+                    error_code=sim.error_code,
+                    error_message=sim.error,
+                    params=params_dict,
+                    diff=sim.diff.to_dict(),
+                )
+            )
+            return AutonomyDecision(
+                mode=rule.mode,
+                effective_mode="SHADOW",
+                outcome=outcome,
+                action=action,
+                run_id=run_id,
+                committed=False,
+                valid=bool(sim.valid),
+                simulated=sim.to_dict(),
+                run=None,
+                error_code=sim.error_code,
+                error_message=sim.error,
+            )
+
+        if not sim.valid:
+            self._append_ledger(
+                ShadowLedgerEntry(
+                    timestamp=_utc_now_iso(),
+                    run_id=run_id,
+                    action=action,
+                    actor_id=actor.actor_id,
+                    actor_role=actor.role,
+                    mode=rule.mode,
+                    effective_mode=rule.mode,
+                    outcome="COPILOT_REJECTED" if rule.mode == "COPILOT_ESCALATE" else "AUTO_REJECTED",
+                    valid=False,
+                    committed=False,
+                    error_code=sim.error_code,
+                    error_message=sim.error,
+                    params=params_dict,
+                    diff=sim.diff.to_dict(),
+                )
+            )
+            return AutonomyDecision(
+                mode=rule.mode,
+                effective_mode=rule.mode,
+                outcome="COPILOT_REJECTED" if rule.mode == "COPILOT_ESCALATE" else "AUTO_REJECTED",
+                action=action,
+                run_id=run_id,
+                committed=False,
+                valid=False,
+                simulated=sim.to_dict(),
+                run=None,
+                error_code=sim.error_code,
+                error_message=sim.error,
+            )
+
+        if rule.mode == "COPILOT_ESCALATE":
+            return self._escalate(
+                runtime,
+                actor,
+                run_id,
+                action,
+                params_dict,
+                sim,
+                rule,
+                reason="policy_requires_escalation",
+                parent_item_id=parent_item_id,
+            )
+
+        # AUTO_UNDER_CEILING: fail-closed whenever metric missing or exceeds max_value
+        evaluated = self._extract_metric_value(rule, params_dict, sim)
+        if rule.max_value is None or evaluated is None:
+            return self._escalate(
+                runtime,
+                actor,
+                run_id,
+                action,
+                params_dict,
+                sim,
+                rule,
+                reason="missing_ceiling_metric",
+                evaluated_value=evaluated,
+                parent_item_id=parent_item_id,
+            )
+        if float(evaluated) > float(rule.max_value):
+            return self._escalate(
+                runtime,
+                actor,
+                run_id,
+                action,
+                params_dict,
+                sim,
+                rule,
+                reason="ceiling_exceeded",
+                evaluated_value=evaluated,
+                parent_item_id=parent_item_id,
+            )
+
+        run = runtime.submit_action(run_id, action, params_dict, actor)
+        self._append_ledger(
+            ShadowLedgerEntry(
+                timestamp=_utc_now_iso(),
+                run_id=run_id,
+                action=action,
+                actor_id=actor.actor_id,
+                actor_role=actor.role,
+                mode=rule.mode,
+                effective_mode="AUTO_UNDER_CEILING",
+                outcome="AUTO_COMMITTED",
+                valid=True,
+                committed=True,
+                params=params_dict,
+                diff=sim.diff.to_dict(),
+                evaluated_value=evaluated,
+                ceiling_max_value=rule.max_value,
+            )
+        )
+        return AutonomyDecision(
+            mode=rule.mode,
+            effective_mode="AUTO_UNDER_CEILING",
+            outcome="AUTO_COMMITTED",
+            action=action,
+            run_id=run_id,
+            committed=True,
+            valid=True,
+            simulated=sim.to_dict(),
+            run=run,
+            evaluated_value=evaluated,
+            max_value=rule.max_value,
+        )
 
     def shadow_report(self) -> dict[str, Any]:
         """Return aggregate telemetry for shadow ramp-up and escalation analysis."""

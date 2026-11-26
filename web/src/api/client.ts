@@ -886,6 +886,7 @@ export interface WorkerStepReportItem {
     | 'DELEGATED_SUBTASK'
     | 'ESCALATED_TO_HUMAN'
     | 'WAITING_SUBTASK'
+    | 'OCC_CONFLICT_RETRY'
     | 'EMERGENCY_HALTED'
     | 'SHADOW_RECORDED'
     | 'BLOCKED'
@@ -1618,8 +1619,12 @@ export interface SimulationJudgeModelOption {
 
 export interface SimulationTestOverviewResponse {
   ok: boolean;
+  worker_llm_ready?: boolean;
+  worker_llm_model?: string | null;
   llm_judge_ready: boolean;
   judge_model: string | null;
+  judge_llm_model?: string | null;
+  workers_per_role_default?: number;
   available_judge_models?: SimulationJudgeModelOption[];
   topology: SimulationTopologySummary;
   scenarios: SimulationScenarioTemplate[];
@@ -1630,8 +1635,18 @@ export interface SimulationTestOverviewResponse {
 export interface SimulationWorkLogEntry {
   log_id: string;
   timestamp: string;
+  scenario_id?: string;
   turn: number;
-  kind: 'external_send' | 'agent_step' | 'external_receipt' | 'membrane_block' | string;
+  kind:
+    | 'external_send'
+    | 'agent_step'
+    | 'external_receipt'
+    | 'membrane_block'
+    | 'explorer_plan'
+    | 'adversary_attack'
+    | 'auto_seed'
+    | 'concurrency_probe'
+    | string;
   icon: string;
   round_index?: number;
   worker_id?: string | null;
@@ -1746,7 +1761,7 @@ export interface SimulationSuiteDonePayload {
 }
 
 export interface SimulationTestRequestPayload {
-  mode: 'scenario' | 'custom' | 'suite' | 'coverage_suite';
+  mode: 'scenario' | 'custom' | 'suite' | 'coverage_suite' | 'llm_dual_exploration';
   scenario_id?: string | null;
   external_role?: string | null;
   target_role?: string | null;
@@ -1755,6 +1770,9 @@ export interface SimulationTestRequestPayload {
   max_rounds_per_turn?: number;
   fault_injection?: 'none' | 'invariant_breach' | 'dangling_item' | 'unhandled_exception';
   judge_model?: string | null;
+  explorer_model?: string | null;
+  auto_seed?: boolean;
+  exploration_episodes?: number;
 }
 
 export interface ProsecutorPresetItem {
@@ -2335,9 +2353,17 @@ export const consoleApi = {
             }
           );
         } else if (eventName === 'log_entry') {
-          handlers.onLogEntry?.(parsed as unknown as SimulationWorkLogEntry, curScenario);
+          const entrySid =
+            typeof parsed.scenario_id === 'string' && parsed.scenario_id
+              ? parsed.scenario_id
+              : curScenario;
+          handlers.onLogEntry?.(parsed as unknown as SimulationWorkLogEntry, entrySid);
         } else if (eventName === 'turn_complete') {
-          handlers.onTurnComplete?.(parsed, curScenario);
+          const turnSid =
+            typeof parsed.scenario_id === 'string' && parsed.scenario_id
+              ? parsed.scenario_id
+              : curScenario;
+          handlers.onTurnComplete?.(parsed, turnSid);
         } else if (eventName === 'coverage_update') {
           handlers.onCoverageUpdate?.(parsed as unknown as SimulationCoverageMatrix);
         } else if (eventName === 'verdict') {

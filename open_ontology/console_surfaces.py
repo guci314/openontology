@@ -546,10 +546,14 @@ def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
     reg = getattr(service, "role_agent_registry", None)
     display = service._merged_display()
     quick_orders = [dict(q) for q in (getattr(service, "quick_orders", None) or ())]
+    llm_ready, _, llm_model = service._resolve_llm_mode_and_cfg()
+    eff_worker_model = str(llm_model or "deterministic") if llm_ready else "deterministic"
     if reg is None:
         return {
             "ok": True,
             "enabled": False,
+            "worker_llm_ready": bool(llm_ready),
+            "worker_llm_model": eff_worker_model,
             "work_item_types": [],
             "emergency_halt": bool(service.autonomy_controller.policy.emergency_halt),
             "halt_reason": str(service.autonomy_controller.policy.halt_reason or ""),
@@ -577,6 +581,8 @@ def _build_role_workers_snapshot(service: Any, actor: Any) -> dict[str, Any]:
     return _filter_workers_payload_for_caller(
         {
             **snap,
+            "worker_llm_ready": bool(llm_ready),
+            "worker_llm_model": eff_worker_model,
             "can_dispatch": True,
             "quick_orders": quick_orders,
         },
@@ -866,6 +872,19 @@ def create_surfaces_router(service: Any) -> APIRouter:
             return _build_workforce_snapshot(service, actor)
 
     # -- Phase 2 Customer Work-Queue Preview & Generic Interactive Card ----
+    @router.get("/api/app/agents/status")
+    def api_app_agents_status(req: Request) -> dict[str, Any]:
+        actor = _actor(req)
+        with service._lock:
+            snap = _build_role_workers_snapshot(service, actor)
+            return {
+                "ok": True,
+                "worker_llm_ready": snap["worker_llm_ready"],
+                "worker_llm_model": snap["worker_llm_model"],
+                "active_worker_count": int(snap.get("active_worker_count") or 0),
+                "emergency_halt": bool(snap.get("emergency_halt")),
+            }
+
     @router.get("/api/app/agents/workers")
     def api_app_list_workers(req: Request) -> dict[str, Any]:
         actor = _actor(req)

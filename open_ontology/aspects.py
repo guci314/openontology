@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 import hashlib
 import json
@@ -348,24 +349,26 @@ class SecurityAndAuthorityAspect:
         object_type: str | None = None,
     ) -> list[dict[str, Any]]:
         """按行级 RLS 与列级脱敏投影 Backing Dataset 与 Overlay 双平面。"""
-        if object_type is not None:
-            resolved_type = runtime.spec.get_object_type(object_type).__name__
-            obj_rows = runtime._conn.execute(
-                "SELECT * FROM ontology_objects WHERE object_type = ? ORDER BY object_id",
-                (resolved_type,),
-            ).fetchall()
-            ov_rows = runtime._conn.execute(
-                "SELECT object_type, object_id, patch_json FROM ontology_overlay "
-                "WHERE object_type = ?",
-                (resolved_type,),
-            ).fetchall()
-        else:
-            obj_rows = runtime._conn.execute(
-                "SELECT * FROM ontology_objects ORDER BY object_type, object_id"
-            ).fetchall()
-            ov_rows = runtime._conn.execute(
-                "SELECT object_type, object_id, patch_json FROM ontology_overlay"
-            ).fetchall()
+        conn_guard = getattr(getattr(runtime, "_store", None), "_conn_lock", nullcontext())
+        with conn_guard:
+            if object_type is not None:
+                resolved_type = runtime.spec.get_object_type(object_type).__name__
+                obj_rows = runtime._conn.execute(
+                    "SELECT * FROM ontology_objects WHERE object_type = ? ORDER BY object_id",
+                    (resolved_type,),
+                ).fetchall()
+                ov_rows = runtime._conn.execute(
+                    "SELECT object_type, object_id, patch_json FROM ontology_overlay "
+                    "WHERE object_type = ?",
+                    (resolved_type,),
+                ).fetchall()
+            else:
+                obj_rows = runtime._conn.execute(
+                    "SELECT * FROM ontology_objects ORDER BY object_type, object_id"
+                ).fetchall()
+                ov_rows = runtime._conn.execute(
+                    "SELECT object_type, object_id, patch_json FROM ontology_overlay"
+                ).fetchall()
 
         overlays: dict[tuple[str, str], dict[str, Any]] = {
             (str(r["object_type"]), str(r["object_id"])): json.loads(r["patch_json"])
@@ -412,13 +415,22 @@ class SecurityAndAuthorityAspect:
     @staticmethod
     def inspect_health(runtime: Any) -> dict[str, Any]:
         """对当前世界状态执行只读全量健康巡检（Schema / 引用完整性 / @spec.invariant）。"""
-        rows = runtime._conn.execute(
-            """
-            SELECT object_type, object_id, properties_json
-            FROM ontology_objects
-            ORDER BY object_type, object_id
-            """
-        ).fetchall()
+        conn_guard = getattr(getattr(runtime, "_store", None), "_conn_lock", nullcontext())
+        with conn_guard:
+            rows = runtime._conn.execute(
+                """
+                SELECT object_type, object_id, properties_json
+                FROM ontology_objects
+                ORDER BY object_type, object_id
+                """
+            ).fetchall()
+            link_rows = runtime._conn.execute(
+                """
+                SELECT link_type, source_type, source_id, target_type, target_id
+                FROM ontology_links
+                ORDER BY link_type, source_type, source_id, target_type, target_id
+                """
+            ).fetchall()
         objects_checked = len(rows)
         existing_keys = {
             (str(r["object_type"]), str(r["object_id"])) for r in rows
@@ -479,13 +491,6 @@ class SecurityAndAuthorityAspect:
                             }
                         )
 
-        link_rows = runtime._conn.execute(
-            """
-            SELECT link_type, source_type, source_id, target_type, target_id
-            FROM ontology_links
-            ORDER BY link_type, source_type, source_id, target_type, target_id
-            """
-        ).fetchall()
         links_checked = len(link_rows)
         for lr in link_rows:
             edge = (

@@ -816,7 +816,19 @@ class RoleInbox:
                 f"WorkItem:{item_id} assigned to {assignee_role!r}"
             )
 
-        if clean_decision in ("approve", "accept", "complete", "reject", "decline"):
+        existing_claimed_by = str(norm.get("claimed_by_actor_id") or "").strip()
+        if (
+            existing_claimed_by
+            and existing_claimed_by != actor.actor_id
+            and actor.role != "admin"
+        ):
+            raise InvariantError(
+                f"{desc.object_type}:{item_id} is already claimed by {existing_claimed_by!r}, "
+                f"cannot be hijacked or settled by peer actor {actor.actor_id!r}",
+                code="WORK_ITEM_ALREADY_CLAIMED",
+            )
+
+        if clean_decision in ("approve", "accept", "complete", "reject", "decline", "claim"):
             if card_kind == "APPROVAL" and requester_id and actor.actor_id == requester_id:
                 raise InvariantError(
                     f"SoD violation: requester {actor.actor_id!r} cannot self-resolve APPROVAL {desc.object_type}:{item_id}",
@@ -1325,17 +1337,21 @@ def cascade_settle_escalated_parent(
     op_allowed = set(runtime.spec.get_action(op_name).allowed_roles or ())
     p_assignee = str(p_data.get(desc.assignee_role_field) or "").strip()
     p_requester = str(p_data.get(desc.requester_field) or "").strip()
+    p_claimed_by = str(p_data.get(desc.claimed_by_field) or "").strip()
     if not op_allowed or "admin" in op_allowed:
         eff_role = "admin"
     elif p_assignee and p_assignee in op_allowed:
         eff_role = p_assignee
     else:
         eff_role = actor.role
-    eff_actor_id = (
-        actor.actor_id
-        if not p_requester or actor.actor_id != p_requester
-        else f"cascade-{actor.actor_id}"
-    )
+    if eff_role != "admin" and p_claimed_by and p_claimed_by != p_requester:
+        eff_actor_id = p_claimed_by
+    else:
+        eff_actor_id = (
+            actor.actor_id
+            if not p_requester or actor.actor_id != p_requester
+            else f"cascade-{actor.actor_id}"
+        )
     cascade_actor = Actor(
         actor_id=eff_actor_id,
         role=eff_role,
