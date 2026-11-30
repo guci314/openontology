@@ -1000,7 +1000,12 @@ class RoleAgentWorker:
                     )
                 )
             except OpenOntologyError as race_err:
-                if getattr(race_err, "code", None) == "WORK_ITEM_ALREADY_CLAIMED":
+                err_code = getattr(race_err, "code", None)
+                err_msg = str(race_err)
+                if err_code == "WORK_ITEM_ALREADY_CLAIMED" or (
+                    ("status='REJECTED'" in err_msg or "status='COMPLETED'" in err_msg)
+                    and ("cannot be rejected" in err_msg or "cannot be completed" in err_msg)
+                ):
                     continue
                 raise
 

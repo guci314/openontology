@@ -2993,6 +2993,56 @@ def build_starship_console(
     )
 
 
+def build_builder_console(
+    *,
+    ontologies_root: Path | str | None = None,
+    demo_actor_switch: bool = True,
+) -> ConsoleService:
+    resolved_root = (
+        Path(ontologies_root).resolve()
+        if ontologies_root is not None
+        else (REPO_ROOT / "ontologies").resolve()
+    )
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    base_spec = OntologySpec()
+    base_spec.role("admin", "系统管理员")
+    base_spec.update_display(
+        {
+            "ontologies": {"starter_workspace": "空白建模工作区"},
+            "roles": {"admin": "系统管理员"},
+        }
+    )
+    rt = OntologyRuntime(base_spec, db_path=":memory:")
+    admin_prof = DemoActorProfile(
+        actor_id="act-admin",
+        display_name="系统管理员",
+        role="admin",
+        title="系统管理员",
+        clearance_tags=("*",),
+    )
+    svc = ConsoleService(
+        rt,
+        default_actor=admin_prof.to_actor(None),
+        demo_actors=(admin_prof,),
+        demo_actor_switch=demo_actor_switch,
+        app_title="空白建模工作区",
+        app_subtitle="一模型一目录持久运行时",
+        pack_hint="",
+        allow_live_builder_edit=True,
+    )
+    svc.builder_workspace.reconfigure_base(
+        base_spec,
+        runtime=rt,
+        mode="greenfield",
+        include_work_item_primitives=True,
+        model_id="starter_workspace",
+        title_zh="空白建模工作区",
+    )
+    svc.work_queue_binding = svc._infer_work_queue_binding()
+    setattr(svc, "ontologies_root", resolved_root)
+    return svc
+
+
 def build_console_service(
     *,
     mode: str = "standalone",
@@ -3002,9 +3052,15 @@ def build_console_service(
     enable_llm_assistant: bool | None = None,
     allow_live_builder_edit: bool = True,
     auto_start_workers: bool = False,
+    ontologies_root: Path | str | None = None,
 ) -> ConsoleService:
     cleaned = str(mode or "standalone").strip().lower()
-    if cleaned == "standalone":
+    if cleaned == "builder":
+        svc = build_builder_console(
+            ontologies_root=ontologies_root,
+            demo_actor_switch=demo_actor_switch,
+        )
+    elif cleaned == "standalone":
         svc = build_standalone_enterprise_console(
             db_path=db_path, demo_actor_switch=demo_actor_switch
         )
@@ -3030,8 +3086,10 @@ def build_console_service(
         )
     else:
         raise ValueError(
-            f"unsupported console mode {mode!r}; expected standalone|odoo19|jsherp|starship|medauto"
+            f"unsupported console mode {mode!r}; expected builder|standalone|odoo19|jsherp|starship|medauto"
         )
+    if ontologies_root is not None and getattr(svc, "ontologies_root", None) is None:
+        setattr(svc, "ontologies_root", Path(ontologies_root).resolve())
     if assistant_llm_client is not None:
         svc.assistant_llm_client = assistant_llm_client
     if enable_llm_assistant is not None:
@@ -3046,13 +3104,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch OpenOntology Enterprise Digital Twin Console")
     parser.add_argument(
         "--mode",
-        choices=("standalone", "odoo19", "jsherp", "starship", "medauto"),
+        choices=("builder", "standalone", "odoo19", "jsherp", "starship", "medauto"),
         default="standalone",
         help="Runtime world mounting mode (default: standalone)",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8788, help="Bind port (default: 8788)")
     parser.add_argument("--db-path", default=":memory:", help="SQLite DB path (default: :memory:)")
+    parser.add_argument(
+        "--ontologies-dir",
+        default=None,
+        help="Optional root directory for one-model-one-directory persistence (defaults to ./ontologies in builder mode)",
+    )
     args = parser.parse_args(argv)
 
     import uvicorn
@@ -3061,7 +3124,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode=args.mode,
         db_path=args.db_path,
         demo_actor_switch=True,
-        auto_start_workers=True,
+        auto_start_workers=(args.mode != "builder"),
+        ontologies_root=args.ontologies_dir,
     )
     app = create_console_app(svc)
     print(f"[WO-26] Starting Enterprise Console ({args.mode}) at http://{args.host}:{args.port}")

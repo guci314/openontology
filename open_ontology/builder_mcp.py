@@ -1,0 +1,7637 @@
+"""Pure M2 Builder MCP Server over ``ConsoleService`` & ``BuilderWorkspace``.
+
+Exposes OpenOntology's declarative live modeling, static health verification,
+isolated counterfactual sandboxes, coverage simulation, feedback triage,
+Code-First Python overlay export, and offline HTML blueprint rendering over:
+
+1. **Streamable HTTP** mounted thinly at ``POST /mcp/builder`` on ``ConsoleServer``
+   (sharing the same in-process ``ConsoleService`` and ``OntologyRuntime``).
+2. **Stdio NDJSON** CLI via ``python3 -m open_ontology.builder_mcp --spec <module:factory>``.
+
+Strictly zero new third-party dependencies and zero imports from Pure Runtime.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+import copy
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import html
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import sys
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence, TextIO
+import uuid
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import ValidationError
+
+from .blueprint import export_spec_blueprint
+from .builder_workspace import (
+    BUILDER_LIVE_EDIT_DISABLED,
+    AddCreateActionOp,
+    AddFieldOp,
+    AddLinkOp,
+    AddObjectTypeOp,
+    AddRoleOp,
+    AddTransitionActionOp,
+    AddUpdateActionOp,
+    LinkedEffectDecl,
+    RemoveActionOp,
+    SetDisplayLabelOp,
+    SetFieldMaskingOp,
+    _coerce_primitive_default,
+)
+from .console_server import (
+    ConsoleService,
+    DemoActorProfile,
+    _diff_summary,
+    _translate_error_hint,
+    start_console_server,
+)
+from .console_surfaces import SURFACE_DISABLED, GradientLedger
+from .runtime import OntologyRuntime
+from .sandbox import EditBatch
+from .simulation_test import OntologySimulationTester, SimulationTestRequest
+from .spec import (
+    Actor,
+    InvariantError,
+    ObjectNotFoundError,
+    OntologySpec,
+    OpenOntologyError,
+    PermissionDeniedError,
+    extract_object_property_meta,
+)
+
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+DEFAULT_PROTOCOL_VERSION: str = "2025-03-26"
+SERVER_NAME: str = "openontology-builder"
+SERVER_VERSION: str = "0.1.0"
+
+_PARSE_ERROR = -32700
+_INVALID_REQUEST = -32600
+_METHOD_NOT_FOUND = -32601
+_INVALID_PARAMS = -32602
+_INTERNAL_ERROR = -32603
+
+_BUSINESS_HINT_MAP: dict[str, str] = {
+    "BUILDER_LIVE_EDIT_DISABLED": "当前环境已关闭在线建模修改权限（只读蓝图模式），如需调整模型请切换至可写建模环境。",
+    "SURFACE_DISABLED": "当前运行环境未启用建模工作台入口。",
+    "OVERLAY_FIELD_COLLISION": "该业务对象上已存在同名字段，请更换字段标识或直接查看已有字段。",
+    "INVALID_FIELD_NAME": "字段标识格式不符合规范，请使用字母开头的英文或拼音短名。",
+    "INVALID_PARAMETER": "提交的建模参数不完整或格式有误，请核对后重试。",
+    "UNKNOWN_ROLE": "指定的岗位角色尚未在模型中定义，请先新增该岗位角色或选择已有角色。",
+    "UNKNOWN_FIELD": "目标业务对象上不存在该字段，请先核对对象字段清单。",
+    "OBJECT_TYPE_NOT_FOUND": "未找到对应的业务对象类型，请先核对当前业务蓝图。",
+    "UNKNOWN_OBJECT_TYPE": "未找到对应的业务对象类型，请先核对当前业务蓝图。",
+    "OBJECT_NOT_FOUND": "未找到指定的业务记录或反馈条目，请核对编号后重试。",
+    "MASKED_FIELD_INDEX_FORBIDDEN": "该字段已被用作高频索引列，为避免查询旁路泄漏，不能直接设为脱敏字段。",
+    "MASKED_FIELD_FILTER_FORBIDDEN": "该字段对当前岗位处于保密脱敏状态，禁止作为筛选、比对或排序条件以防旁路泄密。",
+    "BUILDER_STATIC_CHECK_FAILED": "本次变更未通过模型结构健康检查，已自动拦截并保持原模型完整无损。",
+    "EXTERNAL_TARGET_ROLE_FORBIDDEN": "外部角色仅允许联系已开启对外窗口权限的内部岗位。",
+    "NON_NEGATIVE_VIOLATION": "该数值字段不允许填写负数，请核对输入数值。",
+    "NEGATIVE_DEFAULT_FORBIDDEN": "非负数值字段的默认值不能为负数。",
+    "DUPLICATE_OBJECT_ID": "已存在相同主键编号的业务记录，请更换编号后重试。",
+    "INVALID_FSM_TRANSITION": "指定的领域对象状态或流转边未在生命周期状态机中声明，请先核对状态流转定义。",
+    "INVALID_STATUS_TRANSITION": "当前领域对象状态不满足该流转动作的前置状态要求。",
+    "OVERLAY_ACTION_COLLISION": "模型中已存在同名业务动作，请更换动作名称或传入 replace=true 原地修订。",
+    "UNKNOWN_ACTION": "未找到指定的业务动作定义，请先核对当前模型动作清单。",
+    "MODEL_ALREADY_EXISTS": "该模型目录已存在且包含既有业务规则与账本数据；请直接在原模型上增量修订或执行数据迁移，避免重建冲掉业务数据。",
+    "MIGRATION_VALIDATION_FAILED": "实例账本数据迁移未通过模型完整性校验，已自动全量回滚并保持原账本无损，请核对迁移规则或目标状态值。",
+    "GREENFIELD_ONLY_OPERATION": "批量注入样例业务数据仅支持在从零新建的独立模型环境中使用，已拦截以避免污染现有系统数据。",
+    "PERMISSION_DENIED": "当前账号暂无执行该操作的权限。",
+    "CONFIRM_REQUIRED": "新建空白模型或清空全部在线建模扩展属于不可逆重置操作，请确认后再执行。",
+    "SANDBOX_NOT_FOUND": "指定的推演沙盘不存在或已过期回收，请重新创建沙盘后再试。",
+    "SANDBOX_STEP_LIMIT_EXCEEDED": "单次沙盘推演步数超过上限（最多 20 步），请拆分后分批推演。",
+    "SANDBOX_LIMIT_EXCEEDED": "当前活跃沙盘数量已达上限，请先销毁不再使用的沙盘后再创建。",
+    "SIMTEST_TIMEOUT": "全角色覆盖仿真已超过单次交互等待上限，请缩小刺激轮次或稍后重试。",
+    "EXPORT_PATH_FORBIDDEN": "导出路径超出当前工作区允许范围，请输出至工作区产物目录内。",
+    "EXPORT_AST_INVALID": "导出的扩展代码未通过语法校验，已拦截写入以保护交付产物，请核对当前建模扩展定义。",
+    "UNKNOWN_TOOL": "请求的工具名称不存在，请检查可用工具清单。",
+    "NOT_IMPLEMENTED": "该建模能力尚未在此版本切片中启用。",
+}
+
+_APPLY_OP_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "op": {
+            "type": "string",
+            "enum": [
+                "add_field",
+                "add_object_type",
+                "add_link",
+                "add_role",
+                "set_field_masking",
+                "set_display_label",
+                "add_create_action",
+                "add_update_action",
+                "add_transition_action",
+                "remove_action",
+            ],
+        },
+        "object_type": {"type": "string"},
+        "field_name": {"type": "string"},
+        "label_zh": {"type": "string"},
+        "field_type": {"type": "string", "enum": ["str", "int", "float", "bool"]},
+        "default": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "number"},
+                {"type": "boolean"},
+                {"type": "null"},
+            ]
+        },
+        "non_negative": {"type": "boolean"},
+        "masked_allowed_roles": {"type": "array", "items": {"type": "string"}},
+        "create_update_action": {"type": "boolean", "default": False},
+        "name": {"type": "string"},
+        "primary_key": {"type": "string"},
+        "extends": {"type": "string"},
+        "aggregate_root": {"type": "boolean"},
+        "security_tag_fields": {"type": "array", "items": {"type": "string"}},
+        "fields": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "label_zh": {"type": "string"},
+                    "field_type": {
+                        "type": "string",
+                        "enum": ["str", "int", "float", "bool"],
+                    },
+                    "default": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "number"},
+                            {"type": "boolean"},
+                            {"type": "null"},
+                        ]
+                    },
+                    "non_negative": {"type": "boolean"},
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+        },
+        "initial_statuses": {"type": "array", "items": {"type": "string"}},
+        "transitions": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "items": {"type": "string"}},
+        },
+        "target_object_type": {"type": "string"},
+        "multiple": {"type": "boolean"},
+        "description": {"type": "string"},
+        "kind": {"type": "string", "enum": ["internal", "external"]},
+        "accepts_external": {"type": "boolean"},
+        "allowed_target_roles": {"type": "array", "items": {"type": "string"}},
+        "allowed_delegate_roles": {"type": "array", "items": {"type": "string"}},
+        "allowed_roles": {"type": "array", "items": {"type": "string"}},
+        "category": {
+            "type": "string",
+            "enum": ["objects", "fields", "actions", "roles"],
+        },
+        "key": {"type": "string"},
+        "action_name": {"type": "string"},
+        "initial_status": {"type": "string"},
+        "allowed_statuses": {"type": "array", "items": {"type": "string"}},
+        "from_statuses": {"type": "array", "items": {"type": "string"}},
+        "to_status": {"type": "string"},
+        "write_fields": {"type": "array", "items": {"type": "string"}},
+        "guards": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["field_threshold", "linked_status", "field_non_empty"],
+                    },
+                    "field": {"type": "string"},
+                    "op": {
+                        "type": "string",
+                        "enum": ["le", "lt", "ge", "gt", "eq", "ne"],
+                    },
+                    "value": {"type": "number"},
+                    "bypass_roles": {"type": "array", "items": {"type": "string"}},
+                    "link_field": {"type": "string"},
+                    "required_statuses": {"type": "array", "items": {"type": "string"}},
+                    "error_code": {"type": "string"},
+                    "message": {"type": "string"},
+                },
+                "required": ["kind"],
+                "additionalProperties": False,
+            },
+        },
+        "linked_effects": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["transition_linked", "adjust_linked_number"],
+                    },
+                    "link_field": {"type": "string"},
+                    "to_status": {"type": "string"},
+                    "allowed_from_statuses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "target_field": {"type": "string"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["decrement", "increment", "set"],
+                        "default": "decrement",
+                    },
+                    "amount_field": {"type": "string"},
+                    "constant_value": {
+                        "anyOf": [
+                            {"type": "number"},
+                            {"type": "null"},
+                        ]
+                    },
+                    "error_code": {"type": "string"},
+                    "message": {"type": "string"},
+                },
+                "required": ["kind", "link_field"],
+                "additionalProperties": False,
+            },
+        },
+        "replace": {"type": "boolean", "default": False},
+    },
+    "required": ["op"],
+    "additionalProperties": False,
+}
+
+_MIGRATE_M0_STEP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "op": {
+            "type": "string",
+            "enum": [
+                "backfill_defaults",
+                "rename_field",
+                "map_values",
+                "cast_field",
+                "sync_from_linked",
+                "delete_field",
+            ],
+        },
+        "object_type": {"type": "string"},
+        "old_field": {"type": "string"},
+        "new_field": {"type": "string"},
+        "from_field": {"type": "string"},
+        "to_field": {"type": "string"},
+        "field": {"type": "string"},
+        "mapping": {"type": "object"},
+        "default_value": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "number"},
+                {"type": "boolean"},
+                {"type": "null"},
+            ]
+        },
+        "target_type": {
+            "type": "string",
+            "enum": ["str", "int", "float", "bool"],
+        },
+        "source_object_type": {"type": "string"},
+        "source_field": {"type": "string"},
+        "link_field": {"type": "string"},
+        "when_source_field": {"type": "string", "default": "status"},
+        "when_source_in": {
+            "type": "array",
+            "items": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "number"},
+                    {"type": "boolean"},
+                ]
+            },
+        },
+        "target_field": {"type": "string", "default": "status"},
+        "set_value": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "number"},
+                {"type": "boolean"},
+            ]
+        },
+    },
+    "required": ["op"],
+    "additionalProperties": False,
+}
+
+_VALID_QUERY_FILTER_OPS: frozenset[str] = frozenset(
+    {"eq", "ne", "lt", "le", "gt", "ge", "contains", "in"}
+)
+
+_OBJECT_QUERY_FILTER_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "field": {
+            "type": "string",
+            "description": "Target field name on the object type.",
+        },
+        "op": {
+            "type": "string",
+            "enum": ["eq", "ne", "lt", "le", "gt", "ge", "contains", "in"],
+            "default": "eq",
+        },
+        "value": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "number"},
+                {"type": "boolean"},
+                {"type": "array"},
+                {"type": "null"},
+            ]
+        },
+        "other_field": {
+            "type": "string",
+            "description": (
+                "Optional second field name on the same instance to compare against "
+                "(e.g. comparing current quantity against safety threshold)."
+            ),
+        },
+    },
+    "required": ["field"],
+    "additionalProperties": False,
+}
+
+_BUILDER_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "builder_get_blueprint",
+        "description": (
+            "Read the current business model blueprint. Returns a compact overview of object types, "
+            "fields, masking rules, relations, FSM transitions, actions, invariants, and roles. "
+            "Pass object_type to drill down into full details and sample records for one object type."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "object_type": {
+                    "type": "string",
+                    "description": "Optional exact ObjectType name to inspect in full detail.",
+                },
+                "include_fields": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to include field lists in overview mode.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_static_check",
+        "description": (
+            "Run deterministic structural health check on the active model (FSM reachability/liveness, "
+            "dangling references, role/permission consistency, orphan checks) and return HEALTHY or UNHEALTHY."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force_refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass cache and recompute all deterministic checks.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_render_blueprint_html",
+        "description": (
+            "Render a zero-external-CDN, self-contained interactive single-file HTML blueprint document "
+            "(object topology SVG, FSM transition diagrams, role & field-masking matrix, static health status) "
+            "for offline export when explicitly requested by the user."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_path": {
+                    "type": "string",
+                    "description": (
+                        "Optional output HTML path inside workspace when write_file=true "
+                        "(defaults to .openontology/artifacts/blueprint-latest.html)."
+                    ),
+                },
+                "focus_object_type": {
+                    "type": "string",
+                    "description": "Optional ObjectType name highlighted by default in the HTML view.",
+                },
+                "write_file": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Whether to write an offline HTML file into the workspace."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_get_overlay_state",
+        "description": (
+            "Inspect the current live modeling overlay stack: applied ops, op_count, can_undo, "
+            "and whether live editing is enabled."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_create_ontology",
+        "description": (
+            "Create a brand-new domain-agnostic ontology in its own persistent directory "
+            "(one-model-one-directory, zero overwrite of existing models, clean greenfield mode, "
+            "optional WorkItem collaboration inbox primitives). No confirmation prompt needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_id": {
+                    "type": "string",
+                    "description": "ASCII snake_case directory/model identifier (e.g. 'equipment_repair').",
+                },
+                "title_zh": {
+                    "type": "string",
+                    "description": "Chinese business title of the ontology.",
+                },
+                "starter": {
+                    "type": "string",
+                    "enum": ["blank_with_workcard", "blank"],
+                    "default": "blank_with_workcard",
+                    "description": "Whether to include Pure M2 WorkItem collaboration primitives for inbox & simulation.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Optional confirmation flag (defaults to true; pass false only to abort).",
+                },
+                "overwrite_existing": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Must remain false unless intentionally wiping an existing model directory. "
+                        "To evolve an existing model, use builder_apply_batch (with replace=true or remove_action) "
+                        "and builder_migrate_m0 instead."
+                    ),
+                },
+            },
+            "required": ["model_id", "title_zh"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_list_ontologies",
+        "description": (
+            "List all persisted ontology model directories and show which model is currently active."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_switch_ontology",
+        "description": (
+            "Switch the active persistent OntologyRuntime to an existing model directory by model_id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_id": {
+                    "type": "string",
+                    "description": "Target model directory identifier to activate.",
+                },
+            },
+            "required": ["model_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_manage_actors",
+        "description": (
+            "Manage M0 demo actor personas (list, add, remove) for multi-role verification, "
+            "row-level security (clearance_tags like 'workshop:east' or '*'), and separation-of-duties runs. "
+            "When adding multiple actors, pass them in a single call via the 'actors' array."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["list", "add", "remove"],
+                },
+                "actor_id": {"type": "string"},
+                "display_name": {"type": "string"},
+                "role": {"type": "string"},
+                "title": {"type": "string"},
+                "unit_name": {"type": "string"},
+                "clearance_tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "actors": {
+                    "type": "array",
+                    "description": "Batch list of actors to add in one call when op='add'.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "actor_id": {"type": "string"},
+                            "display_name": {"type": "string"},
+                            "role": {"type": "string"},
+                            "title": {"type": "string"},
+                            "unit_name": {"type": "string"},
+                            "clearance_tags": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                        "required": ["actor_id", "display_name", "role"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["op"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_manage_instances",
+        "description": (
+            "Manage independent M0 SQLite instance ledgers under the active ontology model directory "
+            "(1 M1 model : N independent M0 .db instances such as 'main' and 'scratch'). "
+            "Supports list, create, switch, clone, reset_scratch, and remove."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["list", "create", "switch", "clone", "reset_scratch", "remove"],
+                },
+                "instance_id": {
+                    "type": "string",
+                    "description": "Target instance identifier (e.g. 'main', 'scratch'). Defaults to 'scratch' for reset_scratch.",
+                },
+                "title_zh": {
+                    "type": "string",
+                    "description": "Optional Chinese display title for the instance ledger.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["business", "scratch"],
+                    "default": "business",
+                },
+                "source_instance_id": {
+                    "type": "string",
+                    "description": "Source instance_id when op='clone' (defaults to 'main').",
+                },
+            },
+            "required": ["op"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_migrate_m0",
+        "description": (
+            "Engine-level atomic O(|M0|) data migration and cross-object state reconciliation over SQLite "
+            "instance databases (zero LLM row-by-row token cost). Supports backfill_defaults, rename_field, "
+            "map_values, cast_field, sync_from_linked, and delete_field; validates all rows & invariants "
+            "before committing and rolls back atomically on any violation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": _MIGRATE_M0_STEP_SCHEMA,
+                },
+                "instance_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target instance IDs (defaults to [active_instance_id], or ['*'] for all).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                },
+            },
+            "required": ["steps"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_seed_sample",
+        "description": (
+            "Seed validated M0 sample records (up to 50 per call) into a domain object type in greenfield mode "
+            "so counter role-play, sandboxes, and full-role simulations have realistic test data."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "object_type": {"type": "string"},
+                "records": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["object_type", "records"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_apply_op",
+        "description": (
+            "Apply a SINGLE monotonic declarative live modeling operation through BuilderWorkspace "
+            "(add_field, add_object_type, add_link, add_role, set_field_masking, set_display_label, "
+            "add_create_action, add_update_action, add_transition_action). "
+            "IMPORTANT: Whenever applying 2 or more operations, ALWAYS call builder_apply_batch in 1 atomic pass "
+            "instead of looping multiple builder_apply_op calls."
+        ),
+        "inputSchema": _APPLY_OP_ITEM_SCHEMA,
+    },
+    {
+        "name": "builder_apply_batch",
+        "description": (
+            "Jupyter-cell style atomic batch modeling: compile, validate, and activate up to 200 declarative "
+            "operations (roles, domain objects, links, masking, create/update/transition actions) in a single fast pass. "
+            "Rolls back the entire batch if any operation fails."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ops": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": _APPLY_OP_ITEM_SCHEMA,
+                },
+            },
+            "required": ["ops"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_query_objects",
+        "description": (
+            "Governed read-only object search, structured filtering, cross-field comparison (other_field), "
+            "sorting, and pagination over the active OntologyRuntime. Enforces row-level security (RLS), "
+            "column masking, and anti-oracle side-channel protection (filtering or sorting on masked fields is forbidden)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "object_type": {
+                    "type": "string",
+                    "description": "Exact ObjectType name to query.",
+                },
+                "actor_id": {
+                    "type": "string",
+                    "description": "Optional demo actor_id whose RLS & column-masking lens should be applied.",
+                },
+                "object_id": {
+                    "type": "string",
+                    "description": "Optional exact primary-key lookup.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Optional whitespace-tokenized case-insensitive keyword search across unmasked fields."
+                    ),
+                },
+                "filters": {
+                    "type": "array",
+                    "items": _OBJECT_QUERY_FILTER_ITEM_SCHEMA,
+                    "description": "Optional structured field or cross-field filters (ANDed together).",
+                },
+                "sort_by": {
+                    "type": "string",
+                    "description": "Optional unmasked field name to sort by.",
+                },
+                "sort_desc": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Sort descending when true.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "default": 20,
+                    "description": "Page size (clamped 1..100).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Pagination offset (>= 0).",
+                },
+            },
+            "required": ["object_type"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_present_view",
+        "description": (
+            "Project a live diagram or read-only Object View (e.g. restaurant menu, contract dossier, medical chart) "
+            "from the current persistent OntologyRuntime directly into the chat stream. "
+            "Supports domain_graph, state_flow, object_view (3 scopes: object_id for pure single-instance dossier, "
+            "query/filters for filtered read-only list, or neither for catalog/menu view; honors RLS & masking), "
+            "actions, and roles."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view_kind": {
+                    "type": "string",
+                    "enum": ["domain_graph", "state_flow", "object_view", "actions", "roles"],
+                    "default": "domain_graph",
+                },
+                "object_type": {
+                    "type": "string",
+                    "description": "Optional Domain Object name to focus on (for state_flow or object_view).",
+                },
+                "object_id": {
+                    "type": "string",
+                    "description": "Optional instance primary key when view_kind='object_view' focuses on one single dossier.",
+                },
+                "actor_id": {
+                    "type": "string",
+                    "description": "Optional demo actor_id whose RLS & column-masking lens should be used for object_view.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive keyword search across unmasked fields for object_view.",
+                },
+                "filters": {
+                    "type": "array",
+                    "items": _OBJECT_QUERY_FILTER_ITEM_SCHEMA,
+                    "description": "Optional structured field or cross-field filters for object_view.",
+                },
+                "caption_zh": {
+                    "type": "string",
+                    "description": "Optional concise Chinese caption for the inline card.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_roleplay",
+        "description": (
+            "Bank-counter role-play & structured Action Form tool. "
+            "mode='open_form' delivers an interactive live Role-Play & Action Form card into the chat stream; "
+            "mode='send_work_item' sends a natural-language WorkItem as an external role through the window membrane; "
+            "mode='execute_action' submits a structured Action as an internal actor enforcing RLS, masking, and guards."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["open_form", "execute_action", "send_work_item"],
+                    "default": "open_form",
+                },
+                "actor_id": {"type": "string"},
+                "actor_role": {"type": "string"},
+                "external_role": {"type": "string"},
+                "target_role": {"type": "string"},
+                "title": {"type": "string"},
+                "message": {"type": "string"},
+                "action_name": {"type": "string"},
+                "params": {"type": "object"},
+                "dry_run": {"type": "boolean", "default": False},
+                "instance_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional target M0 instance_id (e.g. 'scratch') to execute against without mutating 'main'."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_undo",
+        "description": "Undo the most recent live modeling overlay operation and restore runtime state cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_reset",
+        "description": "Reset all live modeling overlay operations back to the baseline model. Requires confirm=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Must be true to confirm clearing all live modeling changes.",
+                },
+            },
+            "required": ["confirm"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_sandbox_create",
+        "description": (
+            "Create an isolated in-memory counterfactual sandbox via runtime.fork() with zero mutation "
+            "to primary runtime data, versions, or audit logs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "description": "Optional descriptive label for the sandbox."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_sandbox_run_sequence",
+        "description": (
+            "Execute an ordered sequence of actions (max 20 steps) inside an isolated counterfactual sandbox. "
+            "Runs simulate before submit for each step and returns per-step outcomes and cumulative diff."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sandbox_id": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "actor_role": {"type": "string"},
+                            "actor_id": {"type": "string"},
+                            "action_name": {"type": "string"},
+                            "params": {"type": "object"},
+                        },
+                        "required": ["action_name"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["sandbox_id", "steps"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_sandbox_destroy",
+        "description": "Destroy an isolated counterfactual sandbox and release its in-memory resources.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sandbox_id": {"type": "string"},
+            },
+            "required": ["sandbox_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_simtest_overview",
+        "description": (
+            "Inspect available full-role coverage simulation scenarios, internal/external role topology, "
+            "and 5-dimension coverage structure."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_simtest_run",
+        "description": (
+            "Run isolated full-role coverage simulation and return a compact verdict, 5-dimension coverage summary, "
+            "and counterexamples. IMPORTANT: Always pass mode='quick' in interactive sessions unless the user "
+            "explicitly requests exhaustive offline 'full' mode."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scenario_ids": {"type": "array", "items": {"type": "string"}},
+                "custom_stimulus": {
+                    "type": "object",
+                    "properties": {
+                        "external_role": {"type": "string"},
+                        "target_role": {"type": "string"},
+                        "message": {"type": "string"},
+                        "turns": {"type": "integer", "minimum": 1, "maximum": 6},
+                    },
+                    "required": ["message"],
+                    "additionalProperties": False,
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["quick", "full"],
+                    "default": "quick",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_list_feedback",
+        "description": "List frontline rejection/deviation feedback entries from GradientLedger with status counts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["OPEN", "ADOPTED_FOR_M1", "KEPT_AS_OVERLAY", "DISMISSED"],
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_triage_feedback",
+        "description": "Record a persistent architectural triage decision on a GradientLedger feedback entry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entry_id": {"type": "string"},
+                "triage_status": {
+                    "type": "string",
+                    "enum": ["OPEN", "ADOPTED_FOR_M1", "KEPT_AS_OVERLAY", "DISMISSED"],
+                },
+                "note": {"type": "string"},
+            },
+            "required": ["entry_id", "triage_status", "note"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_export_python",
+        "description": (
+            "Export current live modeling extensions as clean AST-verified runnable Python OverlayBuilder code "
+            "with optional Chinese engineering handoff specification and design-check compatibility status."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_path": {
+                    "type": "string",
+                    "description": (
+                        "Optional output .py path inside workspace "
+                        "(defaults to .openontology/artifacts/builder_live_overlay.py)."
+                    ),
+                },
+                "include_handoff_doc": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to generate a Chinese business-to-IT handoff markdown document.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "builder_get_app_preview_info",
+        "description": (
+            "Return runtime surface configuration and configured demo actor personas "
+            "for multi-role verification."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+)
+
+_BUILDER_SERVER_INSTRUCTIONS: str = (
+    "你是对话式业务建模柜面顾问（零右侧边栏、零外部主视图，所有图表、柜面表单与仿真报告均内嵌在对话流中直接交付）。请严格遵循以下工作铁律：\n"
+    "1. 【一模型多实例账本 · 严禁删库重建】：新建全新模型直接调用 builder_create_ontology（默认保持 starter='blank_with_workcard'，无需索要覆盖确认）；查看或切换模型调用 builder_list_ontologies / builder_switch_ontology。"
+    "当目标模型目录已存在时，严禁再次调用 builder_create_ontology 重建覆盖既有模型与业务账本！一切中途规则演进必须在原模型上通过 replace=true、remove_action 及 builder_migrate_m0 原地无损完成。"
+    "每个模型默认挂载独立主业务账本（main），并可通过 builder_manage_instances 克隆或切换演练试验库（scratch）做无痕演练。\n"
+    "2. 【奥卡姆剃刀动作建模 · 同事务跨对象联动】：凡涉及 2 步及以上的建模变更，必须合并为 1 次 builder_apply_batch(ops=[...]) 原子提交，严禁拆成多次单步 builder_apply_op！"
+    "ops 拓扑顺序：(a) add_role（先声明后台专业/审批内部岗位，再声明 accepts_external=true 的对外窗口岗位并显式填写 allowed_delegate_roles，最后声明 kind='external' 且 allowed_target_roles 指向对外窗口的外部角色）；"
+    "(b) add_object_type（PascalCase 英文名，先基础主体后下游领域对象；initial_statuses 仅填起始状态，transitions 填各状态可达后继；原地修订既有领域对象传 replace=true）；"
+    "(c) add_link / add_field / set_field_masking（严禁开启 create_update_action=true 生成诸如『设置XX的YY』的机械单字段裸写动作！必须保持默认 create_update_action=false）；"
+    "(d) add_create_action / add_update_action / add_transition_action / remove_action："
+    "创建动作（add_create_action）的主键参数默认支持留空由柜台自动按序签发创世编号（也可显式传入指定编号）；"
+    "遵循奥卡姆剃刀——1 项真实业务事件必须收敛为 1 个业务动作！当业务动作同时联动变更关联对象状态或数值时（例如开工或结案同步切换关联设备状态、出库发放同步扣减配件库存），必须在同一动作内声明 linked_effects（transition_linked 或 adjust_linked_number）在单一原子事务中一并完成，严禁拆成『先调A动作改设备、再调B动作改工单』的双步镜像动作；"
+    "同理，主管豁免阈值直接在单一动作的 field_threshold 门禁上配置 bypass_roles，修订已有动作直接传 replace=true，清理冗余镜像动作调用 remove_action。\n"
+    "3. 【M1 演进与 M0 引擎级原子迁移】：当模型字段、状态流转或跨对象联动规则升级导致存量历史账本记录出现状态或数值口径错位（如历史维修中记录关联的设备仍停留在旧状态）时，必须调用 builder_migrate_m0（支持 backfill_defaults、rename_field、map_values、cast_field、sync_from_linked、delete_field）在数据库引擎层一次性原子迁移全部存量实例！"
+    "严禁在循环里逐条手调业务动作修补存量数据，更严禁删库重建重灌样例。\n"
+    "4. 【受控查询引擎与只读对象视图三态】：凡需检索、筛选、统计记录、核查跨字段条件（如通过 filters 的 other_field 检查库存低于安全线）或检索大批量台账目录，必须调用 builder_query_objects 执行真实受控查询！严禁凭空捏造人工翻找结论，严禁劝用户把主数据迁出外部系统；对脱敏字段禁止筛选或排序。"
+    "严禁手画字符图或手写 mermaid 代码块！出图调用 builder_present_view（domain_graph / state_flow / object_view）；object_view 严格区分三态：传 object_id 只显示该单条纯净卷宗，传 query/filters 展示筛选只读列表，均不传展示完整目录/菜单视图。\n"
+    "5. 【保护主业务账本 · 按需试跑与仿真】：当用户仅要求『新建模型 / 修改规则 / 出图』时，完成建模、配账号、灌样例、builder_static_check 与 builder_present_view 后立即回复，严禁擅自调用 builder_roleplay(execute_action/send_work_item) 或 builder_simtest_run！"
+    "除非用户明确下令修改主业务账本（main）中的真实记录，否则切勿对 main 直接执行非 dry_run 的 execute_action 造成意外状态污染——验证规则请优先传 dry_run=true、传 instance_id='scratch' 在演练库试跑、或使用沙盘工具；全角色仿真一律传 builder_simtest_run(mode='quick')。\n"
+    "6. 【自然业务术语 · 零外部网页链接 · 零技术黑话泄漏】：统一使用『领域对象』与『业务动作』（严禁把人员、设备、场所等非文书实体生硬称为“单据”）。"
+    "所有图表、只读卷宗与柜面表单均已在当前对话流内嵌卡片直接呈现，除非用户明确要求导出离线文件，否则严禁推荐、提及或粘贴任何外部网页链接（如 /app/inbox 或 /api/builder/blueprint-view）！"
+    "正文保持 2～5 句精炼中文结论，严禁出现底层英文类名、工具名（builder_*）、文件路径或大写英文错误码。"
+)
+
+_BUILDER_RESOURCE_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "uri": "ontology://builder/blueprint",
+        "name": "Active Builder Blueprint",
+        "description": "Current business model blueprint snapshot in JSON.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "ontology://builder/overlay-ops",
+        "name": "Active Live Overlay Operations",
+        "description": "Current session live modeling extension stack and undo state.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "ontology://builder/health",
+        "name": "Model Static Health Check",
+        "description": "Latest deterministic static health check report.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "ontology://builder/feedback/open",
+        "name": "Open Frontline Feedback",
+        "description": "Pending frontline rejection and deviation entries awaiting triage.",
+        "mimeType": "application/json",
+    },
+)
+
+
+def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(
+    req_id: Any,
+    code: int,
+    message: str,
+    data: Any = None,
+) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": int(code), "message": str(message)}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+class _JSONRPCException(Exception):
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+def _format_mcp_text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(payload, ensure_ascii=False, default=str),
+            }
+        ],
+        "isError": bool(is_error),
+    }
+
+
+def _business_hint_for(error_code: str, detail: str = "") -> str:
+    code = str(error_code or "").strip().upper()
+    if code in _BUSINESS_HINT_MAP:
+        return _BUSINESS_HINT_MAP[code]
+    if detail:
+        return f"操作未通过业务模型校验，请核对规则参数后重试（{detail[:120]}）。"
+    return "操作未通过业务模型校验，请核对输入参数后重试。"
+
+
+def _tool_error_payload(error_code: str, detail: str, *, business_hint: str | None = None) -> dict[str, Any]:
+    code = str(error_code or "BUILDER_MCP_ERROR").strip()
+    return {
+        "ok": False,
+        "error_code": code,
+        "business_hint": business_hint or _business_hint_for(code, detail),
+        "detail": str(detail or code),
+    }
+
+
+_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "builder_create_ontology",
+        "builder_switch_ontology",
+        "builder_seed_sample",
+        "builder_migrate_m0",
+        "builder_apply_op",
+        "builder_apply_batch",
+        "builder_undo",
+        "builder_reset",
+    }
+)
+_ACTOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MODEL_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_INSTANCE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+_APPLY_OP_MODELS: dict[str, type[Any]] = {
+    "add_field": AddFieldOp,
+    "add_object_type": AddObjectTypeOp,
+    "add_link": AddLinkOp,
+    "add_role": AddRoleOp,
+    "set_field_masking": SetFieldMaskingOp,
+    "set_display_label": SetDisplayLabelOp,
+    "add_create_action": AddCreateActionOp,
+    "add_update_action": AddUpdateActionOp,
+    "add_transition_action": AddTransitionActionOp,
+    "remove_action": RemoveActionOp,
+}
+_APPLY_OP_SCHEMA_KEYS: frozenset[str] = frozenset().union(
+    *(m.model_fields.keys() for m in _APPLY_OP_MODELS.values())
+)
+
+
+_VALID_FEEDBACK_STATUSES: frozenset[str] = frozenset(
+    {"OPEN", "ADOPTED_FOR_M1", "KEPT_AS_OVERLAY", "DISMISSED"}
+)
+_VERDICT_SEVERITY: dict[str, int] = {"PASS": 0, "WARN": 1, "FAIL": 2}
+
+
+def _compact_coverage_dict(cov: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(cov, Mapping):
+        return {"covered_count": 0, "total_count": 0, "coverage_pct": 0, "dimensions": []}
+    dims_out: list[dict[str, Any]] = []
+    for d in cov.get("dimensions") or ():
+        if not isinstance(d, Mapping):
+            continue
+        dims_out.append(
+            {
+                "dimension_id": str(d.get("dimension_id") or ""),
+                "title_zh": str(d.get("title_zh") or ""),
+                "covered_count": int(d.get("covered_count") or 0),
+                "total_count": int(d.get("total_count") or 0),
+                "coverage_pct": int(d.get("coverage_pct") or 0),
+            }
+        )
+    return {
+        "covered_count": int(cov.get("covered_count") or 0),
+        "total_count": int(cov.get("total_count") or 0),
+        "coverage_pct": int(cov.get("coverage_pct") or 0),
+        "dimensions": dims_out,
+    }
+
+
+def _compact_verdict_item(vdict: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    verdict_obj = vdict.get("verdict") if isinstance(vdict.get("verdict"), Mapping) else {}
+    hard_obj = verdict_obj.get("hard_oracle") if isinstance(verdict_obj.get("hard_oracle"), Mapping) else {}
+    subj_obj = verdict_obj.get("subjective_judge") if isinstance(verdict_obj.get("subjective_judge"), Mapping) else {}
+
+    overall = str(verdict_obj.get("overall_verdict") or "PASS")
+    hard_passed = bool(hard_obj.get("passed", True))
+    failed_checks = [
+        {
+            "check_id": str(c.get("check_id") or ""),
+            "label_zh": str(c.get("label_zh") or ""),
+            "detail_zh": str(c.get("detail_zh") or ""),
+        }
+        for c in (hard_obj.get("checks") or ())
+        if isinstance(c, Mapping) and not bool(c.get("passed", True))
+    ]
+    suggestions = [str(s) for s in (subj_obj.get("modeling_suggestions") or ()) if str(s).strip()]
+    item = {
+        "scenario_id": str(vdict.get("scenario_id") or ""),
+        "title_zh": str(vdict.get("title_zh") or ""),
+        "overall_verdict": overall,
+        "hard_oracle_passed": hard_passed,
+        "judge_score": int(subj_obj.get("score") or 0),
+        "rationale_zh": str(subj_obj.get("rationale_zh") or "")[:300],
+        "failed_hard_checks": failed_checks,
+        "modeling_suggestions": suggestions[:5],
+    }
+    counterexamples: list[dict[str, Any]] = []
+    if overall in ("WARN", "FAIL") or failed_checks:
+        counterexamples.append(
+            {
+                "scenario_id": item["scenario_id"],
+                "title_zh": item["title_zh"],
+                "verdict": overall,
+                "failed_hard_checks": failed_checks,
+                "rationale_zh": item["rationale_zh"],
+            }
+        )
+    return item, counterexamples
+
+
+@dataclass
+class _MCPSandboxRecord:
+    sandbox_id: str
+    label: str
+    fork_runtime: OntologyRuntime
+    base_fingerprint: dict[str, Any]
+    created_at_mono: float
+    last_used_mono: float
+    executed_steps: int = 0
+
+
+def _is_plain_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _permission_denied(message: str, *, code: str = "PERMISSION_DENIED") -> PermissionDeniedError:
+    exc = PermissionDeniedError(message)
+    setattr(exc, "code", code)
+    return exc
+
+
+def _stringify_query_field_val(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (list, tuple)):
+        return " ".join(str(x) for x in val if x is not None)
+    return str(val)
+
+
+def _eval_query_filter_op(lhs: Any, op: str, rhs: Any) -> bool:
+    if op == "eq":
+        if isinstance(lhs, bool) or isinstance(rhs, bool):
+            return isinstance(lhs, bool) and isinstance(rhs, bool) and (lhs is rhs)
+        if _is_plain_number(lhs) and _is_plain_number(rhs):
+            return float(lhs) == float(rhs)
+        if lhs is None or rhs is None:
+            return lhs is None and rhs is None
+        if isinstance(lhs, tuple) and isinstance(rhs, list):
+            return list(lhs) == rhs
+        return bool(lhs == rhs)
+    if op == "ne":
+        return not _eval_query_filter_op(lhs, "eq", rhs)
+    if op in ("lt", "le", "gt", "ge"):
+        if lhs is None or rhs is None:
+            return False
+        if isinstance(lhs, bool) or isinstance(rhs, bool):
+            if not (isinstance(lhs, bool) and isinstance(rhs, bool)):
+                return False
+            a_num, b_num = float(int(lhs)), float(int(rhs))
+            cmp_pair: tuple[Any, Any] = (a_num, b_num)
+        elif _is_plain_number(lhs) and _is_plain_number(rhs):
+            cmp_pair = (float(lhs), float(rhs))
+        elif _is_plain_number(lhs) and isinstance(rhs, str):
+            try:
+                cmp_pair = (float(lhs), float(rhs))
+            except ValueError:
+                return False
+        else:
+            cmp_pair = (str(lhs), str(rhs))
+        if op == "lt":
+            return bool(cmp_pair[0] < cmp_pair[1])
+        if op == "le":
+            return bool(cmp_pair[0] <= cmp_pair[1])
+        if op == "gt":
+            return bool(cmp_pair[0] > cmp_pair[1])
+        return bool(cmp_pair[0] >= cmp_pair[1])
+    if op == "contains":
+        if lhs is None or rhs is None:
+            return False
+        if isinstance(lhs, (list, tuple)):
+            return any(_eval_query_filter_op(elem, "eq", rhs) for elem in lhs)
+        return str(rhs).lower() in str(lhs).lower()
+    if op == "in":
+        if not isinstance(rhs, (list, tuple, set, frozenset)):
+            return False
+        return any(_eval_query_filter_op(lhs, "eq", elem) for elem in rhs)
+    return False
+
+
+class BuilderMCPServer:
+    """Thread-safe MCP JSON-RPC 2.0 adapter over ``ConsoleService`` & ``BuilderWorkspace``."""
+
+    def __init__(
+        self,
+        service: ConsoleService,
+        *,
+        server_name: str = SERVER_NAME,
+        server_version: str = SERVER_VERSION,
+        preview_base_url: str | None = None,
+        max_active_sandboxes: int = 8,
+        sandbox_ttl_seconds: float = 1800.0,
+        max_sandbox_steps: int = 20,
+        simtest_timeout_seconds: float = 180.0,
+        workspace_root: Path | str | None = None,
+        ontologies_root: Path | str | None = None,
+        auto_restore_last: bool = True,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.service = service
+        self.server_name = str(server_name)
+        self.server_version = str(server_version)
+        self.preview_base_url = (preview_base_url or "").rstrip("/") or None
+        self.max_active_sandboxes = max(1, int(max_active_sandboxes))
+        self.sandbox_ttl_seconds = max(0.0, float(sandbox_ttl_seconds))
+        self.max_sandbox_steps = max(1, int(max_sandbox_steps))
+        self.simtest_timeout_seconds = max(1.0, float(simtest_timeout_seconds))
+        self.workspace_root = Path(workspace_root).resolve() if workspace_root is not None else Path.cwd().resolve()
+        raw_ont_root = (
+            ontologies_root
+            if ontologies_root is not None
+            else getattr(service, "ontologies_root", None)
+        )
+        self.ontologies_root: Path | None = (
+            Path(raw_ont_root).resolve() if raw_ont_root is not None else None
+        )
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._lock = threading.RLock()
+        self._sandboxes: dict[str, _MCPSandboxRecord] = {}
+        self._active_instance_id: str = "main"
+        self._memory_instances: dict[str, dict[str, Any]] = {
+            "main": {
+                "instance_id": "main",
+                "title_zh": "默认主业务账本",
+                "kind": "business",
+                "aligned_fingerprint": "",
+                "runtime": self.service.runtime,
+            }
+        }
+        if self.ontologies_root is not None:
+            self.ontologies_root.mkdir(parents=True, exist_ok=True)
+            if auto_restore_last:
+                self._auto_restore_last_model()
+
+    def close(self) -> None:
+        with self._lock:
+            for rec in list(self._sandboxes.values()):
+                try:
+                    rec.fork_runtime.close()
+                except Exception:
+                    pass
+            self._sandboxes.clear()
+            for inst in list(self._memory_instances.values()):
+                rt_obj = inst.get("runtime")
+                if rt_obj is not None and rt_obj is not self.service.runtime:
+                    try:
+                        rt_obj.close()
+                    except Exception:
+                        pass
+            self._memory_instances.clear()
+
+    def _reap_expired_sandboxes_unlocked(self) -> None:
+        now = self._clock()
+        expired = [
+            sid
+            for sid, rec in self._sandboxes.items()
+            if (now - rec.last_used_mono) >= self.sandbox_ttl_seconds
+        ]
+        for sid in expired:
+            rec = self._sandboxes.pop(sid, None)
+            if rec is not None:
+                try:
+                    rec.fork_runtime.close()
+                except Exception:
+                    pass
+
+    def _resolve_actor(self, headers: Mapping[str, str] | None = None) -> Actor:
+        if headers:
+            expected_token = (os.environ.get("BUILDER_MCP_TOKEN") or "").strip()
+            if expected_token:
+                norm = {str(k).lower(): str(v) for k, v in headers.items()}
+                auth = norm.get("authorization", "").strip()
+                parts = auth.split(None, 1)
+                if len(parts) == 2 and parts[0].lower() == "bearer" and hmac.compare_digest(
+                    parts[1].strip(), expected_token
+                ):
+                    return self.service.default_actor
+            return self.service.resolve_request_actor(headers)
+        return self.service.default_actor
+
+    def _enrich_object_fields(self, ot_entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+        ot_name = str(ot_entry.get("name") or "")
+        cls = self.service.runtime.spec.object_types.get(ot_name)
+        masked_map = getattr(cls, "__masked_fields__", {}) or {} if cls is not None else {}
+        disp = self.service._merged_display()
+        fld_ovs = disp.get("field_overrides") or {}
+        fld_lbls = disp.get("fields") or {}
+        obj_lbls = disp.get("objects") or {}
+        ot_lbl = str(obj_lbls.get(ot_name) or ot_entry.get("display_label") or ot_name)
+        enriched: list[dict[str, Any]] = []
+        for fld in ot_entry.get("fields") or ():
+            fname = str(fld.get("name") or "")
+            is_pk = bool(fld.get("is_primary_key", False))
+            scoped_lbl = fld_ovs.get(f"{ot_name}.{fname}") or fld_lbls.get(f"{ot_name}.{fname}")
+            if scoped_lbl:
+                resolved_lbl = str(scoped_lbl)
+            elif is_pk and (not fld.get("display_label") or fld.get("display_label") == fname):
+                resolved_lbl = f"{ot_lbl}编号"
+            else:
+                resolved_lbl = str(fld.get("display_label") or fname)
+            allowed = masked_map.get(fname)
+            enriched.append(
+                {
+                    "name": fname,
+                    "display_label": resolved_lbl,
+                    "type": str(fld.get("type") or "Any"),
+                    "required": bool(fld.get("required", False)),
+                    "is_primary_key": is_pk,
+                    "is_status_field": bool(fld.get("is_status_field", False)),
+                    "ownership": str(fld.get("ownership") or "ontology_owned"),
+                    "masked": allowed is not None,
+                    "masked_allowed_roles": list(allowed) if allowed is not None else None,
+                }
+            )
+        return enriched
+
+    def _tool_get_blueprint(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        bp = self.service.get_blueprint(actor)
+        ot_filter = str(args.get("object_type") or "").strip()
+        include_fields = bool(args.get("include_fields", True))
+
+        if ot_filter:
+            match = next((o for o in bp["object_types"] if o["name"] == ot_filter), None)
+            if match is None:
+                available = [o["name"] for o in bp["object_types"]]
+                raise ObjectNotFoundError(
+                    f"object_type {ot_filter!r} not found; available={available}"
+                )
+            enriched_fields = self._enrich_object_fields(match)
+            outgoing_links = [l for l in bp["links"] if l["source"] == ot_filter]
+            incoming_links = [l for l in bp["links"] if l["target"] == ot_filter]
+            related_actions = [
+                {
+                    "name": a["name"],
+                    "display_label": a["display_label"],
+                    "description": a["description"],
+                    "allowed_roles": a["allowed_roles"],
+                    "touched_object_types": a["touched_object_types"],
+                    "params_schema": a.get("params_schema") or {},
+                }
+                for a in bp["actions"]
+                if ot_filter in (a.get("touched_object_types") or ())
+            ]
+            sample_records: list[dict[str, Any]] = []
+            with self.service._lock:
+                cls = self.service.runtime.spec.object_types.get(ot_filter)
+                if cls is not None:
+                    objs = self.service.runtime.query_objects(cls, actor)
+                    for obj in objs[:8]:
+                        sample_records.append(
+                            self.service._serialize_instance(self.service.runtime, cls, obj)
+                        )
+            return {
+                "ok": True,
+                "spec_name": bp["spec_name"],
+                "spec_version": bp["spec_version"],
+                "blueprint_fingerprint": bp["blueprint_fingerprint"],
+                "object_type": {
+                    "name": match["name"],
+                    "display_label": match["display_label"],
+                    "description": match.get("description", ""),
+                    "extends": match.get("extends"),
+                    "primary_key": match["primary_key"],
+                    "status_field": match.get("status_field"),
+                    "initial_statuses": match.get("initial_statuses", []),
+                    "transitions": match.get("transitions", {}),
+                    "terminal_statuses": match.get("terminal_statuses", []),
+                    "visible_count": match.get("visible_count", 0),
+                    "fields": enriched_fields,
+                },
+                "outgoing_links": outgoing_links,
+                "incoming_links": incoming_links,
+                "actions": related_actions,
+                "invariants": [
+                    {"name": i["name"], "code": i["code"], "description": i["description"]}
+                    for i in bp["invariants"]
+                ],
+                "roles": bp["roles"],
+                "sample_records": sample_records,
+            }
+
+        compact_ots: list[dict[str, Any]] = []
+        for o in bp["object_types"]:
+            enriched_fields = self._enrich_object_fields(o)
+            item: dict[str, Any] = {
+                "name": o["name"],
+                "display_label": o["display_label"],
+                "primary_key": o["primary_key"],
+                "extends": o.get("extends"),
+                "status_field": o.get("status_field"),
+                "initial_statuses": o.get("initial_statuses", []),
+                "transitions": o.get("transitions", {}),
+                "visible_count": o.get("visible_count", 0),
+                "field_count": len(enriched_fields),
+            }
+            if include_fields:
+                item["fields"] = enriched_fields
+            compact_ots.append(item)
+
+        compact_actions: list[dict[str, Any]] = []
+        for a in bp["actions"]:
+            pschema = a.get("params_schema") or {}
+            compact_actions.append(
+                {
+                    "name": a["name"],
+                    "display_label": a["display_label"],
+                    "allowed_roles": a["allowed_roles"],
+                    "touched_object_types": a["touched_object_types"],
+                    "required_params": list(pschema.get("required") or ()),
+                }
+            )
+
+        summary = {
+            **dict(bp["summary"]),
+            "role_count": len(bp["roles"]),
+        }
+        return {
+            "ok": True,
+            "spec_name": bp["spec_name"],
+            "spec_version": bp["spec_version"],
+            "blueprint_fingerprint": bp["blueprint_fingerprint"],
+            "summary": summary,
+            "roles": bp["roles"],
+            "object_types": compact_ots,
+            "links": [
+                {
+                    "source": l["source"],
+                    "field": l["field"],
+                    "display_label": l["display_label"],
+                    "target": l["target"],
+                    "cardinality": l["cardinality"],
+                }
+                for l in bp["links"]
+            ],
+            "actions": compact_actions,
+            "invariants": [
+                {"name": i["name"], "code": i["code"], "description": i["description"]}
+                for i in bp["invariants"]
+            ],
+        }
+
+    def _tool_static_check(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        report = self.service.run_static_check(
+            actor,
+            force_refresh=bool(args.get("force_refresh", False)),
+        )
+        return {
+            "ok": True,
+            "verdict": report.get("verdict", "HEALTHY"),
+            "cached": bool(report.get("cached", False)),
+            "blueprint_fingerprint": report.get("blueprint_fingerprint", ""),
+            "summary": report.get("summary") or {},
+            "checks": report.get("checks") or [],
+            "fsm_details": report.get("fsm_details") or [],
+        }
+
+    def _tool_get_app_preview_info(
+        self,
+        actor: Actor,
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        del actor
+        with self.service._lock:
+            display = self.service._merged_display()
+            role_labels = display.get("roles") or {}
+            resolved_base = (
+                (base_url or "").rstrip("/")
+                or self.preview_base_url
+                or "http://127.0.0.1:8765"
+            )
+            demo_actors: list[dict[str, Any]] = []
+            for aid in self.service._demo_order:
+                prof = self.service._demo_profiles[aid]
+                resolved = prof.to_actor(self.service.org_directory)
+                demo_actors.append(
+                    {
+                        "actor_id": resolved.actor_id,
+                        "role": resolved.role,
+                        "role_label": str(role_labels.get(resolved.role) or resolved.role),
+                        "display_name": prof.display_name or resolved.display_name or resolved.actor_id,
+                        "title": prof.title or prof.display_name or str(role_labels.get(resolved.role) or resolved.role),
+                    }
+                )
+            surfaces = list(self.service.enabled_surfaces)
+            app_enabled = "app" in surfaces
+            builder_enabled = "builder" in surfaces
+            return {
+                "ok": True,
+                "app_enabled": app_enabled,
+                "base_url": resolved_base,
+                "app_inbox_url": f"{resolved_base}/app/inbox" if app_enabled else None,
+                "blueprint_view_url": (
+                    f"{resolved_base}/api/builder/blueprint-view" if builder_enabled else None
+                ),
+                "enabled_surfaces": surfaces,
+                "demo_actor_switch": bool(self.service.demo_actor_switch),
+                "demo_actors": demo_actors,
+            }
+
+    def _tool_get_overlay_state(self) -> dict[str, Any]:
+        state = self.service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "allow_live_edit": bool(self.service.allow_live_builder_edit),
+            **state,
+        }
+
+    def _serialize_demo_actors_unlocked(self) -> list[dict[str, Any]]:
+        display = self.service._merged_display()
+        role_labels = display.get("roles") or {}
+        items: list[dict[str, Any]] = []
+        for aid in self.service._demo_order:
+            prof = self.service._demo_profiles.get(aid)
+            if prof is None:
+                continue
+            resolved = prof.to_actor(self.service.org_directory)
+            items.append(
+                {
+                    "actor_id": resolved.actor_id,
+                    "display_name": prof.display_name or resolved.display_name or resolved.actor_id,
+                    "role": resolved.role,
+                    "role_label": str(role_labels.get(resolved.role) or resolved.role),
+                    "title": prof.title or prof.display_name or str(role_labels.get(resolved.role) or resolved.role),
+                    "unit_name": prof.unit_name,
+                    "clearance_tags": sorted(resolved.clearance_tags),
+                }
+            )
+        return items
+
+    def _active_model_dir_unlocked(self) -> Path | None:
+        if self.ontologies_root is None or self.service.builder_workspace.mode != "greenfield":
+            return None
+        mid = str(self.service.builder_workspace.model_id or "").strip()
+        if not mid or not _MODEL_ID_RE.match(mid):
+            return None
+        return self.ontologies_root / mid
+
+    @staticmethod
+    def _unlink_sqlite_files(db_file: Path) -> None:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            cand = db_file.parent / f"{db_file.name}{suffix}"
+            if cand.is_symlink() or cand.exists():
+                try:
+                    cand.unlink()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _ensure_legacy_runtime_link(mdir: Path, main_db: Path) -> None:
+        leg_db = mdir / "runtime.db"
+        if not main_db.exists():
+            return
+        if leg_db.is_symlink():
+            return
+        if not leg_db.exists():
+            try:
+                leg_db.symlink_to(Path("instances") / "main.db")
+            except OSError:
+                shutil.copy2(main_db, leg_db)
+
+    @staticmethod
+    def _backup_sqlite_file(src_conn_or_path: sqlite3.Connection | Path, dst_path: Path) -> None:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        BuilderMCPServer._unlink_sqlite_files(dst_path)
+        dst_conn = sqlite3.connect(str(dst_path))
+        try:
+            if isinstance(src_conn_or_path, sqlite3.Connection):
+                src_conn_or_path.backup(dst_conn)
+            else:
+                src_conn = sqlite3.connect(str(src_conn_or_path))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    src_conn.close()
+        finally:
+            dst_conn.close()
+
+    def _ensure_instances_layout_unlocked(
+        self,
+        mdir: Path,
+        *,
+        current_fp: str = "",
+    ) -> dict[str, Any]:
+        inst_dir = mdir / "instances"
+        inst_dir.mkdir(parents=True, exist_ok=True)
+        main_db = inst_dir / "main.db"
+        leg_db = mdir / "runtime.db"
+        now_ts = round(time.time(), 3)
+
+        if not main_db.exists() and leg_db.exists() and not leg_db.is_symlink():
+            self._backup_sqlite_file(leg_db, main_db)
+            self._unlink_sqlite_files(leg_db)
+            self._ensure_legacy_runtime_link(mdir, main_db)
+        else:
+            self._ensure_legacy_runtime_link(mdir, main_db)
+
+        reg_file = inst_dir / "registry.json"
+        reg: dict[str, Any] = {}
+        dirty = False
+        if reg_file.is_file():
+            try:
+                loaded_reg = json.loads(reg_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_reg, Mapping):
+                    reg = dict(loaded_reg)
+            except Exception:
+                reg = {}
+        if not reg:
+            reg = {
+                "version": 1,
+                "active_instance_id": "main",
+                "instances": [],
+            }
+            dirty = True
+
+        raw_list = reg.get("instances")
+        inst_list: list[dict[str, Any]] = (
+            [dict(x) for x in raw_list if isinstance(x, Mapping) and x.get("instance_id")]
+            if isinstance(raw_list, list)
+            else []
+        )
+        has_main = any(str(x.get("instance_id")) == "main" for x in inst_list)
+        if not has_main:
+            inst_list.insert(
+                0,
+                {
+                    "instance_id": "main",
+                    "title_zh": "默认主业务账本",
+                    "kind": "business",
+                    "aligned_fingerprint": current_fp,
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                },
+            )
+            dirty = True
+        elif current_fp:
+            for item in inst_list:
+                if item.get("instance_id") == "main" and not item.get("aligned_fingerprint"):
+                    item["aligned_fingerprint"] = current_fp
+                    dirty = True
+
+        reg["version"] = 1
+        reg["instances"] = inst_list
+        if not str(reg.get("active_instance_id") or "").strip():
+            reg["active_instance_id"] = "main"
+            dirty = True
+
+        if dirty or not reg_file.is_file():
+            reg_file.write_text(
+                json.dumps(reg, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        return reg
+
+    @staticmethod
+    def _save_instances_registry_unlocked(mdir: Path, reg: Mapping[str, Any]) -> None:
+        inst_dir = mdir / "instances"
+        inst_dir.mkdir(parents=True, exist_ok=True)
+        (inst_dir / "registry.json").write_text(
+            json.dumps(dict(reg), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def _count_domain_objects_for_instance_unlocked(
+        self,
+        iid: str,
+        *,
+        db_file: Path | None = None,
+    ) -> int:
+        if iid == self._active_instance_id and self.service.runtime.is_open:
+            total = self.service.runtime.count_objects()
+            wi_cnt = (
+                self.service.runtime.count_objects("WorkItem")
+                if "WorkItem" in self.service.runtime.spec.object_types
+                else 0
+            )
+            return max(0, total - wi_cnt)
+        if db_file is not None and db_file.is_file():
+            try:
+                conn = sqlite3.connect(str(db_file))
+                try:
+                    has_tbl = conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ontology_objects'"
+                    ).fetchone()
+                    if not has_tbl or not has_tbl[0]:
+                        return 0
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM ontology_objects WHERE object_type != 'WorkItem'"
+                    ).fetchone()
+                    return int(row[0]) if row else 0
+                finally:
+                    conn.close()
+            except Exception:
+                return 0
+        mem_rec = self._memory_instances.get(iid)
+        if mem_rec is not None and mem_rec.get("runtime") is not None:
+            rt_m: OntologyRuntime = mem_rec["runtime"]
+            if rt_m.is_open:
+                total = rt_m.count_objects()
+                wi_cnt = rt_m.count_objects("WorkItem") if "WorkItem" in rt_m.spec.object_types else 0
+                return max(0, total - wi_cnt)
+        return 0
+
+    def _get_instances_state_unlocked(
+        self,
+        *,
+        current_fp: str = "",
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        mdir = self._active_model_dir_unlocked()
+        if mdir is not None and mdir.is_dir():
+            reg = self._ensure_instances_layout_unlocked(mdir, current_fp=current_fp)
+            inst_dir = mdir / "instances"
+            out_list: list[dict[str, Any]] = []
+            for item in reg.get("instances") or ():
+                iid = str(item.get("instance_id") or "")
+                if not iid:
+                    continue
+                cnt = self._count_domain_objects_for_instance_unlocked(
+                    iid, db_file=inst_dir / f"{iid}.db"
+                )
+                out_list.append(
+                    {
+                        "instance_id": iid,
+                        "title_zh": str(item.get("title_zh") or iid),
+                        "kind": str(item.get("kind") or ("scratch" if iid == "scratch" else "business")),
+                        "aligned_fingerprint": str(item.get("aligned_fingerprint") or current_fp),
+                        "is_active": iid == self._active_instance_id,
+                        "object_count": cnt,
+                    }
+                )
+            active_entry = next(
+                (x for x in out_list if x["instance_id"] == self._active_instance_id),
+                out_list[0]
+                if out_list
+                else {
+                    "instance_id": "main",
+                    "title_zh": "默认主业务账本",
+                    "kind": "business",
+                    "aligned_fingerprint": current_fp,
+                    "is_active": True,
+                    "object_count": 0,
+                },
+            )
+            active_summary = {
+                k: v for k, v in active_entry.items() if k != "is_active"
+            }
+            return active_summary, out_list
+
+        if "main" not in self._memory_instances:
+            self._memory_instances["main"] = {
+                "instance_id": "main",
+                "title_zh": "默认主业务账本",
+                "kind": "business",
+                "aligned_fingerprint": current_fp,
+                "runtime": self.service.runtime,
+            }
+        out_mem: list[dict[str, Any]] = []
+        for iid, item in self._memory_instances.items():
+            cnt = self._count_domain_objects_for_instance_unlocked(iid)
+            out_mem.append(
+                {
+                    "instance_id": iid,
+                    "title_zh": str(item.get("title_zh") or iid),
+                    "kind": str(item.get("kind") or ("scratch" if iid == "scratch" else "business")),
+                    "aligned_fingerprint": str(item.get("aligned_fingerprint") or current_fp),
+                    "is_active": iid == self._active_instance_id,
+                    "object_count": cnt,
+                }
+            )
+        active_mem = next((x for x in out_mem if x["instance_id"] == self._active_instance_id), out_mem[0])
+        return {k: v for k, v in active_mem.items() if k != "is_active"}, out_mem
+
+    @staticmethod
+    def _sync_runtime_m0_baseline_unlocked(rt: OntologyRuntime | None) -> bool:
+        if rt is None or not rt.is_open:
+            return True
+        rt._store.ensure_spec_storage(rt.spec)
+        rt._sync_registry()
+        all_aligned = True
+        for ot_name, cls in rt.spec.object_types.items():
+            if ot_name == "WorkItem":
+                continue
+            loaded_rows = rt.load_all(ot_name)
+            if not loaded_rows:
+                continue
+            trans_map = dict(getattr(cls, "__transitions__", None) or {})
+            status_field = str(getattr(cls, "__status_field__", None) or "status") if trans_map else None
+            with rt._write_gate() as conn:
+                for loaded in loaded_rows:
+                    merged_props = dict(loaded.data)
+                    for fname, finfo in cls.model_fields.items():
+                        if fname not in merged_props and not finfo.is_required():
+                            if finfo.default_factory is not None:
+                                merged_props[fname] = finfo.default_factory()
+                            else:
+                                merged_props[fname] = copy.deepcopy(finfo.default)
+                    try:
+                        obj = cls.model_validate(merged_props)
+                    except ValidationError:
+                        all_aligned = False
+                        continue
+                    if status_field is not None:
+                        st_val = str(getattr(obj, status_field, "") or "")
+                        if st_val not in trans_map:
+                            all_aligned = False
+                    new_props = obj.to_properties()
+                    new_tags = obj.security_tags()
+                    new_title = obj.title_value()
+                    if (
+                        new_props != loaded.data
+                        or list(new_tags) != list(loaded.security_tags)
+                        or new_title != loaded.title
+                    ):
+                        chash = hashlib.sha256(
+                            json.dumps(
+                                new_props,
+                                ensure_ascii=False,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).hexdigest()
+                        rt._store.update_object_occ(
+                            conn,
+                            object_type=ot_name,
+                            object_id=loaded.object_id,
+                            expected_version=loaded.version,
+                            title=new_title,
+                            properties=new_props,
+                            security_tags=new_tags,
+                            content_hash=chash,
+                            updated_at=rt._utcnow(),
+                        )
+                    rt._sync_overlay(conn, ot_name, loaded.object_id, new_props)
+                    rt._sync_object_property_links(conn, cls, loaded.object_id, new_props)
+        return all_aligned
+
+    def _mark_active_instance_aligned_unlocked(self, bp_fp: str) -> None:
+        if not bp_fp:
+            return
+        mdir = self._active_model_dir_unlocked()
+        if mdir is not None and mdir.is_dir():
+            reg = self._ensure_instances_layout_unlocked(mdir, current_fp=bp_fp)
+            changed = False
+            now_ts = round(time.time(), 3)
+            for item in reg.get("instances") or ():
+                if str(item.get("instance_id")) == self._active_instance_id:
+                    if item.get("aligned_fingerprint") != bp_fp:
+                        item["aligned_fingerprint"] = bp_fp
+                        item["updated_at"] = now_ts
+                        changed = True
+            if changed:
+                self._save_instances_registry_unlocked(mdir, reg)
+        elif self._active_instance_id in self._memory_instances:
+            self._memory_instances[self._active_instance_id]["aligned_fingerprint"] = bp_fp
+
+    def _persist_active_model_unlocked(self) -> Path | None:
+        if self.ontologies_root is None or self.service.builder_workspace.mode != "greenfield":
+            return None
+        mid = str(self.service.builder_workspace.model_id or "").strip()
+        if not mid or not _MODEL_ID_RE.match(mid):
+            return None
+        mdir = self.ontologies_root / mid
+        mdir.mkdir(parents=True, exist_ok=True)
+        now_ts = round(time.time(), 3)
+        manifest_file = mdir / "manifest.json"
+        created_ts = now_ts
+        if manifest_file.is_file():
+            try:
+                old_m = json.loads(manifest_file.read_text(encoding="utf-8"))
+                if isinstance(old_m, Mapping) and isinstance(old_m.get("created_at"), (int, float)):
+                    created_ts = float(old_m["created_at"])
+            except Exception:
+                pass
+        spec_now = self.service.runtime.spec
+        dom_ot_cnt = sum(1 for k in spec_now.object_types if k != "WorkItem")
+        dom_act_cnt = sum(
+            1
+            for a in spec_now.actions.values()
+            if "WorkItem" not in (a.touched_object_types or ())
+        )
+        title_zh = (
+            str(self.service.builder_workspace.title_zh or "").strip()
+            or str(self.service.app_title or "").strip()
+            or mid
+        )
+        inc_wi = bool(self.service.builder_workspace.include_work_item_primitives)
+        reg = self._ensure_instances_layout_unlocked(mdir)
+        if reg.get("active_instance_id") != self._active_instance_id:
+            reg["active_instance_id"] = self._active_instance_id
+            self._save_instances_registry_unlocked(mdir, reg)
+        manifest = {
+            "version": 1,
+            "model_id": mid,
+            "title_zh": title_zh,
+            "starter": "blank_with_workcard" if inc_wi else "blank",
+            "include_work_item_primitives": inc_wi,
+            "active_instance_id": self._active_instance_id,
+            "object_type_count": dom_ot_cnt,
+            "action_count": dom_act_cnt,
+            "role_count": len(spec_now.roles),
+            "op_count": len(self.service.builder_workspace.list_ops()),
+            "created_at": created_ts,
+            "updated_at": now_ts,
+        }
+        manifest_file.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (mdir / "ops_journal.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "model_id": mid,
+                    "raw_ops": self.service.builder_workspace.list_raw_ops(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (mdir / "actors.json").write_text(
+            json.dumps(
+                {"actors": self._serialize_demo_actors_unlocked()},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        try:
+            py_code = self.service.builder_workspace.export_python_code()
+            (mdir / "ontology.py").write_text(py_code, encoding="utf-8")
+            (mdir / "generated_ontology.py").write_text(py_code, encoding="utf-8")
+        except Exception:
+            pass
+        (mdir / "feedback.jsonl").touch(exist_ok=True)
+        (self.ontologies_root / ".active_state.json").write_text(
+            json.dumps({"last_model_id": mid, "updated_at": now_ts}, ensure_ascii=False, indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+        return mdir
+
+    def _mount_persisted_model_dir(self, model_id: str) -> dict[str, Any]:
+        if self.ontologies_root is None:
+            raise InvariantError(
+                "multi-directory ontology storage is not configured on this server",
+                code="INVALID_PARAMETER",
+            )
+        clean_mid = re.sub(r"[^a-z0-9_]+", "_", str(model_id or "").strip().lower()).strip("_")
+        if not clean_mid or not _MODEL_ID_RE.match(clean_mid):
+            raise InvariantError(f"invalid model_id {model_id!r}", code="INVALID_PARAMETER")
+        mdir = self.ontologies_root / clean_mid
+        manifest_file = mdir / "manifest.json"
+        if not manifest_file.is_file():
+            raise ObjectNotFoundError(f"ontology directory {clean_mid!r} not found")
+
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        title_zh = str(manifest.get("title_zh") or clean_mid).strip()
+        include_wi = bool(manifest.get("include_work_item_primitives", True))
+        raw_ops: list[dict[str, Any]] = []
+        journal_file = mdir / "ops_journal.json"
+        if journal_file.is_file():
+            jdata = json.loads(journal_file.read_text(encoding="utf-8"))
+            if isinstance(jdata, Mapping) and isinstance(jdata.get("raw_ops"), list):
+                raw_ops = list(jdata["raw_ops"])
+
+        saved_actors: list[dict[str, Any]] = []
+        actors_file = mdir / "actors.json"
+        if actors_file.is_file():
+            adata = json.loads(actors_file.read_text(encoding="utf-8"))
+            if isinstance(adata, Mapping) and isinstance(adata.get("actors"), list):
+                saved_actors = list(adata["actors"])
+
+        self.service.stop_worker_autopilot()
+        with self._lock:
+            for rec in list(self._sandboxes.values()):
+                try:
+                    rec.fork_runtime.close()
+                except Exception:
+                    pass
+            self._sandboxes.clear()
+
+            with self.service._lock:
+                for sbx in list(self.service._sandboxes.values()):
+                    try:
+                        sbx.fork_runtime.close()
+                    except Exception:
+                        pass
+                self.service._sandboxes.clear()
+                self.service._static_check_cache.clear()
+                self.service._preview_cache.clear()
+
+                old_rt = self.service.runtime
+                if old_rt is not None and old_rt.is_open:
+                    old_db_raw = str(getattr(old_rt, "db_path", "") or "")
+                    if old_db_raw and old_db_raw != ":memory:":
+                        try:
+                            if Path(old_db_raw).resolve().is_relative_to(mdir.resolve()):
+                                old_rt.close()
+                        except Exception:
+                            pass
+
+                reg = self._ensure_instances_layout_unlocked(mdir)
+                inst_dir = mdir / "instances"
+                req_iid = str(
+                    manifest.get("active_instance_id")
+                    or reg.get("active_instance_id")
+                    or "main"
+                ).strip().lower()
+                if req_iid != "main" and not (inst_dir / f"{req_iid}.db").is_file():
+                    req_iid = "main"
+                self._active_instance_id = req_iid
+                db_file = inst_dir / f"{req_iid}.db"
+
+                base_spec = OntologySpec()
+                base_spec.role("admin", "系统管理员")
+                base_spec.update_display(
+                    {
+                        "ontologies": {clean_mid: title_zh},
+                        "roles": {"admin": "系统管理员"},
+                    }
+                )
+                new_rt = OntologyRuntime(base_spec, db_path=str(db_file))
+                if req_iid == "main":
+                    self._ensure_legacy_runtime_link(mdir, db_file)
+                self.service.runtime = new_rt
+                self.service.gradient_ledger = GradientLedger(path=mdir / "feedback.jsonl")
+                self.service.org_directory = None
+                self.service.demo_actor_switch = True
+                self.service.app_title = title_zh
+                self.service.pack_hint = ""
+                self.service.card_renderer = None
+                self.service.quick_prompts = []
+                self.service.sandbox_presets = []
+                self.service.quick_orders = []
+
+                profiles: dict[str, DemoActorProfile] = {}
+                order: list[str] = []
+                for item in saved_actors:
+                    if not isinstance(item, Mapping):
+                        continue
+                    aid = str(item.get("actor_id") or "").strip()
+                    rname = str(item.get("role") or "").strip()
+                    if not aid or not rname:
+                        continue
+                    ctags = tuple(
+                        str(t).strip()
+                        for t in (item.get("clearance_tags") or ("*",))
+                        if str(t).strip()
+                    ) or ("*",)
+                    profiles[aid] = DemoActorProfile(
+                        actor_id=aid,
+                        display_name=str(item.get("display_name") or aid),
+                        role=rname,
+                        unit_name=str(item.get("unit_name") or ""),
+                        title=str(item.get("title") or item.get("display_name") or aid),
+                        clearance_tags=ctags,
+                    )
+                    order.append(aid)
+                if "act-admin" not in profiles:
+                    profiles["act-admin"] = DemoActorProfile(
+                        actor_id="act-admin",
+                        display_name="系统管理员",
+                        role="admin",
+                        title="系统管理员",
+                        clearance_tags=("*",),
+                    )
+                    order.insert(0, "act-admin")
+
+                self.service._demo_profiles = profiles
+                self.service._demo_order = order
+                self.service.default_actor = profiles[order[0]].to_actor(None)
+
+                self.service.builder_workspace.reconfigure_base(
+                    base_spec,
+                    runtime=new_rt,
+                    mode="greenfield",
+                    include_work_item_primitives=include_wi,
+                    model_id=clean_mid,
+                    title_zh=title_zh,
+                    initial_raw_ops=raw_ops,
+                )
+                self._sync_runtime_m0_baseline_unlocked(new_rt)
+                self.service.work_queue_binding = self.service._infer_work_queue_binding()
+                fp = self.service.get_blueprint(self.service.default_actor)["blueprint_fingerprint"]
+                self._ensure_instances_layout_unlocked(mdir, current_fp=fp)
+                self._persist_active_model_unlocked()
+                spec_now = self.service.runtime.spec
+                dom_ots = [k for k in spec_now.object_types if k != "WorkItem"]
+                dom_acts = [
+                    k
+                    for k, a in spec_now.actions.items()
+                    if "WorkItem" not in (a.touched_object_types or ())
+                ]
+                try:
+                    if old_rt is not new_rt:
+                        old_rt.close()
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "model_id": clean_mid,
+            "title_zh": title_zh,
+            "model_dir": str(mdir),
+            "active_instance_id": self._active_instance_id,
+            "object_type_count": len(dom_ots),
+            "action_count": len(dom_acts),
+            "role_count": len(spec_now.roles),
+            "op_count": len(raw_ops),
+            "blueprint_fingerprint": fp,
+        }
+
+    def _auto_restore_last_model(self) -> None:
+        if self.ontologies_root is None or not self.ontologies_root.is_dir():
+            return
+        target_mid = ""
+        active_file = self.ontologies_root / ".active_state.json"
+        if active_file.is_file():
+            try:
+                st = json.loads(active_file.read_text(encoding="utf-8"))
+                cand = str(st.get("last_model_id") or "").strip()
+                if cand and (self.ontologies_root / cand / "manifest.json").is_file():
+                    target_mid = cand
+            except Exception:
+                pass
+        if not target_mid:
+            candidates: list[tuple[float, str]] = []
+            for sub in self.ontologies_root.iterdir():
+                mf = sub / "manifest.json"
+                if sub.is_dir() and mf.is_file():
+                    try:
+                        mdata = json.loads(mf.read_text(encoding="utf-8"))
+                        ts = float(mdata.get("updated_at") or 0.0)
+                        candidates.append((ts, sub.name))
+                    except Exception:
+                        continue
+            if candidates:
+                candidates.sort(reverse=True)
+                target_mid = candidates[0][1]
+        if target_mid:
+            try:
+                self._mount_persisted_model_dir(target_mid)
+            except Exception:
+                pass
+
+    def _tool_list_ontologies(self) -> dict[str, Any]:
+        ws_state = self.service.builder_workspace.get_state()
+        active_mid = str(ws_state.get("model_id") or "").strip()
+        active_title = str(ws_state.get("title_zh") or self.service.app_title or "").strip()
+        items: list[dict[str, Any]] = []
+        if self.ontologies_root is not None and self.ontologies_root.is_dir():
+            for sub in sorted(self.ontologies_root.iterdir()):
+                mf = sub / "manifest.json"
+                if not sub.is_dir() or not mf.is_file():
+                    continue
+                try:
+                    mdata = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                mid = str(mdata.get("model_id") or sub.name)
+                items.append(
+                    {
+                        "model_id": mid,
+                        "title_zh": str(mdata.get("title_zh") or mid),
+                        "model_dir": str(sub),
+                        "object_type_count": int(mdata.get("object_type_count") or 0),
+                        "action_count": int(mdata.get("action_count") or 0),
+                        "role_count": int(mdata.get("role_count") or 0),
+                        "op_count": int(mdata.get("op_count") or 0),
+                        "updated_at": float(mdata.get("updated_at") or 0.0),
+                        "is_active": mid == active_mid,
+                    }
+                )
+            items.sort(key=lambda x: (not x["is_active"], -x["updated_at"], x["model_id"]))
+        elif active_mid:
+            spec_now = self.service.runtime.spec
+            items.append(
+                {
+                    "model_id": active_mid,
+                    "title_zh": active_title or active_mid,
+                    "model_dir": None,
+                    "object_type_count": sum(1 for k in spec_now.object_types if k != "WorkItem"),
+                    "action_count": sum(
+                        1
+                        for a in spec_now.actions.values()
+                        if "WorkItem" not in (a.touched_object_types or ())
+                    ),
+                    "role_count": len(spec_now.roles),
+                    "op_count": int(ws_state.get("op_count") or 0),
+                    "updated_at": 0.0,
+                    "is_active": True,
+                }
+            )
+        return {
+            "ok": True,
+            "ontologies_root": str(self.ontologies_root) if self.ontologies_root is not None else None,
+            "active_model_id": active_mid or None,
+            "active_title_zh": active_title or None,
+            "count": len(items),
+            "ontologies": items,
+        }
+
+    def _tool_switch_ontology(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        target_mid = str(args.get("model_id") or "").strip()
+        if not target_mid:
+            raise InvariantError("builder_switch_ontology requires non-empty 'model_id'", code="INVALID_PARAMETER")
+        return self._mount_persisted_model_dir(target_mid)
+
+    def _tool_create_ontology(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        del actor
+        if args.get("confirm", True) is not True:
+            raise InvariantError(
+                "builder_create_ontology aborted because confirm=false was passed",
+                code="CONFIRM_REQUIRED",
+            )
+        raw_mid = str(args.get("model_id") or "").strip().lower()
+        clean_mid = re.sub(r"[^a-z0-9_]+", "_", raw_mid).strip("_")
+        if not clean_mid or not _MODEL_ID_RE.match(clean_mid):
+            raise InvariantError(
+                f"invalid model_id {args.get('model_id')!r}; expected ASCII snake_case identifier",
+                code="INVALID_PARAMETER",
+            )
+        title_zh = str(args.get("title_zh") or "").strip()
+        if not title_zh:
+            raise InvariantError("title_zh must not be empty", code="INVALID_PARAMETER")
+        starter = str(args.get("starter") or "blank_with_workcard").strip()
+        if starter not in ("blank_with_workcard", "blank"):
+            raise InvariantError(
+                f"invalid starter {starter!r}; expected 'blank_with_workcard' or 'blank'",
+                code="INVALID_PARAMETER",
+            )
+        include_wi = starter == "blank_with_workcard"
+        overwrite_existing = args.get("overwrite_existing") is True
+        if self.ontologies_root is not None and not overwrite_existing:
+            cand_dir = self.ontologies_root / clean_mid
+            if (
+                (cand_dir / "manifest.json").is_file()
+                or (cand_dir / "instances" / "main.db").is_file()
+                or (cand_dir / "runtime.db").exists()
+            ):
+                raise InvariantError(
+                    f"model directory {clean_mid!r} already exists; evolve it in place or pass overwrite_existing=true",
+                    code="MODEL_ALREADY_EXISTS",
+                )
+
+        self.service.stop_worker_autopilot()
+        model_dir: Path | None = None
+        with self._lock:
+            for rec in list(self._sandboxes.values()):
+                try:
+                    rec.fork_runtime.close()
+                except Exception:
+                    pass
+            self._sandboxes.clear()
+
+            with self.service._lock:
+                for sbx in list(self.service._sandboxes.values()):
+                    try:
+                        sbx.fork_runtime.close()
+                    except Exception:
+                        pass
+                self.service._sandboxes.clear()
+                self.service._static_check_cache.clear()
+                self.service._preview_cache.clear()
+
+                base_spec = OntologySpec()
+                base_spec.role("admin", "系统管理员")
+                base_spec.update_display(
+                    {
+                        "ontologies": {clean_mid: title_zh},
+                        "roles": {"admin": "系统管理员"},
+                    }
+                )
+                old_rt = self.service.runtime
+                self._active_instance_id = "main"
+                if self.ontologies_root is not None:
+                    model_dir = self.ontologies_root / clean_mid
+                    model_dir.mkdir(parents=True, exist_ok=True)
+                    if old_rt is not None and old_rt.is_open:
+                        old_db_raw = str(getattr(old_rt, "db_path", "") or "")
+                        if old_db_raw and old_db_raw != ":memory:":
+                            try:
+                                if Path(old_db_raw).resolve().is_relative_to(model_dir.resolve()):
+                                    old_rt.close()
+                            except Exception:
+                                pass
+                    self._unlink_sqlite_files(model_dir / "runtime.db")
+                    inst_dir = model_dir / "instances"
+                    if inst_dir.exists():
+                        shutil.rmtree(inst_dir, ignore_errors=True)
+                    inst_dir.mkdir(parents=True, exist_ok=True)
+                    db_target = inst_dir / "main.db"
+                    fb_file = model_dir / "feedback.jsonl"
+                    fb_file.write_text("", encoding="utf-8")
+                    new_rt = OntologyRuntime(base_spec, db_path=str(db_target))
+                    self._ensure_legacy_runtime_link(model_dir, db_target)
+                    now_ts = round(time.time(), 3)
+                    self._save_instances_registry_unlocked(
+                        model_dir,
+                        {
+                            "version": 1,
+                            "active_instance_id": "main",
+                            "instances": [
+                                {
+                                    "instance_id": "main",
+                                    "title_zh": "默认主业务账本",
+                                    "kind": "business",
+                                    "aligned_fingerprint": "",
+                                    "created_at": now_ts,
+                                    "updated_at": now_ts,
+                                }
+                            ],
+                        },
+                    )
+                    self.service.gradient_ledger = GradientLedger(path=fb_file)
+                else:
+                    for inst in list(self._memory_instances.values()):
+                        rt_m = inst.get("runtime")
+                        if rt_m is not None and rt_m is not old_rt:
+                            try:
+                                rt_m.close()
+                            except Exception:
+                                pass
+                    new_rt = OntologyRuntime(base_spec, db_path=":memory:")
+                    self._memory_instances = {
+                        "main": {
+                            "instance_id": "main",
+                            "title_zh": "默认主业务账本",
+                            "kind": "business",
+                            "aligned_fingerprint": "",
+                            "runtime": new_rt,
+                        }
+                    }
+
+                self.service.runtime = new_rt
+                self.service.org_directory = None
+                self.service.demo_actor_switch = True
+                self.service.app_title = title_zh
+                self.service.pack_hint = ""
+                self.service.card_renderer = None
+                self.service.quick_prompts = []
+                self.service.sandbox_presets = []
+                self.service.quick_orders = []
+
+                admin_prof = DemoActorProfile(
+                    actor_id="act-admin",
+                    display_name="系统管理员",
+                    role="admin",
+                    title="系统管理员",
+                    clearance_tags=("*",),
+                )
+                admin_actor = admin_prof.to_actor(None)
+                self.service._demo_profiles = {"act-admin": admin_prof}
+                self.service._demo_order = ["act-admin"]
+                self.service.default_actor = admin_actor
+
+                self.service.builder_workspace.reconfigure_base(
+                    base_spec,
+                    runtime=new_rt,
+                    mode="greenfield",
+                    include_work_item_primitives=include_wi,
+                    model_id=clean_mid,
+                    title_zh=title_zh,
+                )
+                self.service.work_queue_binding = self.service._infer_work_queue_binding()
+                persisted_dir = self._persist_active_model_unlocked()
+                fp = self.service.get_blueprint(admin_actor)["blueprint_fingerprint"]
+                roles_now = list(self.service.runtime.spec.roles.keys())
+                ots_now = list(self.service.runtime.spec.object_types.keys())
+                try:
+                    if old_rt is not new_rt:
+                        old_rt.close()
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "mode": "greenfield",
+            "model_id": clean_mid,
+            "title_zh": title_zh,
+            "model_dir": str(persisted_dir) if persisted_dir is not None else None,
+            "starter": starter,
+            "include_work_item_primitives": include_wi,
+            "roles": roles_now,
+            "object_types": ots_now,
+            "default_actor_id": "act-admin",
+            "blueprint_fingerprint": fp,
+        }
+
+    def _tool_manage_actors(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        op = str(args.get("op") or "").strip().lower()
+        if op not in ("list", "add", "remove"):
+            raise InvariantError(
+                f"invalid builder_manage_actors op {op!r}; expected 'list', 'add', or 'remove'",
+                code="INVALID_PARAMETER",
+            )
+        with self.service._lock:
+            if op == "list":
+                actors = self._serialize_demo_actors_unlocked()
+                return {
+                    "ok": True,
+                    "demo_actor_switch": bool(self.service.demo_actor_switch),
+                    "actor_count": len(actors),
+                    "actors": actors,
+                }
+
+            if op == "add":
+                batch_items = args.get("actors")
+                items_to_add = (
+                    list(batch_items)
+                    if isinstance(batch_items, list) and len(batch_items) > 0
+                    else [args]
+                )
+                added_ids: list[str] = []
+                for item in items_to_add:
+                    if not isinstance(item, Mapping):
+                        raise InvariantError("each actor entry must be an object", code="INVALID_PARAMETER")
+                    aid = str(item.get("actor_id") or "").strip()
+                    if not aid or not _ACTOR_ID_RE.match(aid):
+                        raise InvariantError(
+                            f"invalid actor_id {item.get('actor_id')!r}",
+                            code="INVALID_PARAMETER",
+                        )
+                    dname = str(item.get("display_name") or "").strip()
+                    if not dname:
+                        raise InvariantError("display_name must not be empty", code="INVALID_PARAMETER")
+                    rname = str(item.get("role") or "").strip()
+                    if not rname or rname not in self.service.runtime.spec.roles:
+                        raise InvariantError(
+                            f"role {rname!r} is not declared in current ontology",
+                            code="UNKNOWN_ROLE",
+                        )
+                    raw_tags = item.get("clearance_tags")
+                    if raw_tags is None:
+                        clean_tags: tuple[str, ...] = ("*",)
+                    elif isinstance(raw_tags, list):
+                        clean_tags = tuple(
+                            dict.fromkeys(str(t).strip() for t in raw_tags if str(t).strip())
+                        )
+                    else:
+                        raise InvariantError("clearance_tags must be a list of strings", code="INVALID_PARAMETER")
+                    title = str(item.get("title") or "").strip() or dname
+                    uname = str(item.get("unit_name") or "").strip()
+                    prof = DemoActorProfile(
+                        actor_id=aid,
+                        display_name=dname,
+                        role=rname,
+                        unit_name=uname,
+                        title=title,
+                        clearance_tags=clean_tags,
+                    )
+                    self.service._demo_profiles[aid] = prof
+                    if aid not in self.service._demo_order:
+                        self.service._demo_order.append(aid)
+                    added_ids.append(aid)
+                self.service.demo_actor_switch = True
+                self._persist_active_model_unlocked()
+                actors = self._serialize_demo_actors_unlocked()
+                added_list = [x for x in actors if x["actor_id"] in added_ids]
+                return {
+                    "ok": True,
+                    "added": added_list[0] if len(added_ids) == 1 and added_list else {"actor_id": added_ids[0]},
+                    "added_actors": added_list,
+                    "actor_count": len(actors),
+                    "actors": actors,
+                }
+
+            aid = str(args.get("actor_id") or "").strip()
+            if not aid:
+                raise InvariantError("remove requires non-empty actor_id", code="INVALID_PARAMETER")
+            target_prof = self.service._demo_profiles.get(aid)
+            if target_prof is None:
+                raise ObjectNotFoundError(f"demo actor {aid!r} not found")
+            if target_prof.role in self.service.admin_roles:
+                remaining_admins = [
+                    k
+                    for k, p in self.service._demo_profiles.items()
+                    if k != aid and p.role in self.service.admin_roles
+                ]
+                if not remaining_admins:
+                    raise InvariantError(
+                        "cannot remove the last remaining admin actor",
+                        code="INVALID_PARAMETER",
+                    )
+            self.service._demo_profiles.pop(aid, None)
+            self.service._demo_order = [k for k in self.service._demo_order if k != aid]
+            if self.service.default_actor.actor_id == aid and self.service._demo_order:
+                first_prof = self.service._demo_profiles[self.service._demo_order[0]]
+                self.service.default_actor = first_prof.to_actor(self.service.org_directory)
+            self._persist_active_model_unlocked()
+            actors = self._serialize_demo_actors_unlocked()
+            return {
+                "ok": True,
+                "removed_actor_id": aid,
+                "actor_count": len(actors),
+                "actors": actors,
+            }
+
+    def _tool_seed_sample(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        del actor
+        if self.service.builder_workspace.mode != "greenfield":
+            raise InvariantError(
+                "builder_seed_sample is only permitted when BuilderWorkspace is in greenfield mode",
+                code="GREENFIELD_ONLY_OPERATION",
+            )
+        ot_name = str(args.get("object_type") or "").strip()
+        raw_records = args.get("records")
+        if not ot_name:
+            raise InvariantError("object_type is required", code="INVALID_PARAMETER")
+        if not isinstance(raw_records, list) or len(raw_records) == 0 or len(raw_records) > 50:
+            raise InvariantError(
+                "records must be a non-empty list of at most 50 objects",
+                code="INVALID_PARAMETER",
+            )
+
+        with self.service._lock:
+            cls = self.service.runtime.spec.object_types.get(ot_name)
+            if cls is None:
+                raise InvariantError(f"unknown object_type {ot_name!r}", code="UNKNOWN_OBJECT_TYPE")
+            non_neg_set = frozenset(getattr(cls, "__non_negative_fields__", ()) or ())
+            trans_map = dict(getattr(cls, "__transitions__", None) or {})
+            status_field = str(getattr(cls, "__status_field__", None) or "status") if trans_map else None
+
+            validated_objs: list[Any] = []
+            batch_pks: set[str] = set()
+            for idx, rec in enumerate(raw_records, start=1):
+                if not isinstance(rec, Mapping):
+                    raise InvariantError(f"record #{idx} must be an object", code="INVALID_PARAMETER")
+                rec_dict = dict(rec)
+                for fn in non_neg_set:
+                    val = rec_dict.get(fn)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 0:
+                        raise InvariantError(
+                            f"{ot_name}.{fn}={val} cannot be negative",
+                            code="NON_NEGATIVE_VIOLATION",
+                        )
+                obj = cls.model_validate(rec_dict)
+                oid = obj.primary_key_value()
+                if oid in batch_pks:
+                    raise InvariantError(
+                        f"duplicate primary key {oid!r} in seed batch",
+                        code="DUPLICATE_OBJECT_ID",
+                    )
+                if status_field is not None:
+                    st_val = str(getattr(obj, status_field, "") or "")
+                    if st_val not in trans_map:
+                        raise InvariantError(
+                            f"invalid status {st_val!r} on {ot_name}; expected one of {list(trans_map)!r}",
+                            code="INVALID_STATUS_TRANSITION",
+                        )
+                batch_pks.add(oid)
+                validated_objs.append(obj)
+
+            link_fields: list[tuple[str, str, bool]] = []
+            for fname, finfo in cls.model_fields.items():
+                op_meta = extract_object_property_meta(finfo)
+                if op_meta is not None:
+                    link_fields.append((fname, op_meta[0], op_meta[1]))
+
+            if link_fields:
+                for obj in validated_objs:
+                    for fname, target_ot, is_mult in link_fields:
+                        raw_ref = getattr(obj, fname, None)
+                        if is_mult and isinstance(raw_ref, (list, tuple)):
+                            tids = [str(x).strip() for x in raw_ref if str(x).strip()]
+                        else:
+                            sref = str(raw_ref or "").strip()
+                            tids = [sref] if sref else []
+                        for tid in tids:
+                            in_batch = target_ot == ot_name and tid in batch_pks
+                            if not in_batch and self.service.runtime.load_object(target_ot, tid) is None:
+                                raise ObjectNotFoundError(
+                                    f"linked {target_ot}:{tid} referenced by {ot_name}.{fname} does not exist"
+                                )
+
+            seeded_ids: list[str] = []
+            for obj in validated_objs:
+                self.service.runtime.put_object(obj)
+                seeded_ids.append(obj.primary_key_value())
+            self.service._preview_cache.clear()
+            self._persist_active_model_unlocked()
+            return {
+                "ok": True,
+                "object_type": ot_name,
+                "seeded_count": len(seeded_ids),
+                "seeded_ids": seeded_ids,
+            }
+
+    @staticmethod
+    def _clean_raw_op_payload(args: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, Mapping) or not str(args.get("op") or "").strip():
+            raise InvariantError("operation requires non-empty 'op'", code="INVALID_PARAMETER")
+        op_kind = str(args.get("op") or "").strip()
+        op_model = _APPLY_OP_MODELS.get(op_kind)
+        if op_model is not None:
+            own_keys = set(op_model.model_fields.keys())
+            return {
+                k: v
+                for k, v in args.items()
+                if not (v is None and k in _APPLY_OP_SCHEMA_KEYS and k not in own_keys)
+            }
+        return dict(args)
+
+    def _sync_role_actors_unlocked(self, applied_ops: Sequence[Mapping[str, Any]]) -> None:
+        for applied in applied_ops:
+            if applied.get("op") == "add_role" and applied.get("kind") == "internal":
+                rname = str(applied.get("name") or "").strip()
+                rlabel = str(applied.get("label_zh") or rname).strip()
+                has_role_actor = any(
+                    p.role == rname for p in self.service._demo_profiles.values()
+                )
+                if rname and not has_role_actor:
+                    base_aid = f"act-{rname.replace('_', '-')}"
+                    aid = base_aid
+                    seq = 2
+                    while aid in self.service._demo_profiles:
+                        aid = f"{base_aid}-{seq}"
+                        seq += 1
+                    prof = DemoActorProfile(
+                        actor_id=aid,
+                        display_name=f"{rlabel}示例账号",
+                        role=rname,
+                        title=rlabel,
+                        clearance_tags=("*",),
+                    )
+                    self.service._demo_profiles[aid] = prof
+                    self.service._demo_order.append(aid)
+        if self.service.work_queue_binding is None:
+            self.service.work_queue_binding = self.service._infer_work_queue_binding()
+
+    def _tool_apply_op(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, Mapping) or not str(args.get("op") or "").strip():
+            raise InvariantError("builder_apply_op requires non-empty 'op'", code="INVALID_PARAMETER")
+        cleaned_args = self._clean_raw_op_payload(args)
+        applied = self.service.builder_workspace.apply_op(cleaned_args)
+        fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+        with self.service._lock:
+            self._sync_role_actors_unlocked([applied])
+            if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
+                self._mark_active_instance_aligned_unlocked(fp)
+            self.service._preview_cache.clear()
+            self._persist_active_model_unlocked()
+        state = self.service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "applied": applied,
+            **state,
+            "blueprint_fingerprint": fp,
+        }
+
+    def _tool_apply_batch(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_ops = args.get("ops")
+        if not isinstance(raw_ops, list) or len(raw_ops) == 0:
+            raise InvariantError("builder_apply_batch requires a non-empty 'ops' list", code="INVALID_PARAMETER")
+        cleaned_ops = [self._clean_raw_op_payload(item) for item in raw_ops]
+        applied_list = self.service.builder_workspace.apply_batch(cleaned_ops)
+        fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+        with self.service._lock:
+            self._sync_role_actors_unlocked(applied_list)
+            if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
+                self._mark_active_instance_aligned_unlocked(fp)
+            self.service._preview_cache.clear()
+            self._persist_active_model_unlocked()
+            spec_now = self.service.runtime.spec
+            dom_ot_cnt = sum(1 for k in spec_now.object_types if k != "WorkItem")
+            dom_act_cnt = sum(
+                1
+                for a in spec_now.actions.values()
+                if "WorkItem" not in (a.touched_object_types or ())
+            )
+            role_cnt = len(spec_now.roles)
+        state = self.service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "applied_count": len(applied_list),
+            "applied_summaries": [str(op.get("summary") or op.get("op") or "") for op in applied_list],
+            "applied": applied_list,
+            "object_type_count": dom_ot_cnt,
+            "action_count": dom_act_cnt,
+            "role_count": role_cnt,
+            "model_id": state.get("model_id"),
+            "title_zh": state.get("title_zh"),
+            "op_count": state.get("op_count"),
+            "can_undo": state.get("can_undo"),
+            "blueprint_fingerprint": fp,
+        }
+
+    def _tool_undo(self, actor: Actor) -> dict[str, Any]:
+        undone = self.service.builder_workspace.undo()
+        fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+        with self.service._lock:
+            if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
+                self._mark_active_instance_aligned_unlocked(fp)
+            self.service._preview_cache.clear()
+            self._persist_active_model_unlocked()
+        state = self.service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "undone": undone,
+            **state,
+            "blueprint_fingerprint": fp,
+        }
+
+    def _tool_reset(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        if args.get("confirm") is not True:
+            raise InvariantError(
+                "builder_reset requires confirm=true to clear all live overlay ops",
+                code="CONFIRM_REQUIRED",
+            )
+        cleared = self.service.builder_workspace.reset()
+        fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+        with self.service._lock:
+            if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
+                self._mark_active_instance_aligned_unlocked(fp)
+            self.service._preview_cache.clear()
+            self._persist_active_model_unlocked()
+        state = self.service.builder_workspace.get_state()
+        return {
+            "ok": True,
+            "cleared_count": len(cleared),
+            **state,
+            "blueprint_fingerprint": fp,
+        }
+
+    def _clear_all_sandboxes_unlocked(self) -> None:
+        for rec in list(self._sandboxes.values()):
+            try:
+                rec.fork_runtime.close()
+            except Exception:
+                pass
+        self._sandboxes.clear()
+        for sbx in list(self.service._sandboxes.values()):
+            try:
+                sbx.fork_runtime.close()
+            except Exception:
+                pass
+        self.service._sandboxes.clear()
+        self.service._preview_cache.clear()
+
+    def _tool_manage_instances(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, Mapping):
+            raise InvariantError("arguments must be a JSON object", code="INVALID_PARAMETER")
+        op = str(args.get("op") or "list").strip().lower()
+        if op not in ("list", "create", "switch", "clone", "reset_scratch", "remove"):
+            raise InvariantError(
+                f"invalid builder_manage_instances op {op!r}; expected list|create|switch|clone|reset_scratch|remove",
+                code="INVALID_PARAMETER",
+            )
+        if op != "list" and not self.service.allow_live_builder_edit:
+            raise InvariantError(
+                "live builder instance management is disabled on this server",
+                code=BUILDER_LIVE_EDIT_DISABLED,
+            )
+
+        with self._lock, self.service._lock:
+            bp_fp = self.service.get_blueprint(self.service.default_actor)["blueprint_fingerprint"]
+            mdir = self._active_model_dir_unlocked()
+            now_ts = round(time.time(), 3)
+
+            if op == "list":
+                active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+                return {
+                    "ok": True,
+                    "op": "list",
+                    "active_instance_id": active_inst["instance_id"],
+                    "active_instance": active_inst,
+                    "instances": inst_list,
+                }
+
+            if mdir is not None and mdir.is_dir():
+                reg = self._ensure_instances_layout_unlocked(mdir, current_fp=bp_fp)
+                inst_dir = mdir / "instances"
+                entries: list[dict[str, Any]] = list(reg.get("instances") or [])
+
+                if op == "create":
+                    iid = str(args.get("instance_id") or "").strip().lower()
+                    if not iid or not _INSTANCE_ID_RE.match(iid):
+                        raise InvariantError(
+                            f"invalid instance_id {args.get('instance_id')!r}",
+                            code="INVALID_PARAMETER",
+                        )
+                    if any(str(x.get("instance_id")) == iid for x in entries):
+                        raise InvariantError(
+                            f"instance {iid!r} already exists",
+                            code="INVALID_PARAMETER",
+                        )
+                    kind = str(
+                        args.get("kind") or ("scratch" if iid == "scratch" else "business")
+                    ).strip()
+                    if kind not in ("business", "scratch"):
+                        raise InvariantError(f"invalid kind {kind!r}", code="INVALID_PARAMETER")
+                    title_zh = str(
+                        args.get("title_zh")
+                        or ("建模演练试验库" if kind == "scratch" else iid)
+                    ).strip()
+                    dst_db = inst_dir / f"{iid}.db"
+                    self._unlink_sqlite_files(dst_db)
+                    tmp_rt = OntologyRuntime(self.service.runtime.spec, db_path=str(dst_db))
+                    tmp_rt.close()
+                    entries.append(
+                        {
+                            "instance_id": iid,
+                            "title_zh": title_zh,
+                            "kind": kind,
+                            "aligned_fingerprint": bp_fp,
+                            "created_at": now_ts,
+                            "updated_at": now_ts,
+                        }
+                    )
+                    reg["instances"] = entries
+                    self._save_instances_registry_unlocked(mdir, reg)
+                    active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+                    return {
+                        "ok": True,
+                        "op": "create",
+                        "created_instance_id": iid,
+                        "active_instance_id": active_inst["instance_id"],
+                        "active_instance": active_inst,
+                        "instances": inst_list,
+                    }
+
+                if op == "clone":
+                    iid = str(args.get("instance_id") or "scratch").strip().lower()
+                    if not iid or not _INSTANCE_ID_RE.match(iid):
+                        raise InvariantError(
+                            f"invalid instance_id {args.get('instance_id')!r}",
+                            code="INVALID_PARAMETER",
+                        )
+                    if iid == "main":
+                        raise InvariantError(
+                            "cannot overwrite protected 'main' ledger via clone",
+                            code="INVALID_PARAMETER",
+                        )
+                    src_iid = str(args.get("source_instance_id") or "main").strip().lower()
+                    if src_iid == iid:
+                        raise InvariantError(
+                            "source_instance_id and instance_id must differ",
+                            code="INVALID_PARAMETER",
+                        )
+                    src_entry = next(
+                        (x for x in entries if str(x.get("instance_id")) == src_iid),
+                        None,
+                    )
+                    src_db = inst_dir / f"{src_iid}.db"
+                    if src_entry is None or not src_db.is_file():
+                        raise ObjectNotFoundError(f"source instance {src_iid!r} not found")
+                    kind = str(
+                        args.get("kind") or ("scratch" if iid == "scratch" else "business")
+                    ).strip()
+                    if kind not in ("business", "scratch"):
+                        raise InvariantError(f"invalid kind {kind!r}", code="INVALID_PARAMETER")
+                    title_zh = str(
+                        args.get("title_zh")
+                        or ("建模演练试验库" if iid == "scratch" else f"{src_iid} 克隆账本")
+                    ).strip()
+                    dst_db = inst_dir / f"{iid}.db"
+                    was_active = iid == self._active_instance_id
+                    spec_keep = self.service.runtime.spec
+                    if was_active:
+                        self._clear_all_sandboxes_unlocked()
+                        try:
+                            self.service.runtime.close()
+                        except Exception:
+                            pass
+                    src_handle: sqlite3.Connection | Path = (
+                        self.service.runtime.connection
+                        if (src_iid == self._active_instance_id and self.service.runtime.is_open)
+                        else src_db
+                    )
+                    self._backup_sqlite_file(src_handle, dst_db)
+                    existing_dst = next(
+                        (x for x in entries if str(x.get("instance_id")) == iid),
+                        None,
+                    )
+                    src_fp = str(src_entry.get("aligned_fingerprint") or bp_fp)
+                    if existing_dst is not None:
+                        existing_dst["title_zh"] = title_zh
+                        existing_dst["kind"] = kind
+                        existing_dst["aligned_fingerprint"] = src_fp
+                        existing_dst["updated_at"] = now_ts
+                    else:
+                        entries.append(
+                            {
+                                "instance_id": iid,
+                                "title_zh": title_zh,
+                                "kind": kind,
+                                "aligned_fingerprint": src_fp,
+                                "created_at": now_ts,
+                                "updated_at": now_ts,
+                            }
+                        )
+                    reg["instances"] = entries
+                    self._save_instances_registry_unlocked(mdir, reg)
+                    if was_active:
+                        new_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
+                        self.service.runtime = new_rt
+                        self.service.builder_workspace._runtime = new_rt
+                        self._sync_runtime_m0_baseline_unlocked(new_rt)
+                    active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+                    return {
+                        "ok": True,
+                        "op": "clone",
+                        "cloned_from": src_iid,
+                        "instance_id": iid,
+                        "active_instance_id": active_inst["instance_id"],
+                        "active_instance": active_inst,
+                        "instances": inst_list,
+                    }
+
+                if op == "switch":
+                    iid = str(args.get("instance_id") or "").strip().lower()
+                    if not iid:
+                        raise InvariantError(
+                            "switch requires non-empty 'instance_id'",
+                            code="INVALID_PARAMETER",
+                        )
+                    target_entry = next(
+                        (x for x in entries if str(x.get("instance_id")) == iid),
+                        None,
+                    )
+                    dst_db = inst_dir / f"{iid}.db"
+                    if target_entry is None or not dst_db.is_file():
+                        raise ObjectNotFoundError(f"instance {iid!r} not found")
+                    self._clear_all_sandboxes_unlocked()
+                    if iid != self._active_instance_id or not self.service.runtime.is_open:
+                        old_rt = self.service.runtime
+                        spec_keep = old_rt.spec
+                        new_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
+                        self.service.runtime = new_rt
+                        self.service.builder_workspace._runtime = new_rt
+                        self._active_instance_id = iid
+                        self._sync_runtime_m0_baseline_unlocked(new_rt)
+                        try:
+                            if old_rt is not new_rt:
+                                old_rt.close()
+                        except Exception:
+                            pass
+                    reg["active_instance_id"] = iid
+                    self._save_instances_registry_unlocked(mdir, reg)
+                    self._persist_active_model_unlocked()
+                    active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+                    return {
+                        "ok": True,
+                        "op": "switch",
+                        "active_instance_id": active_inst["instance_id"],
+                        "active_instance": active_inst,
+                        "instances": inst_list,
+                    }
+
+                if op == "reset_scratch":
+                    iid = str(
+                        args.get("instance_id")
+                        or ("scratch" if self._active_instance_id != "scratch" else self._active_instance_id)
+                    ).strip().lower()
+                    target_entry = next(
+                        (x for x in entries if str(x.get("instance_id")) == iid),
+                        None,
+                    )
+                    if target_entry is None:
+                        raise ObjectNotFoundError(f"instance {iid!r} not found")
+                    if iid == "main" or str(target_entry.get("kind") or "") != "scratch":
+                        raise InvariantError(
+                            "reset_scratch is only permitted on 'scratch' instances; business ledgers are protected",
+                            code="INVALID_PARAMETER",
+                        )
+                    dst_db = inst_dir / f"{iid}.db"
+                    spec_keep = self.service.runtime.spec
+                    if iid == self._active_instance_id:
+                        self._clear_all_sandboxes_unlocked()
+                        old_rt = self.service.runtime
+                        try:
+                            old_rt.close()
+                        except Exception:
+                            pass
+                        self._unlink_sqlite_files(dst_db)
+                        new_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
+                        self.service.runtime = new_rt
+                        self.service.builder_workspace._runtime = new_rt
+                    else:
+                        self._unlink_sqlite_files(dst_db)
+                        tmp_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
+                        tmp_rt.close()
+                    target_entry["aligned_fingerprint"] = bp_fp
+                    target_entry["updated_at"] = now_ts
+                    self._save_instances_registry_unlocked(mdir, reg)
+                    active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+                    return {
+                        "ok": True,
+                        "op": "reset_scratch",
+                        "reset_instance_id": iid,
+                        "active_instance_id": active_inst["instance_id"],
+                        "active_instance": active_inst,
+                        "instances": inst_list,
+                    }
+
+                iid = str(args.get("instance_id") or "").strip().lower()
+                if not iid:
+                    raise InvariantError("remove requires non-empty 'instance_id'", code="INVALID_PARAMETER")
+                if iid == "main":
+                    raise InvariantError("cannot remove default 'main' instance", code="INVALID_PARAMETER")
+                target_entry = next(
+                    (x for x in entries if str(x.get("instance_id")) == iid),
+                    None,
+                )
+                if target_entry is None:
+                    raise ObjectNotFoundError(f"instance {iid!r} not found")
+                if iid == self._active_instance_id:
+                    self._clear_all_sandboxes_unlocked()
+                    old_rt = self.service.runtime
+                    new_rt = OntologyRuntime(old_rt.spec, db_path=str(inst_dir / "main.db"))
+                    self.service.runtime = new_rt
+                    self.service.builder_workspace._runtime = new_rt
+                    self._active_instance_id = "main"
+                    self._sync_runtime_m0_baseline_unlocked(new_rt)
+                    try:
+                        old_rt.close()
+                    except Exception:
+                        pass
+                self._unlink_sqlite_files(inst_dir / f"{iid}.db")
+                reg["instances"] = [x for x in entries if str(x.get("instance_id")) != iid]
+                reg["active_instance_id"] = self._active_instance_id
+                self._save_instances_registry_unlocked(mdir, reg)
+                self._persist_active_model_unlocked()
+                active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+                return {
+                    "ok": True,
+                    "op": "remove",
+                    "removed_instance_id": iid,
+                    "active_instance_id": active_inst["instance_id"],
+                    "active_instance": active_inst,
+                    "instances": inst_list,
+                }
+
+            # In-memory fallback when ontologies_root is None
+            if "main" not in self._memory_instances:
+                self._memory_instances["main"] = {
+                    "instance_id": "main",
+                    "title_zh": "默认主业务账本",
+                    "kind": "business",
+                    "aligned_fingerprint": bp_fp,
+                    "runtime": self.service.runtime,
+                }
+            if op == "create":
+                iid = str(args.get("instance_id") or "").strip().lower()
+                if not iid or not _INSTANCE_ID_RE.match(iid) or iid in self._memory_instances:
+                    raise InvariantError(f"invalid or duplicate instance_id {iid!r}", code="INVALID_PARAMETER")
+                kind = str(args.get("kind") or ("scratch" if iid == "scratch" else "business")).strip()
+                title_zh = str(args.get("title_zh") or ("建模演练试验库" if kind == "scratch" else iid)).strip()
+                self._memory_instances[iid] = {
+                    "instance_id": iid,
+                    "title_zh": title_zh,
+                    "kind": kind,
+                    "aligned_fingerprint": bp_fp,
+                    "runtime": OntologyRuntime(self.service.runtime.spec, db_path=":memory:"),
+                }
+            elif op == "clone":
+                iid = str(args.get("instance_id") or "scratch").strip().lower()
+                src_iid = str(args.get("source_instance_id") or "main").strip().lower()
+                if not iid or not _INSTANCE_ID_RE.match(iid) or iid == "main" or iid == src_iid:
+                    raise InvariantError("invalid clone instance_id", code="INVALID_PARAMETER")
+                if src_iid not in self._memory_instances:
+                    raise ObjectNotFoundError(f"source instance {src_iid!r} not found")
+                src_rt: OntologyRuntime = self._memory_instances[src_iid]["runtime"]
+                new_mem_rt = OntologyRuntime(self.service.runtime.spec, db_path=":memory:")
+                src_rt._store.copy_to_sqlite(new_mem_rt._conn)
+                old_rec = self._memory_instances.get(iid)
+                if old_rec is not None and old_rec.get("runtime") is not None:
+                    try:
+                        old_rec["runtime"].close()
+                    except Exception:
+                        pass
+                kind = str(args.get("kind") or ("scratch" if iid == "scratch" else "business")).strip()
+                title_zh = str(args.get("title_zh") or ("建模演练试验库" if iid == "scratch" else iid)).strip()
+                self._memory_instances[iid] = {
+                    "instance_id": iid,
+                    "title_zh": title_zh,
+                    "kind": kind,
+                    "aligned_fingerprint": bp_fp,
+                    "runtime": new_mem_rt,
+                }
+                if iid == self._active_instance_id:
+                    self.service.runtime = new_mem_rt
+                    self.service.builder_workspace._runtime = new_mem_rt
+            elif op == "switch":
+                iid = str(args.get("instance_id") or "").strip().lower()
+                if iid not in self._memory_instances:
+                    raise ObjectNotFoundError(f"instance {iid!r} not found")
+                self._clear_all_sandboxes_unlocked()
+                target_rt = self._memory_instances[iid]["runtime"]
+                target_rt.spec = self.service.runtime.spec
+                self._sync_runtime_m0_baseline_unlocked(target_rt)
+                self.service.runtime = target_rt
+                self.service.builder_workspace._runtime = target_rt
+                self._active_instance_id = iid
+            elif op == "reset_scratch":
+                iid = str(args.get("instance_id") or "scratch").strip().lower()
+                if iid not in self._memory_instances:
+                    raise ObjectNotFoundError(f"instance {iid!r} not found")
+                if iid == "main" or self._memory_instances[iid].get("kind") != "scratch":
+                    raise InvariantError("only scratch instances can be reset", code="INVALID_PARAMETER")
+                old_rt = self._memory_instances[iid]["runtime"]
+                fresh_rt = OntologyRuntime(self.service.runtime.spec, db_path=":memory:")
+                self._memory_instances[iid]["runtime"] = fresh_rt
+                if iid == self._active_instance_id:
+                    self._clear_all_sandboxes_unlocked()
+                    self.service.runtime = fresh_rt
+                    self.service.builder_workspace._runtime = fresh_rt
+                try:
+                    old_rt.close()
+                except Exception:
+                    pass
+            elif op == "remove":
+                iid = str(args.get("instance_id") or "").strip().lower()
+                if iid == "main":
+                    raise InvariantError("cannot remove 'main'", code="INVALID_PARAMETER")
+                if iid not in self._memory_instances:
+                    raise ObjectNotFoundError(f"instance {iid!r} not found")
+                rem_rec = self._memory_instances.pop(iid)
+                if iid == self._active_instance_id:
+                    main_rt = self._memory_instances["main"]["runtime"]
+                    main_rt.spec = self.service.runtime.spec
+                    self.service.runtime = main_rt
+                    self.service.builder_workspace._runtime = main_rt
+                    self._active_instance_id = "main"
+                try:
+                    rem_rec["runtime"].close()
+                except Exception:
+                    pass
+
+            active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
+            return {
+                "ok": True,
+                "op": op,
+                "active_instance_id": active_inst["instance_id"],
+                "active_instance": active_inst,
+                "instances": inst_list,
+            }
+
+    def _migrate_single_runtime_unlocked(
+        self,
+        rt: OntologyRuntime,
+        steps: Sequence[Mapping[str, Any]],
+        *,
+        dry_run: bool,
+    ) -> tuple[int, int]:
+        spec_now = self.service.runtime.spec
+        rt.spec = spec_now
+        rt._store.ensure_spec_storage(spec_now)
+        rt._sync_registry()
+
+        stage_rt = OntologyRuntime(spec_now, db_path=":memory:")
+        try:
+            rt._store.copy_to_sqlite(stage_rt._conn)
+            staged: dict[str, dict[str, dict[str, Any]]] = {}
+            orig_data: dict[str, dict[str, dict[str, Any]]] = {}
+            orig_meta: dict[str, dict[str, Any]] = {}
+            scanned_records = 0
+
+            for ot_name in spec_now.object_types:
+                if ot_name == "WorkItem":
+                    continue
+                staged[ot_name] = {}
+                orig_data[ot_name] = {}
+                orig_meta[ot_name] = {}
+                for loaded in stage_rt.load_all(ot_name):
+                    oid = str(loaded.object_id)
+                    staged[ot_name][oid] = copy.deepcopy(loaded.data)
+                    orig_data[ot_name][oid] = copy.deepcopy(loaded.data)
+                    orig_meta[ot_name][oid] = loaded
+                    scanned_records += 1
+
+            for s_idx, step in enumerate(steps, start=1):
+                if not isinstance(step, Mapping):
+                    raise InvariantError(f"migration step #{s_idx} must be an object", code="INVALID_PARAMETER")
+                sop = str(step.get("op") or "").strip()
+                if sop not in (
+                    "backfill_defaults",
+                    "rename_field",
+                    "map_values",
+                    "cast_field",
+                    "sync_from_linked",
+                    "delete_field",
+                ):
+                    raise InvariantError(f"unsupported migration op {sop!r}", code="INVALID_PARAMETER")
+
+                if sop == "backfill_defaults":
+                    target_ot_raw = str(step.get("object_type") or "").strip()
+                    explicit_f = str(step.get("field") or "").strip()
+                    has_explicit_def = "default_value" in step and step.get("default_value") is not None
+                    if target_ot_raw:
+                        if target_ot_raw not in spec_now.object_types:
+                            raise InvariantError(
+                                f"unknown object_type {target_ot_raw!r}",
+                                code="UNKNOWN_OBJECT_TYPE",
+                            )
+                        target_ots = [target_ot_raw]
+                    else:
+                        target_ots = [k for k in spec_now.object_types if k != "WorkItem"]
+                    for ot_n in target_ots:
+                        cls = spec_now.object_types[ot_n]
+                        if explicit_f:
+                            if explicit_f not in cls.model_fields:
+                                raise InvariantError(
+                                    f"unknown field {explicit_f!r} on {ot_n}",
+                                    code="UNKNOWN_FIELD",
+                                )
+                            finfo_ex = cls.model_fields[explicit_f]
+                            for row_d in staged.get(ot_n, {}).values():
+                                if (
+                                    explicit_f not in row_d
+                                    or row_d[explicit_f] is None
+                                    or row_d[explicit_f] == ""
+                                ):
+                                    if has_explicit_def:
+                                        row_d[explicit_f] = copy.deepcopy(step["default_value"])
+                                    elif not finfo_ex.is_required():
+                                        row_d[explicit_f] = (
+                                            finfo_ex.default_factory()
+                                            if finfo_ex.default_factory is not None
+                                            else copy.deepcopy(finfo_ex.default)
+                                        )
+                        else:
+                            for row_d in staged.get(ot_n, {}).values():
+                                for fname, finfo in cls.model_fields.items():
+                                    if not finfo.is_required() and (
+                                        fname not in row_d
+                                        or (row_d[fname] is None and finfo.default is not None)
+                                    ):
+                                        row_d[fname] = (
+                                            finfo.default_factory()
+                                            if finfo.default_factory is not None
+                                            else copy.deepcopy(finfo.default)
+                                        )
+
+                elif sop == "rename_field":
+                    ot_n = str(step.get("object_type") or "").strip()
+                    from_f = str(step.get("from_field") or step.get("old_field") or "").strip()
+                    to_f = str(step.get("to_field") or step.get("new_field") or "").strip()
+                    if not ot_n or not from_f or not to_f:
+                        raise InvariantError(
+                            "rename_field requires object_type, old_field/from_field, and new_field/to_field",
+                            code="INVALID_PARAMETER",
+                        )
+                    cls = spec_now.object_types.get(ot_n)
+                    if cls is None:
+                        raise InvariantError(f"unknown object_type {ot_n!r}", code="UNKNOWN_OBJECT_TYPE")
+                    if to_f not in cls.model_fields:
+                        raise InvariantError(f"unknown target field {to_f!r} on {ot_n}", code="UNKNOWN_FIELD")
+                    for row_d in staged.get(ot_n, {}).values():
+                        if from_f in row_d:
+                            moved_v = row_d.pop(from_f)
+                            row_d[to_f] = moved_v
+
+                elif sop == "map_values":
+                    ot_n = str(step.get("object_type") or "").strip()
+                    fld = str(step.get("field") or "").strip()
+                    mapping = step.get("mapping")
+                    if not ot_n or not fld or not isinstance(mapping, Mapping):
+                        raise InvariantError(
+                            "map_values requires object_type, field, and mapping object",
+                            code="INVALID_PARAMETER",
+                        )
+                    cls = spec_now.object_types.get(ot_n)
+                    if cls is None:
+                        raise InvariantError(f"unknown object_type {ot_n!r}", code="UNKNOWN_OBJECT_TYPE")
+                    if fld not in cls.model_fields:
+                        raise InvariantError(f"unknown field {fld!r} on {ot_n}", code="UNKNOWN_FIELD")
+                    has_def = "default_value" in step and step.get("default_value") is not None
+                    for row_d in staged.get(ot_n, {}).values():
+                        cur_v = row_d.get(fld)
+                        if not isinstance(cur_v, (list, dict)) and cur_v in mapping:
+                            row_d[fld] = copy.deepcopy(mapping[cur_v])
+                        elif cur_v is not None and str(cur_v) in mapping:
+                            row_d[fld] = copy.deepcopy(mapping[str(cur_v)])
+                        elif has_def:
+                            row_d[fld] = copy.deepcopy(step["default_value"])
+
+                elif sop == "cast_field":
+                    ot_n = str(step.get("object_type") or "").strip()
+                    fld = str(step.get("field") or "").strip()
+                    ttype = str(step.get("target_type") or "").strip()
+                    if not ot_n or not fld or ttype not in ("str", "int", "float", "bool"):
+                        raise InvariantError(
+                            "cast_field requires object_type, field, and target_type in str|int|float|bool",
+                            code="INVALID_PARAMETER",
+                        )
+                    cls = spec_now.object_types.get(ot_n)
+                    if cls is None:
+                        raise InvariantError(f"unknown object_type {ot_n!r}", code="UNKNOWN_OBJECT_TYPE")
+                    if fld not in cls.model_fields:
+                        raise InvariantError(f"unknown field {fld!r} on {ot_n}", code="UNKNOWN_FIELD")
+                    for oid, row_d in staged.get(ot_n, {}).items():
+                        if fld not in row_d or row_d[fld] is None:
+                            continue
+                        raw_v = row_d[fld]
+                        try:
+                            if ttype == "str":
+                                row_d[fld] = str(raw_v)
+                            elif ttype == "int":
+                                if isinstance(raw_v, bool):
+                                    row_d[fld] = int(raw_v)
+                                else:
+                                    row_d[fld] = int(float(raw_v))
+                            elif ttype == "float":
+                                row_d[fld] = float(raw_v)
+                            else:
+                                if isinstance(raw_v, str):
+                                    s_low = raw_v.strip().lower()
+                                    if s_low in ("true", "1", "yes", "on"):
+                                        row_d[fld] = True
+                                    elif s_low in ("false", "0", "no", "off", ""):
+                                        row_d[fld] = False
+                                    else:
+                                        raise ValueError(f"cannot cast {raw_v!r} to bool")
+                                else:
+                                    row_d[fld] = bool(raw_v)
+                        except (ValueError, TypeError) as exc:
+                            raise InvariantError(
+                                f"cast_field failed on {ot_n}:{oid}.{fld}={raw_v!r}: {exc}",
+                                code="MIGRATION_VALIDATION_FAILED",
+                            ) from exc
+
+                elif sop == "sync_from_linked":
+                    tgt_ot = str(step.get("object_type") or "").strip()
+                    src_ot = str(step.get("source_object_type") or "").strip()
+                    link_f = str(step.get("link_field") or "").strip()
+                    tgt_f = str(step.get("target_field") or "").strip()
+                    if not tgt_ot or not src_ot or not link_f or not tgt_f:
+                        raise InvariantError(
+                            "sync_from_linked requires object_type, source_object_type, link_field, and target_field",
+                            code="INVALID_PARAMETER",
+                        )
+                    tgt_cls = spec_now.object_types.get(tgt_ot)
+                    src_cls = spec_now.object_types.get(src_ot)
+                    if tgt_cls is None or src_cls is None:
+                        raise InvariantError(
+                            f"unknown object_type in sync_from_linked ({tgt_ot!r} / {src_ot!r})",
+                            code="UNKNOWN_OBJECT_TYPE",
+                        )
+                    if tgt_f not in tgt_cls.model_fields:
+                        raise InvariantError(
+                            f"unknown target_field {tgt_f!r} on {tgt_ot}",
+                            code="UNKNOWN_FIELD",
+                        )
+                    src_val_field = str(step.get("source_field") or "").strip()
+                    if src_val_field and src_val_field not in src_cls.model_fields:
+                        raise InvariantError(
+                            f"unknown source_field {src_val_field!r} on {src_ot}",
+                            code="UNKNOWN_FIELD",
+                        )
+                    if not src_val_field and "set_value" not in step:
+                        raise InvariantError(
+                            "sync_from_linked requires either 'set_value' or 'source_field'",
+                            code="INVALID_PARAMETER",
+                        )
+                    when_f = str(step.get("when_source_field") or "").strip()
+                    when_in_raw = step.get("when_source_in")
+                    when_in: list[Any] | None = (
+                        list(when_in_raw) if isinstance(when_in_raw, (list, tuple)) else None
+                    )
+                    if when_f and when_f not in src_cls.model_fields:
+                        raise InvariantError(
+                            f"unknown when_source_field {when_f!r} on {src_ot}",
+                            code="UNKNOWN_FIELD",
+                        )
+
+                    def _src_matches(s_row: Mapping[str, Any]) -> bool:
+                        if not when_f:
+                            return True
+                        if when_in is None:
+                            return bool(s_row.get(when_f))
+                        return s_row.get(when_f) in when_in
+
+                    def _extract_ids(raw_ref: Any) -> list[str]:
+                        if isinstance(raw_ref, (list, tuple)):
+                            return [str(x).strip() for x in raw_ref if str(x).strip()]
+                        s_val = str(raw_ref or "").strip()
+                        return [s_val] if s_val else []
+
+                    rev_meta = (
+                        extract_object_property_meta(src_cls.model_fields[link_f])
+                        if link_f in src_cls.model_fields
+                        else None
+                    )
+                    fwd_meta = (
+                        extract_object_property_meta(tgt_cls.model_fields[link_f])
+                        if link_f in tgt_cls.model_fields
+                        else None
+                    )
+                    if rev_meta is not None and rev_meta[0] == tgt_ot:
+                        for s_row in staged.get(src_ot, {}).values():
+                            if not _src_matches(s_row):
+                                continue
+                            val_to_set = (
+                                copy.deepcopy(s_row.get(src_val_field))
+                                if src_val_field
+                                else copy.deepcopy(step.get("set_value"))
+                            )
+                            for ref_tid in _extract_ids(s_row.get(link_f)):
+                                if ref_tid in staged.get(tgt_ot, {}):
+                                    staged[tgt_ot][ref_tid][tgt_f] = val_to_set
+                    elif fwd_meta is not None and fwd_meta[0] == src_ot:
+                        for t_row in staged.get(tgt_ot, {}).values():
+                            for ref_sid in _extract_ids(t_row.get(link_f)):
+                                s_row_cand = staged.get(src_ot, {}).get(ref_sid)
+                                if s_row_cand is not None and _src_matches(s_row_cand):
+                                    t_row[tgt_f] = (
+                                        copy.deepcopy(s_row_cand.get(src_val_field))
+                                        if src_val_field
+                                        else copy.deepcopy(step.get("set_value"))
+                                    )
+                                    break
+                    else:
+                        raise InvariantError(
+                            f"link_field {link_f!r} does not connect {src_ot} and {tgt_ot}",
+                            code="UNKNOWN_FIELD",
+                        )
+
+                elif sop == "delete_field":
+                    ot_n = str(step.get("object_type") or "").strip()
+                    fld = str(step.get("field") or "").strip()
+                    if not ot_n or not fld:
+                        raise InvariantError(
+                            "delete_field requires object_type and field",
+                            code="INVALID_PARAMETER",
+                        )
+                    cls = spec_now.object_types.get(ot_n)
+                    if cls is None:
+                        raise InvariantError(f"unknown object_type {ot_n!r}", code="UNKNOWN_OBJECT_TYPE")
+                    if fld == cls.primary_key_name():
+                        raise InvariantError("cannot delete primary key field", code="INVALID_PARAMETER")
+                    for row_d in staged.get(ot_n, {}).values():
+                        row_d.pop(fld, None)
+
+            # Full post-migration M1 validation on staging runtime
+            validated_changes: list[tuple[str, str, Any, Any]] = []
+            for ot_name, cls in spec_now.object_types.items():
+                if ot_name == "WorkItem":
+                    continue
+                non_neg_set = frozenset(getattr(cls, "__non_negative_fields__", ()) or ())
+                trans_map = dict(getattr(cls, "__transitions__", None) or {})
+                status_field = (
+                    str(getattr(cls, "__status_field__", None) or "status") if trans_map else None
+                )
+                link_fields = [
+                    (fn, meta[0], meta[1])
+                    for fn, finfo in cls.model_fields.items()
+                    if (meta := extract_object_property_meta(finfo)) is not None
+                ]
+                for oid, row_d in staged.get(ot_name, {}).items():
+                    for fn in non_neg_set:
+                        v_num = row_d.get(fn)
+                        if isinstance(v_num, (int, float)) and not isinstance(v_num, bool) and v_num < 0:
+                            raise InvariantError(
+                                f"migration violated non-negative field {ot_name}:{oid}.{fn}={v_num}",
+                                code="MIGRATION_VALIDATION_FAILED",
+                            )
+                    try:
+                        obj = cls.model_validate(row_d)
+                    except ValidationError as exc:
+                        raise InvariantError(
+                            f"migration schema validation failed on {ot_name}:{oid}: {exc}",
+                            code="MIGRATION_VALIDATION_FAILED",
+                        ) from exc
+                    if status_field is not None:
+                        st_val = str(getattr(obj, status_field, "") or "")
+                        if st_val not in trans_map:
+                            raise InvariantError(
+                                f"migration produced invalid status {st_val!r} on {ot_name}:{oid}; allowed={list(trans_map)!r}",
+                                code="MIGRATION_VALIDATION_FAILED",
+                            )
+                    for fn, target_ot, is_mult in link_fields:
+                        raw_ref = getattr(obj, fn, None)
+                        if is_mult and isinstance(raw_ref, (list, tuple)):
+                            tids = [str(x).strip() for x in raw_ref if str(x).strip()]
+                        else:
+                            sref = str(raw_ref or "").strip()
+                            tids = [sref] if sref else []
+                        for tid in tids:
+                            exists_in_stage = (
+                                tid in staged.get(target_ot, {})
+                                or stage_rt.load_object(target_ot, tid) is not None
+                            )
+                            if not exists_in_stage:
+                                raise InvariantError(
+                                    f"migration produced dangling link {ot_name}:{oid}.{fn} -> {target_ot}:{tid}",
+                                    code="MIGRATION_VALIDATION_FAILED",
+                                )
+                    stage_rt.put_object(obj)
+                    new_props = obj.to_properties()
+                    old_loaded = orig_meta[ot_name][oid]
+                    if (
+                        new_props != orig_data[ot_name][oid]
+                        or list(obj.security_tags()) != list(old_loaded.security_tags)
+                        or obj.title_value() != old_loaded.title
+                    ):
+                        validated_changes.append((ot_name, oid, cls, obj))
+
+            try:
+                stage_rt.check_invariants()
+            except OpenOntologyError as exc:
+                raise InvariantError(
+                    f"migration failed global invariant check: {exc}",
+                    code="MIGRATION_VALIDATION_FAILED",
+                ) from exc
+
+            updated_records = len(validated_changes)
+            if not dry_run and validated_changes:
+                with rt._write_gate() as conn:
+                    now_iso = rt._utcnow()
+                    for ot_name, oid, cls, obj in validated_changes:
+                        new_props = obj.to_properties()
+                        new_tags = obj.security_tags()
+                        new_title = obj.title_value()
+                        chash = hashlib.sha256(
+                            json.dumps(
+                                new_props,
+                                ensure_ascii=False,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).hexdigest()
+                        old_ver = int(orig_meta[ot_name][oid].version)
+                        rc = rt._store.update_object_occ(
+                            conn,
+                            object_type=ot_name,
+                            object_id=oid,
+                            expected_version=old_ver,
+                            title=new_title,
+                            properties=new_props,
+                            security_tags=new_tags,
+                            content_hash=chash,
+                            updated_at=now_iso,
+                        )
+                        if rc != 1:
+                            raise InvariantError(
+                                f"concurrent modification detected on {ot_name}:{oid} during migration",
+                                code="MIGRATION_VALIDATION_FAILED",
+                            )
+                        rt._sync_overlay(conn, ot_name, oid, new_props)
+                        rt._sync_object_property_links(conn, cls, oid, new_props)
+            return scanned_records, updated_records
+        finally:
+            stage_rt.close()
+
+    def _tool_migrate_m0(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, Mapping):
+            raise InvariantError("arguments must be a JSON object", code="INVALID_PARAMETER")
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list) or len(raw_steps) == 0:
+            raise InvariantError("builder_migrate_m0 requires a non-empty 'steps' list", code="INVALID_PARAMETER")
+        dry_run = bool(args.get("dry_run", False))
+
+        with self._lock, self.service._lock:
+            bp_fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+            mdir = self._active_model_dir_unlocked()
+            raw_iids = args.get("instance_ids")
+            if raw_iids is None:
+                req_iids = [self._active_instance_id]
+            elif isinstance(raw_iids, list) and len(raw_iids) > 0:
+                req_iids = [str(x).strip().lower() for x in raw_iids if str(x).strip()]
+            else:
+                raise InvariantError("instance_ids must be a non-empty list of strings", code="INVALID_PARAMETER")
+
+            total_scanned = 0
+            total_updated = 0
+            migrated_ids: list[str] = []
+            per_instance: list[dict[str, Any]] = []
+
+            if mdir is not None and mdir.is_dir():
+                reg = self._ensure_instances_layout_unlocked(mdir, current_fp=bp_fp)
+                inst_dir = mdir / "instances"
+                entries = list(reg.get("instances") or [])
+                all_known = [str(x.get("instance_id")) for x in entries if x.get("instance_id")]
+                target_iids = all_known if "*" in req_iids else list(dict.fromkeys(req_iids))
+                for iid in target_iids:
+                    if iid not in all_known or not (inst_dir / f"{iid}.db").is_file():
+                        raise ObjectNotFoundError(f"instance {iid!r} not found")
+                for iid in target_iids:
+                    if iid == self._active_instance_id:
+                        sc, up = self._migrate_single_runtime_unlocked(
+                            self.service.runtime, raw_steps, dry_run=dry_run
+                        )
+                    else:
+                        tmp_rt = OntologyRuntime(
+                            self.service.runtime.spec,
+                            db_path=str(inst_dir / f"{iid}.db"),
+                        )
+                        try:
+                            sc, up = self._migrate_single_runtime_unlocked(
+                                tmp_rt, raw_steps, dry_run=dry_run
+                            )
+                        finally:
+                            tmp_rt.close()
+                    total_scanned += sc
+                    total_updated += up
+                    migrated_ids.append(iid)
+                    per_instance.append(
+                        {"instance_id": iid, "scanned_records": sc, "updated_records": up}
+                    )
+                if not dry_run:
+                    now_ts = round(time.time(), 3)
+                    for item in entries:
+                        if str(item.get("instance_id")) in migrated_ids:
+                            item["aligned_fingerprint"] = bp_fp
+                            item["updated_at"] = now_ts
+                    reg["instances"] = entries
+                    self._save_instances_registry_unlocked(mdir, reg)
+                    self.service._preview_cache.clear()
+                    self._persist_active_model_unlocked()
+            else:
+                if "main" not in self._memory_instances:
+                    self._memory_instances["main"] = {
+                        "instance_id": "main",
+                        "title_zh": "默认主业务账本",
+                        "kind": "business",
+                        "aligned_fingerprint": bp_fp,
+                        "runtime": self.service.runtime,
+                    }
+                all_mem = list(self._memory_instances.keys())
+                target_iids = all_mem if "*" in req_iids else list(dict.fromkeys(req_iids))
+                for iid in target_iids:
+                    if iid not in self._memory_instances:
+                        raise ObjectNotFoundError(f"instance {iid!r} not found")
+                for iid in target_iids:
+                    rt_m = self._memory_instances[iid]["runtime"]
+                    sc, up = self._migrate_single_runtime_unlocked(
+                        rt_m, raw_steps, dry_run=dry_run
+                    )
+                    total_scanned += sc
+                    total_updated += up
+                    migrated_ids.append(iid)
+                    per_instance.append(
+                        {"instance_id": iid, "scanned_records": sc, "updated_records": up}
+                    )
+                    if not dry_run:
+                        self._memory_instances[iid]["aligned_fingerprint"] = bp_fp
+                if not dry_run:
+                    self.service._preview_cache.clear()
+
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "migrated_instances": migrated_ids,
+                "scanned_records": total_scanned,
+                "updated_records": total_updated,
+                "per_instance": per_instance,
+                "blueprint_fingerprint": bp_fp,
+            }
+
+    @staticmethod
+    def _format_linked_effect_summary_zh(
+        eff: Mapping[str, Any],
+        ot_by_name: Mapping[str, Mapping[str, Any]],
+        field_labels: Mapping[str, str],
+        field_overrides: Mapping[str, str],
+        status_labels: Mapping[str, str],
+        primary_ot: str,
+    ) -> str:
+        ekind = str(eff.get("kind") or "")
+        tot = str(eff.get("target_object_type") or "")
+        tgt_lbl = str(
+            (ot_by_name.get(tot) or {}).get("display_label")
+            or tot
+            or eff.get("link_field")
+            or ""
+        )
+        if ekind == "transition_linked":
+            to_st = str(eff.get("to_status") or "")
+            to_zh = str(status_labels.get(to_st) or to_st)
+            return f"联动「{tgt_lbl}」→ {to_zh}"
+        if ekind == "adjust_linked_number":
+            tf = str(eff.get("target_field") or "")
+            tf_lbl = str(field_overrides.get(f"{tot}.{tf}") or field_labels.get(tf) or tf)
+            mode = str(eff.get("mode") or "decrement")
+            mode_zh = {"decrement": "扣减", "increment": "增加", "set": "设为"}.get(mode, mode)
+            af = str(eff.get("amount_field") or "")
+            if af:
+                af_lbl = str(
+                    field_overrides.get(f"{primary_ot}.{af}") or field_labels.get(af) or af
+                )
+                return f"联动{mode_zh}「{tgt_lbl}·{tf_lbl}」（按{af_lbl}）"
+            cval = eff.get("constant_value")
+            return f"联动{mode_zh}「{tgt_lbl}·{tf_lbl}」（{cval}）"
+        return str(eff.get("message") or ekind)
+
+    @staticmethod
+    def _format_guard_summary_zh(
+        guard: Mapping[str, Any],
+        field_labels: Mapping[str, str],
+        role_labels: Mapping[str, str],
+        status_labels: Mapping[str, str],
+    ) -> str:
+        gkind = str(guard.get("kind") or "")
+        op_sym = {"le": "<=", "lt": "<", "ge": ">=", "gt": ">", "eq": "==", "ne": "!="}
+        if gkind == "field_threshold":
+            fld = str(guard.get("field") or "")
+            flbl = str(field_labels.get(fld) or fld)
+            sym = op_sym.get(str(guard.get("op") or "le"), "<=")
+            val = guard.get("value")
+            byp = [
+                str(role_labels.get(str(r), str(r)))
+                for r in (guard.get("bypass_roles") or ())
+                if str(r) != "admin"
+            ]
+            byp_txt = f"（{'/'.join(byp)}可豁免）" if byp else ""
+            return f"{flbl}{sym}{val}{byp_txt}"
+        if gkind == "linked_status":
+            lfld = str(guard.get("link_field") or "")
+            llbl = str(field_labels.get(lfld) or lfld)
+            rsts = [str(status_labels.get(str(s), str(s))) for s in (guard.get("required_statuses") or ())]
+            return f"{llbl}处于{'/'.join(rsts)}"
+        if gkind == "field_non_empty":
+            fld = str(guard.get("field") or "")
+            flbl = str(field_labels.get(fld) or fld)
+            return f"{flbl}非空"
+        return str(guard.get("message") or gkind)
+
+    def _build_studio_snapshot(
+        self,
+        actor: Actor,
+        *,
+        actor_id_override: str | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        bp = self.service.get_blueprint(actor)
+        health = self.service.run_static_check(actor, force_refresh=False)
+        ops = self.service.builder_workspace.list_ops()
+        merged_disp = self.service._merged_display()
+        status_labels = dict(merged_disp.get("statuses") or {})
+        field_labels = dict(merged_disp.get("fields") or {})
+        field_overrides = dict(merged_disp.get("field_overrides") or {})
+        role_label_map: dict[str, str] = {
+            str(r.get("name") or ""): str(r.get("display_label") or r.get("name") or "")
+            for r in (bp.get("roles") or ())
+        }
+
+        op_by_action: dict[str, dict[str, Any]] = {}
+        for op in ops:
+            k = str(op.get("op") or "")
+            if k in ("add_create_action", "add_update_action", "add_transition_action"):
+                aname = str(op.get("action_name") or "")
+                if aname:
+                    op_by_action[aname] = op
+            elif k == "add_field" and op.get("generated_action"):
+                op_by_action[str(op["generated_action"])] = op
+
+        raw_ots = list(bp.get("object_types") or ())
+        has_domain_ots = any(str(o.get("name") or "") != "WorkItem" for o in raw_ots)
+        enriched_ots: list[dict[str, Any]] = []
+        ot_by_name: dict[str, dict[str, Any]] = {}
+        for ot in raw_ots:
+            ot_name = str(ot.get("name") or "")
+            if has_domain_ots and ot_name == "WorkItem":
+                continue
+            cls = self.service.runtime.spec.object_types.get(ot_name)
+            sec_fields = list(getattr(cls, "__security_tag_fields__", ()) or ()) if cls is not None else []
+            agg_root = bool(getattr(cls, "__aggregate_root__", False)) if cls is not None else False
+            f_list: list[dict[str, Any]] = []
+            for fld in self._enrich_object_fields(ot):
+                allowed_raw = fld.get("masked_allowed_roles") or []
+                allowed_zh = [role_label_map.get(str(r), str(r)) for r in allowed_raw]
+                fname = fld["name"]
+                link_target: str | None = None
+                link_multiple = False
+                if cls is not None and fname in cls.model_fields:
+                    op_meta = extract_object_property_meta(cls.model_fields[fname])
+                    if op_meta is not None:
+                        link_target, link_multiple = op_meta[0], bool(op_meta[1])
+                f_list.append(
+                    {
+                        **fld,
+                        "masked_allowed_labels": allowed_zh,
+                        "link_target": link_target,
+                        "link_multiple": link_multiple,
+                    }
+                )
+            ot_dict = {
+                "name": ot_name,
+                "display_label": str(ot.get("display_label") or ot_name),
+                "primary_key": str(ot.get("primary_key") or "id"),
+                "status_field": ot.get("status_field"),
+                "initial_statuses": list(ot.get("initial_statuses") or ()),
+                "transitions": dict(ot.get("transitions") or {}),
+                "terminal_statuses": list(ot.get("terminal_statuses") or ()),
+                "aggregate_root": agg_root,
+                "security_tag_fields": sec_fields,
+                "fields": f_list,
+            }
+            enriched_ots.append(ot_dict)
+            ot_by_name[ot_name] = ot_dict
+
+        enriched_actions: list[dict[str, Any]] = []
+        for a in bp.get("actions") or ():
+            aname = str(a.get("name") or "")
+            touched = list(a.get("touched_object_types") or ())
+            primary_ot = touched[0] if touched else ""
+            op_meta_rec = op_by_action.get(aname)
+            akind = "custom"
+            from_sts: list[str] = []
+            allowed_sts: list[str] = []
+            to_st: str | None = None
+            init_st: str | None = None
+            wfields: list[str] = []
+            guards_out: list[dict[str, Any]] = []
+            linked_effects_out: list[dict[str, Any]] = []
+            if "WorkItem" in touched:
+                if has_domain_ots:
+                    continue
+                akind = "work_item"
+            elif op_meta_rec is not None:
+                op_t = str(op_meta_rec.get("op") or "")
+                if op_t == "add_create_action":
+                    akind = "create"
+                    init_st = op_meta_rec.get("initial_status")
+                elif op_t in ("add_transition_action", "add_update_action"):
+                    if op_t == "add_transition_action":
+                        akind = "transition"
+                        from_sts = list(op_meta_rec.get("from_statuses") or ())
+                        to_st = str(op_meta_rec.get("to_status") or "") or None
+                    else:
+                        akind = "update"
+                        allowed_sts = list(op_meta_rec.get("allowed_statuses") or ())
+                    wfields = [
+                        str(w.get("name") if isinstance(w, Mapping) else w)
+                        for w in (op_meta_rec.get("write_fields") or ())
+                    ]
+                    ot_fmap = {
+                        **field_labels,
+                        **{
+                            k.split(".", 1)[1]: v
+                            for k, v in field_overrides.items()
+                            if k.startswith(f"{primary_ot}.")
+                        },
+                    }
+                    for g in op_meta_rec.get("guards") or ():
+                        if isinstance(g, Mapping):
+                            guards_out.append(
+                                {
+                                    **dict(g),
+                                    "summary_zh": self._format_guard_summary_zh(
+                                        g, ot_fmap, role_label_map, status_labels
+                                    ),
+                                }
+                            )
+                elif op_t == "add_field":
+                    akind = "update"
+                    wfields = [str(op_meta_rec.get("field_name") or "")]
+                if op_t in ("add_create_action", "add_transition_action", "add_update_action"):
+                    for le in op_meta_rec.get("linked_effects") or ():
+                        if isinstance(le, Mapping):
+                            tot_le = str(le.get("target_object_type") or "")
+                            linked_effects_out.append(
+                                {
+                                    **dict(le),
+                                    "target_object_label": str(
+                                        (ot_by_name.get(tot_le) or {}).get("display_label")
+                                        or tot_le
+                                    ),
+                                    "summary_zh": self._format_linked_effect_summary_zh(
+                                        le,
+                                        ot_by_name,
+                                        field_labels,
+                                        field_overrides,
+                                        status_labels,
+                                        primary_ot,
+                                    ),
+                                }
+                            )
+
+            pschema = dict(a.get("params_schema") or {})
+            props = dict(pschema.get("properties") or {})
+            param_links: dict[str, str] = {}
+            param_labels: dict[str, str] = {}
+            cls_primary = self.service.runtime.spec.object_types.get(primary_ot) if primary_ot else None
+            pk_primary = cls_primary.primary_key_name() if cls_primary is not None else ""
+            for pname in props:
+                ov_lbl = field_overrides.get(f"{primary_ot}.{pname}") or field_labels.get(pname)
+                if pname == pk_primary and primary_ot in ot_by_name:
+                    param_links[pname] = primary_ot
+                    param_labels[pname] = ov_lbl or f"{ot_by_name[primary_ot]['display_label']}编号"
+                elif cls_primary is not None and pname in cls_primary.model_fields:
+                    fmeta = extract_object_property_meta(cls_primary.model_fields[pname])
+                    if fmeta is not None:
+                        param_links[pname] = fmeta[0]
+                    param_labels[pname] = ov_lbl or pname
+                else:
+                    param_labels[pname] = ov_lbl or pname
+
+            allowed_raw = list(a.get("allowed_roles") or ())
+            enriched_actions.append(
+                {
+                    "name": aname,
+                    "display_label": str(a.get("display_label") or aname),
+                    "description": str(a.get("description") or ""),
+                    "action_kind": akind,
+                    "touched_object_types": touched,
+                    "primary_object_type": primary_ot,
+                    "primary_object_label": ot_by_name[primary_ot]["display_label"]
+                    if primary_ot in ot_by_name
+                    else primary_ot,
+                    "from_statuses": from_sts,
+                    "allowed_statuses": allowed_sts,
+                    "to_status": to_st,
+                    "initial_status": init_st,
+                    "write_fields": wfields,
+                    "guards": guards_out,
+                    "linked_effects": linked_effects_out,
+                    "allowed_roles": allowed_raw,
+                    "allowed_role_labels": [role_label_map.get(r, r) for r in allowed_raw],
+                    "params_schema": pschema,
+                    "param_links": param_links,
+                    "param_labels": param_labels,
+                }
+            )
+
+        with self.service._lock:
+            demo_actors = self._serialize_demo_actors_unlocked()
+            req_aid = str(actor_id_override or "").strip()
+            if req_aid and req_aid in self.service._demo_profiles:
+                view_actor = self.service._demo_profiles[req_aid].to_actor(self.service.org_directory)
+            elif demo_actors:
+                first_aid = str(demo_actors[0]["actor_id"])
+                view_actor = self.service._demo_profiles[first_aid].to_actor(self.service.org_directory)
+            else:
+                view_actor = actor
+
+            visible_records_by_type: dict[str, list[dict[str, Any]]] = {}
+            visible_counts_by_type: dict[str, int] = {}
+            rt_query_actor = (
+                Actor(
+                    actor_id=view_actor.actor_id,
+                    role="system",
+                    clearance_tags=set(view_actor.clearance_tags),
+                    display_name=view_actor.display_name,
+                    actor_kind=view_actor.actor_kind,
+                )
+                if view_actor.role in self.service.admin_roles
+                else view_actor
+            )
+            for ot_name, cls in self.service.runtime.spec.object_types.items():
+                if ot_name == "WorkItem":
+                    continue
+                all_vis = self.service.runtime.query_objects(cls, rt_query_actor)
+                visible_counts_by_type[ot_name] = len(all_vis)
+                rows_out: list[dict[str, Any]] = []
+                for obj in all_vis[:40]:
+                    rows_out.append(self.service._sanitize_properties(obj.model_dump(mode="json")))
+                visible_records_by_type[ot_name] = rows_out
+
+            inbox_items: list[dict[str, Any]] = []
+            wi_cls = self.service.runtime.spec.object_types.get("WorkItem")
+            if wi_cls is not None:
+                is_adm = view_actor.role in self.service.admin_roles
+                for wobj in self.service.runtime.query_objects(wi_cls, view_actor):
+                    wdict = self.service._sanitize_properties(wobj.model_dump(mode="json"))
+                    if is_adm or str(wdict.get("assignee_role") or "") == view_actor.role:
+                        inbox_items.append(wdict)
+
+        roles_list: list[dict[str, Any]] = []
+        external_roles: list[dict[str, Any]] = []
+        window_roles: list[dict[str, Any]] = []
+        for r in bp.get("roles") or ():
+            rname = str(r.get("name") or "")
+            rdef = self.service.runtime.spec.roles.get(rname)
+            r_entry = {
+                "name": rname,
+                "display_label": str(r.get("display_label") or rname),
+                "kind": str(r.get("kind") or "internal"),
+                "accepts_external": bool(r.get("accepts_external", False)),
+                "allowed_target_roles": list(getattr(rdef, "allowed_target_roles", ()) or ()),
+                "allowed_delegate_roles": list(getattr(rdef, "allowed_delegate_roles", ()) or ()),
+            }
+            roles_list.append(r_entry)
+            if r_entry["kind"] == "external":
+                external_roles.append(r_entry)
+            elif r_entry["accepts_external"]:
+                window_roles.append(r_entry)
+
+        ws_state = self.service.builder_workspace.get_state()
+        ont_list = self._tool_list_ontologies()
+        bp_fp_str = str(bp.get("blueprint_fingerprint") or "")
+        with self._lock, self.service._lock:
+            active_inst_snap, inst_list_snap = self._get_instances_state_unlocked(
+                current_fp=bp_fp_str
+            )
+        resolved_base = (
+            (base_url or "").rstrip("/")
+            or (self.preview_base_url or "").rstrip("/")
+            or "http://127.0.0.1:8765"
+        )
+        return {
+            "ok": True,
+            "base_url": resolved_base,
+            "active_model": {
+                "model_id": ws_state.get("model_id") or str(bp.get("spec_name") or ""),
+                "title_zh": self._resolve_blueprint_title_zh(bp),
+                "mode": ws_state.get("mode"),
+                "op_count": ws_state.get("op_count", 0),
+                "can_undo": ws_state.get("can_undo", False),
+                "blueprint_fingerprint": bp_fp_str,
+                "health_verdict": str(health.get("verdict") or "HEALTHY"),
+            },
+            "active_instance": active_inst_snap,
+            "instances": inst_list_snap,
+            "ontologies": ont_list["ontologies"],
+            "active_actor": {
+                "actor_id": view_actor.actor_id,
+                "role": view_actor.role,
+                "role_label": role_label_map.get(view_actor.role, view_actor.role),
+                "clearance_tags": sorted(view_actor.clearance_tags),
+            },
+            "demo_actors": demo_actors,
+            "roles": roles_list,
+            "external_roles": external_roles,
+            "window_roles": window_roles,
+            "status_labels": status_labels,
+            "object_types": enriched_ots,
+            "links": [
+                {
+                    "source": l["source"],
+                    "field": l["field"],
+                    "display_label": l["display_label"],
+                    "target": l["target"],
+                    "cardinality": l["cardinality"],
+                }
+                for l in (bp.get("links") or ())
+            ],
+            "actions": enriched_actions,
+            "visible_counts_by_type": visible_counts_by_type,
+            "visible_records_by_type": visible_records_by_type,
+            "inbox_items": inbox_items,
+        }
+
+    def _execute_governed_object_query(
+        self,
+        actor: Actor,
+        *,
+        object_type: str,
+        actor_id: str | None = None,
+        object_id: str | None = None,
+        query: str | None = None,
+        filters: Sequence[Mapping[str, Any]] | None = None,
+        sort_by: str | None = None,
+        sort_desc: bool = False,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        ot_name = str(object_type or "").strip()
+        if not ot_name:
+            raise InvariantError("object_type is required", code="INVALID_PARAMETER")
+
+        with self.service._lock:
+            cls = self.service.runtime.spec.object_types.get(ot_name)
+            if cls is None:
+                available = list(self.service.runtime.spec.object_types.keys())
+                raise ObjectNotFoundError(
+                    f"object_type {ot_name!r} not found; available={available}"
+                )
+
+            clean_aid = str(actor_id or "").strip()
+            if clean_aid:
+                prof = self.service._demo_profiles.get(clean_aid)
+                if prof is None:
+                    raise ObjectNotFoundError(f"actor_id {clean_aid!r} not found")
+                view_actor = prof.to_actor(self.service.org_directory)
+            else:
+                view_actor = actor
+
+            merged_disp = self.service._merged_display()
+            obj_labels = merged_disp.get("objects") or {}
+            ot_label = str(obj_labels.get(ot_name) or ot_name)
+            pk_name = cls.primary_key_name()
+
+            raw_masked = getattr(cls, "__masked_fields__", None) or {}
+
+            def _is_field_masked(fname: str) -> bool:
+                return bool(
+                    fname in raw_masked
+                    and view_actor.role not in self.service.admin_roles
+                    and view_actor.role not in raw_masked[fname]
+                )
+
+            if filters is None:
+                raw_filters: Sequence[Any] = ()
+            elif isinstance(filters, Sequence) and not isinstance(filters, (str, bytes)):
+                raw_filters = filters
+            else:
+                raise InvariantError(
+                    "filters must be an array of filter objects",
+                    code="INVALID_PARAMETER",
+                )
+
+            allowed_filter_keys = {"field", "op", "value", "other_field"}
+            normalized_filters: list[dict[str, Any]] = []
+            for idx, fitem in enumerate(raw_filters, start=1):
+                if not isinstance(fitem, Mapping):
+                    raise InvariantError(
+                        f"filter #{idx} must be a JSON object",
+                        code="INVALID_PARAMETER",
+                    )
+                extra_keys = sorted(set(fitem.keys()) - allowed_filter_keys)
+                if extra_keys:
+                    raise InvariantError(
+                        f"filter #{idx} has unsupported keys {extra_keys}",
+                        code="INVALID_PARAMETER",
+                    )
+                fname = str(fitem.get("field") or "").strip()
+                if not fname:
+                    raise InvariantError(
+                        f"filter #{idx} requires non-empty 'field'",
+                        code="INVALID_PARAMETER",
+                    )
+                if fname not in cls.model_fields:
+                    raise InvariantError(
+                        f"unknown field {fname!r} on {ot_name}",
+                        code="UNKNOWN_FIELD",
+                    )
+                if _is_field_masked(fname):
+                    raise _permission_denied(
+                        f"cannot filter or sort on masked field {fname!r}",
+                        code="MASKED_FIELD_FILTER_FORBIDDEN",
+                    )
+
+                op = str(fitem.get("op") or "eq").strip().lower()
+                if op not in _VALID_QUERY_FILTER_OPS:
+                    raise InvariantError(
+                        f"unsupported filter op {op!r}; expected one of {sorted(_VALID_QUERY_FILTER_OPS)}",
+                        code="INVALID_PARAMETER",
+                    )
+
+                other_f = str(fitem.get("other_field") or "").strip()
+                if other_f:
+                    if other_f not in cls.model_fields:
+                        raise InvariantError(
+                            f"unknown field {other_f!r} on {ot_name}",
+                            code="UNKNOWN_FIELD",
+                        )
+                    if _is_field_masked(other_f):
+                        raise _permission_denied(
+                            f"cannot filter or sort on masked field {other_f!r}",
+                            code="MASKED_FIELD_FILTER_FORBIDDEN",
+                        )
+                    normalized_filters.append(
+                        {"field": fname, "op": op, "other_field": other_f}
+                    )
+                else:
+                    fval = fitem.get("value")
+                    if op == "in" and not isinstance(fval, list):
+                        raise InvariantError(
+                            "filter op 'in' requires an array 'value'",
+                            code="INVALID_PARAMETER",
+                        )
+                    normalized_filters.append(
+                        {"field": fname, "op": op, "value": fval}
+                    )
+
+            clean_sort = str(sort_by or "").strip()
+            if clean_sort:
+                if clean_sort not in cls.model_fields:
+                    raise InvariantError(
+                        f"unknown field {clean_sort!r} on {ot_name}",
+                        code="UNKNOWN_FIELD",
+                    )
+                if _is_field_masked(clean_sort):
+                    raise _permission_denied(
+                        f"cannot filter or sort on masked field {clean_sort!r}",
+                        code="MASKED_FIELD_FILTER_FORBIDDEN",
+                    )
+
+            if isinstance(limit, bool) or isinstance(offset, bool):
+                raise InvariantError(
+                    "limit and offset must be integers",
+                    code="INVALID_PARAMETER",
+                )
+            eff_limit = max(1, min(100, int(20 if limit is None else limit)))
+            eff_offset = max(0, int(0 if offset is None else offset))
+            eff_sort_desc = bool(sort_desc)
+
+            clean_oid = str(object_id or "").strip()
+            clean_q = str(query or "").strip()
+            q_tokens = [tok.lower() for tok in clean_q.split() if tok]
+            unmasked_fields = [
+                fn for fn in cls.model_fields if not _is_field_masked(fn)
+            ]
+
+            rt_query_actor = (
+                Actor(
+                    actor_id=view_actor.actor_id,
+                    role="system",
+                    clearance_tags=set(view_actor.clearance_tags),
+                    display_name=view_actor.display_name,
+                    actor_kind=view_actor.actor_kind,
+                )
+                if view_actor.role in self.service.admin_roles
+                else view_actor
+            )
+            all_objs = self.service.runtime.query_objects(cls, rt_query_actor)
+            total_visible = len(all_objs)
+
+            matched: list[Any] = []
+            for obj in all_objs:
+                if clean_oid and str(obj.primary_key_value()) != clean_oid:
+                    continue
+                if q_tokens:
+                    haystacks = [
+                        _stringify_query_field_val(getattr(obj, fn, None)).lower()
+                        for fn in unmasked_fields
+                    ]
+                    if not all(any(tok in hs for hs in haystacks) for tok in q_tokens):
+                        continue
+                if normalized_filters:
+                    ok_all = True
+                    for nf in normalized_filters:
+                        lhs_v = getattr(obj, nf["field"], None)
+                        rhs_v = (
+                            getattr(obj, nf["other_field"], None)
+                            if "other_field" in nf
+                            else nf.get("value")
+                        )
+                        if not _eval_query_filter_op(lhs_v, nf["op"], rhs_v):
+                            ok_all = False
+                            break
+                    if not ok_all:
+                        continue
+                matched.append(obj)
+
+            if clean_sort:
+                def _sort_key(item: Any) -> tuple[int, float, str]:
+                    v = getattr(item, clean_sort, None)
+                    if isinstance(v, bool):
+                        return (0, 1.0 if v else 0.0, "")
+                    if isinstance(v, (int, float)):
+                        return (1, float(v), "")
+                    if isinstance(v, (list, tuple)):
+                        return (2, 0.0, ",".join(str(x) for x in v))
+                    return (2, 0.0, str(v))
+
+                non_null = [o for o in matched if getattr(o, clean_sort, None) is not None]
+                nulls = [o for o in matched if getattr(o, clean_sort, None) is None]
+                non_null.sort(key=_sort_key, reverse=eff_sort_desc)
+                matched = [*non_null, *nulls]
+
+            page_items = [
+                self.service._sanitize_properties(obj.model_dump(mode="json"))
+                for obj in matched[eff_offset : eff_offset + eff_limit]
+            ]
+            return {
+                "ok": True,
+                "object_type": ot_name,
+                "display_label": ot_label,
+                "primary_key": pk_name,
+                "actor_id": view_actor.actor_id,
+                "actor_role": view_actor.role,
+                "object_id": clean_oid or None,
+                "query": clean_q,
+                "filters": normalized_filters,
+                "total_visible": total_visible,
+                "matched_count": len(matched),
+                "offset": eff_offset,
+                "limit": eff_limit,
+                "has_more": (eff_offset + eff_limit) < len(matched),
+                "items": page_items,
+            }
+
+    def _tool_query_objects(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, Mapping):
+            raise InvariantError("arguments must be a JSON object", code="INVALID_PARAMETER")
+        raw_q = args.get("query")
+        if raw_q is None and args.get("q") is not None:
+            raw_q = args.get("q")
+        raw_sort_desc = args.get("sort_desc", False)
+        if not isinstance(raw_sort_desc, bool):
+            raise InvariantError("sort_desc must be a boolean", code="INVALID_PARAMETER")
+        raw_limit = args.get("limit", 20)
+        raw_offset = args.get("offset", 0)
+        if (raw_limit is not None and isinstance(raw_limit, bool)) or (
+            raw_offset is not None and isinstance(raw_offset, bool)
+        ):
+            raise InvariantError("limit and offset must be integers", code="INVALID_PARAMETER")
+        return self._execute_governed_object_query(
+            actor,
+            object_type=str(args.get("object_type") or ""),
+            actor_id=str(args["actor_id"]) if args.get("actor_id") is not None else None,
+            object_id=str(args["object_id"]) if args.get("object_id") is not None else None,
+            query=str(raw_q) if raw_q is not None else None,
+            filters=args.get("filters"),
+            sort_by=str(args["sort_by"]) if args.get("sort_by") is not None else None,
+            sort_desc=raw_sort_desc,
+            limit=int(20 if raw_limit is None else raw_limit),
+            offset=int(0 if raw_offset is None else raw_offset),
+        )
+
+    def _build_mermaid_projection(
+        self,
+        snap: Mapping[str, Any],
+        view_kind: str,
+        focus_ot: str | None = None,
+        focus_oid: str | None = None,
+        *,
+        override_rows: Sequence[Mapping[str, Any]] | None = None,
+    ) -> str:
+        st_labels = snap.get("status_labels") or {}
+        ots_all = list(snap.get("object_types") or ())
+        dom_ots = [o for o in ots_all if o["name"] != "WorkItem"] or ots_all
+        ot_labels = {o["name"]: o["display_label"] for o in ots_all}
+
+        if view_kind == "domain_graph":
+            lines = ["flowchart LR"]
+            for o in dom_ots:
+                fcnt = len(o.get("fields") or ())
+                tcnt = len(o.get("transitions") or {})
+                meta_txt = f"{fcnt}项属性 · {tcnt}个状态" if tcnt >= 2 else f"{fcnt}项属性"
+                safe_lbl = str(o["display_label"]).replace('"', "'")
+                lines.append(f'  {o["name"]}["{safe_lbl} ({meta_txt})"]')
+            dom_names = {o["name"] for o in dom_ots}
+            for lnk in snap.get("links") or ():
+                src = str(lnk.get("source") or "")
+                tgt = str(lnk.get("target") or "")
+                if src in dom_names and tgt in dom_names:
+                    llbl = str(lnk.get("display_label") or lnk.get("field") or "").replace("|", "/")
+                    lines.append(f"  {tgt} -->|{llbl}| {src}")
+            return "\n".join(lines)
+
+        if view_kind == "state_flow":
+            targets = [
+                o
+                for o in dom_ots
+                if o.get("transitions") and (not focus_ot or o["name"] == focus_ot)
+            ]
+            if not targets and focus_ot:
+                targets = [o for o in ots_all if o["name"] == focus_ot and o.get("transitions")]
+            if not targets:
+                return "stateDiagram-v2\n  direction LR\n  note right of [*]: 当前暂无带状态流转的领域对象"
+            blocks: list[str] = []
+            actions_all = list(snap.get("actions") or ())
+            for o in targets:
+                oname = o["name"]
+                ozh = o["display_label"]
+                trans = o.get("transitions") or {}
+                inits = list(o.get("initial_statuses") or ())
+                terms = set(o.get("terminal_statuses") or ())
+                sub_lines = [f"stateDiagram-v2", "  direction LR", f"  %% 领域对象：{ozh} ({oname})"]
+                create_acts = [
+                    a
+                    for a in actions_all
+                    if a.get("action_kind") == "create" and a.get("primary_object_type") == oname
+                ]
+                for ist in inits:
+                    izh = str(st_labels.get(ist) or ist)
+                    if create_acts:
+                        ca = create_acts[0]
+                        rlbls = [r for r in (ca.get("allowed_role_labels") or ()) if r != "系统管理员"][:2]
+                        r_txt = f" ({'/'.join(rlbls)})" if rlbls else ""
+                        sub_lines.append(f"  [*] --> {izh} : ✦ {ca['display_label']}{r_txt}")
+                    else:
+                        sub_lines.append(f"  [*] --> {izh}")
+
+                trans_acts = [
+                    a
+                    for a in actions_all
+                    if a.get("action_kind") == "transition" and a.get("primary_object_type") == oname
+                ]
+                covered_pairs: set[tuple[str, str]] = set()
+                for ta in trans_acts:
+                    to_s = str(ta.get("to_status") or "")
+                    to_zh = str(st_labels.get(to_s) or to_s)
+                    rlbls = [r for r in (ta.get("allowed_role_labels") or ()) if r != "系统管理员"][:2]
+                    g_txts = [f"🔒{g['summary_zh']}" for g in (ta.get("guards") or ()) if g.get("summary_zh")]
+                    le_txts = [
+                        f"🔗{le['summary_zh']}"
+                        for le in (ta.get("linked_effects") or ())
+                        if le.get("summary_zh")
+                    ]
+                    meta_parts = [*rlbls, *g_txts, *le_txts]
+                    meta_suffix = f" [{' · '.join(meta_parts)}]" if meta_parts else ""
+                    for fs in ta.get("from_statuses") or ():
+                        fs_zh = str(st_labels.get(fs) or fs)
+                        covered_pairs.add((str(fs), to_s))
+                        sub_lines.append(f"  {fs_zh} --> {to_zh} : {ta['display_label']}{meta_suffix}")
+
+                upd_acts = [
+                    a
+                    for a in actions_all
+                    if a.get("action_kind") == "update"
+                    and a.get("primary_object_type") == oname
+                    and a.get("allowed_statuses")
+                ]
+                for ua in upd_acts:
+                    rlbls = [r for r in (ua.get("allowed_role_labels") or ()) if r != "系统管理员"][:2]
+                    g_txts = [f"🔒{g['summary_zh']}" for g in (ua.get("guards") or ()) if g.get("summary_zh")]
+                    le_txts = [
+                        f"🔗{le['summary_zh']}"
+                        for le in (ua.get("linked_effects") or ())
+                        if le.get("summary_zh")
+                    ]
+                    meta_parts = [*rlbls, *g_txts, *le_txts]
+                    meta_suffix = f" [{' · '.join(meta_parts)}]" if meta_parts else ""
+                    for ast_s in ua.get("allowed_statuses") or ():
+                        ast_zh = str(st_labels.get(ast_s) or ast_s)
+                        sub_lines.append(f"  {ast_zh} --> {ast_zh} : ✎ {ua['display_label']}{meta_suffix}")
+
+                for fs, dsts in trans.items():
+                    fs_zh = str(st_labels.get(fs) or fs)
+                    for dst in dsts or ():
+                        if (str(fs), str(dst)) not in covered_pairs:
+                            dst_zh = str(st_labels.get(dst) or dst)
+                            sub_lines.append(f"  {fs_zh} --> {dst_zh}")
+                    if fs in terms or not dsts:
+                        sub_lines.append(f"  {fs_zh} --> [*]")
+                blocks.append("\n".join(sub_lines))
+            return "\n\n".join(blocks)
+
+        if view_kind == "object_view":
+            target_ot = next((o for o in ots_all if o["name"] == focus_ot), None) or (
+                dom_ots[0] if dom_ots else None
+            )
+            if target_ot is None:
+                return "flowchart LR\n  EMPTY[\"当前暂无可阅览的领域对象\"]"
+            ot_n = target_ot["name"]
+            ot_lbl = str(target_ot["display_label"]).replace('"', "'")
+            pk_n = target_ot["primary_key"]
+            if override_rows is not None:
+                rows = [dict(r) for r in override_rows]
+            else:
+                rows = list((snap.get("visible_records_by_type") or {}).get(ot_n) or ())
+                if focus_oid:
+                    rows = [r for r in rows if str(r.get(pk_n) or "") == focus_oid]
+            act_role = str((snap.get("active_actor") or {}).get("role") or "")
+            lines = [f"flowchart LR", f"  %% 只读对象视图：{ot_lbl} ({ot_n})"]
+            if not rows:
+                lines.append(f'  NONE["{ot_lbl}：当前视角暂无可见实例"]')
+                return "\n".join(lines)
+            for idx_r, row in enumerate(rows[:10]):
+                rid = str(row.get(pk_n) or f"R{idx_r}")
+                summary_parts: list[str] = []
+                for fld in (target_ot.get("fields") or ())[:5]:
+                    fn = fld["name"]
+                    if fn == pk_n:
+                        continue
+                    fzh = fld.get("display_label") or fn
+                    val = row.get(fn)
+                    if fld.get("masked") and act_role != "admin" and act_role not in (fld.get("masked_allowed_roles") or ()):
+                        summary_parts.append(f"{fzh}:🔒已脱敏")
+                    else:
+                        summary_parts.append(f"{fzh}:{val}")
+                node_txt = f"{rid} | {' · '.join(summary_parts)}".replace('"', "'")
+                lines.append(f'  OBJ_{idx_r}["📄 {node_txt}"]')
+            return "\n".join(lines)
+
+        if view_kind == "actions":
+            lines = ["flowchart LR"]
+            for a in snap.get("actions") or ():
+                if a.get("action_kind") == "work_item":
+                    continue
+                p_ot = str(a.get("primary_object_type") or "Domain")
+                p_lbl = str(ot_labels.get(p_ot) or p_ot).replace('"', "'")
+                albl = str(a["display_label"]).replace('"', "'")
+                lines.append(f'  ACT_{a["name"]}["⚡ {albl}"] --> {p_ot}["{p_lbl}"]')
+            return "\n".join(lines)
+
+        lines = ["flowchart LR"]
+        roles_all = list(snap.get("roles") or ())
+        dom_roles = [r for r in roles_all if r["name"] != "admin"] or roles_all
+        dom_role_names = {r["name"] for r in dom_roles}
+        for r in dom_roles:
+            rname = r["name"]
+            rlbl = str(r["display_label"]).replace('"', "'")
+            tag = "外部发起方" if r["kind"] == "external" else ("对外窗口" if r["accepts_external"] else "内部岗位")
+            lines.append(f'  R_{rname}["{rlbl} ({tag})"]')
+            for tgt in r.get("allowed_target_roles") or ():
+                if tgt in dom_role_names:
+                    lines.append(f"  R_{rname} -->|外部来件| R_{tgt}")
+            for dlg in r.get("allowed_delegate_roles") or ():
+                if dlg in dom_role_names:
+                    lines.append(f"  R_{rname} -->|内部流转| R_{dlg}")
+        return "\n".join(lines)
+
+    def _tool_present_view(
+        self,
+        actor: Actor,
+        args: Mapping[str, Any],
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        vkind = str(args.get("view_kind") or "domain_graph").strip().lower()
+        if vkind not in ("domain_graph", "state_flow", "object_view", "actions", "roles"):
+            raise InvariantError(
+                f"invalid view_kind {vkind!r}; expected domain_graph|state_flow|object_view|actions|roles",
+                code="INVALID_PARAMETER",
+            )
+        focus_ot = str(args.get("object_type") or "").strip() or None
+        if focus_ot and focus_ot not in self.service.runtime.spec.object_types:
+            raise ObjectNotFoundError(f"domain object {focus_ot!r} not found")
+        focus_oid = str(args.get("object_id") or "").strip() or None
+        req_aid = str(args.get("actor_id") or "").strip() or None
+        caption = str(args.get("caption_zh") or "").strip()
+        snap = self._build_studio_snapshot(actor, actor_id_override=req_aid, base_url=base_url)
+        if vkind == "object_view":
+            dom_ots = [o for o in (snap.get("object_types") or ()) if o["name"] != "WorkItem"]
+            eff_ot = focus_ot or (dom_ots[0]["name"] if dom_ots else None)
+            raw_query = args.get("query")
+            raw_filters = args.get("filters")
+            if eff_ot:
+                snap_aid = str(snap["active_actor"]["actor_id"])
+                eff_aid = req_aid or (
+                    snap_aid if snap_aid in self.service._demo_profiles else None
+                )
+                qres = self._execute_governed_object_query(
+                    actor,
+                    object_type=eff_ot,
+                    actor_id=eff_aid,
+                    object_id=focus_oid,
+                    query=str(raw_query) if raw_query is not None else None,
+                    filters=raw_filters,
+                    limit=15,
+                    offset=0,
+                )
+            else:
+                qres = {
+                    "query": str(raw_query or "").strip(),
+                    "filters": [],
+                    "total_visible": 0,
+                    "matched_count": 0,
+                    "items": [],
+                }
+            clean_q = qres["query"]
+            clean_filters = qres["filters"]
+            view_scope = (
+                "single"
+                if focus_oid
+                else ("filtered" if (clean_q or clean_filters) else "catalog")
+            )
+            mermaid_str = self._build_mermaid_projection(
+                snap,
+                vkind,
+                eff_ot,
+                focus_oid,
+                override_rows=qres["items"],
+            )
+            return {
+                "ok": True,
+                "card_type": "oo_object_view",
+                "view_kind": "object_view",
+                "view_scope": view_scope,
+                "read_only": True,
+                "focus_object_type": eff_ot,
+                "focus_object_id": focus_oid,
+                "selected_actor_id": req_aid or snap["active_actor"]["actor_id"],
+                "caption_zh": caption,
+                "model_id": snap["active_model"]["model_id"],
+                "title_zh": snap["active_model"]["title_zh"],
+                "health_verdict": snap["active_model"]["health_verdict"],
+                "blueprint_fingerprint": snap["active_model"]["blueprint_fingerprint"],
+                "base_url": snap["base_url"],
+                "query": clean_q,
+                "filters": clean_filters,
+                "total_visible": qres["total_visible"],
+                "matched_count": qres["matched_count"],
+                "mermaid": mermaid_str,
+                "read_only_items": qres["items"],
+            }
+        mermaid_str = self._build_mermaid_projection(snap, vkind, focus_ot, focus_oid)
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "card_type": "oo_diagram_view",
+            "view_kind": vkind,
+            "focus_object_type": focus_ot,
+            "caption_zh": caption,
+            "model_id": snap["active_model"]["model_id"],
+            "title_zh": snap["active_model"]["title_zh"],
+            "health_verdict": snap["active_model"]["health_verdict"],
+            "blueprint_fingerprint": snap["active_model"]["blueprint_fingerprint"],
+            "base_url": snap["base_url"],
+            "mermaid": mermaid_str,
+        }
+        # Keep MCP tool result well below DSH's 50KB output-spill threshold; larger models fetch /api/builder/studio/state live
+        if len(json.dumps(snap, ensure_ascii=False, default=str).encode("utf-8")) <= 42000:
+            out_payload["studio_snapshot"] = snap
+        return out_payload
+
+    def _open_roleplay_runtime_unlocked(
+        self,
+        req_iid_raw: Any,
+    ) -> tuple[OntologyRuntime, str, bool]:
+        req_iid = str(req_iid_raw or "").strip().lower()
+        if not req_iid or req_iid == self._active_instance_id:
+            return self.service.runtime, self._active_instance_id, False
+        if not _INSTANCE_ID_RE.match(req_iid):
+            raise InvariantError(f"invalid instance_id {req_iid_raw!r}", code="INVALID_PARAMETER")
+        mdir = self._active_model_dir_unlocked()
+        if mdir is not None and mdir.is_dir():
+            bp_fp = self.service.get_blueprint(self.service.default_actor)["blueprint_fingerprint"]
+            reg = self._ensure_instances_layout_unlocked(mdir, current_fp=bp_fp)
+            inst_dir = mdir / "instances"
+            entries = list(reg.get("instances") or [])
+            known_ids = {str(x.get("instance_id")) for x in entries}
+            if req_iid == "scratch" and "scratch" not in known_ids:
+                src_handle: sqlite3.Connection | Path = (
+                    self.service.runtime.connection
+                    if (self._active_instance_id == "main" and self.service.runtime.is_open)
+                    else (inst_dir / "main.db")
+                )
+                self._backup_sqlite_file(src_handle, inst_dir / "scratch.db")
+                now_ts = round(time.time(), 3)
+                entries.append(
+                    {
+                        "instance_id": "scratch",
+                        "title_zh": "建模演练试验库",
+                        "kind": "scratch",
+                        "aligned_fingerprint": bp_fp,
+                        "created_at": now_ts,
+                        "updated_at": now_ts,
+                    }
+                )
+                reg["instances"] = entries
+                self._save_instances_registry_unlocked(mdir, reg)
+                known_ids.add("scratch")
+            if req_iid not in known_ids or not (inst_dir / f"{req_iid}.db").is_file():
+                raise ObjectNotFoundError(f"instance_id {req_iid!r} not found")
+            ext_rt = OntologyRuntime(
+                self.service.runtime.spec,
+                db_path=str(inst_dir / f"{req_iid}.db"),
+            )
+            self._sync_runtime_m0_baseline_unlocked(ext_rt)
+            return ext_rt, req_iid, True
+
+        if req_iid == "scratch" and "scratch" not in self._memory_instances:
+            new_mem_rt = OntologyRuntime(self.service.runtime.spec, db_path=":memory:")
+            self.service.runtime._store.copy_to_sqlite(new_mem_rt._conn)
+            self._memory_instances["scratch"] = {
+                "instance_id": "scratch",
+                "title_zh": "建模演练试验库",
+                "kind": "scratch",
+                "aligned_fingerprint": "",
+                "runtime": new_mem_rt,
+            }
+        if req_iid not in self._memory_instances:
+            raise ObjectNotFoundError(f"instance_id {req_iid!r} not found")
+        mem_rt: OntologyRuntime = self._memory_instances[req_iid]["runtime"]
+        mem_rt.spec = self.service.runtime.spec
+        self._sync_runtime_m0_baseline_unlocked(mem_rt)
+        return mem_rt, req_iid, False
+
+    def _tool_roleplay(
+        self,
+        actor: Actor,
+        args: Mapping[str, Any],
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        mode = str(args.get("mode") or "open_form").strip().lower()
+        if mode not in ("open_form", "execute_action", "send_work_item"):
+            raise InvariantError(
+                f"invalid builder_roleplay mode {mode!r}; expected open_form|execute_action|send_work_item",
+                code="INVALID_PARAMETER",
+            )
+        dry_run = bool(args.get("dry_run", False))
+        if mode in ("execute_action", "send_work_item") and not dry_run and not self.service.allow_live_builder_edit:
+            raise InvariantError(
+                "live builder roleplay writes are disabled on this server",
+                code=BUILDER_LIVE_EDIT_DISABLED,
+            )
+
+        req_aid = str(args.get("actor_id") or "").strip()
+        req_role = str(args.get("actor_role") or "").strip()
+        if mode == "open_form":
+            snap = self._build_studio_snapshot(
+                actor,
+                actor_id_override=req_aid or None,
+                base_url=base_url,
+            )
+            return {
+                "ok": True,
+                "card_type": "oo_counter_form",
+                "mode": "open_form",
+                "base_url": snap["base_url"],
+                "model_id": snap["active_model"]["model_id"],
+                "title_zh": snap["active_model"]["title_zh"],
+                "selected_actor_id": req_aid or snap["active_actor"]["actor_id"],
+                "selected_action": str(args.get("action_name") or "").strip() or None,
+                "prefill_params": dict(args.get("params") or {})
+                if isinstance(args.get("params"), Mapping)
+                else {},
+            }
+
+        display = self.service._merged_display()
+        role_labels = display.get("roles") or {}
+        field_labels = display.get("fields") or {}
+        field_overrides = display.get("field_overrides") or {}
+        action_labels = display.get("actions") or {}
+
+        if mode == "send_work_item":
+            ext_role = str(args.get("external_role") or "").strip()
+            tgt_role = str(args.get("target_role") or "").strip()
+            msg = str(args.get("message") or "").strip()
+            title = str(args.get("title") or "").strip()
+            if not ext_role or not tgt_role or not msg:
+                raise InvariantError(
+                    "send_work_item requires non-empty external_role, target_role, and message",
+                    code="INVALID_PARAMETER",
+                )
+            with self._lock, self.service._lock:
+                target_rt, eff_iid, should_close_rt = self._open_roleplay_runtime_unlocked(
+                    args.get("instance_id")
+                )
+                try:
+                    spec_now = target_rt.spec
+                    rdef = spec_now.roles.get(ext_role)
+                    if rdef is None:
+                        raise InvariantError(f"unknown external_role {ext_role!r}", code="UNKNOWN_ROLE")
+                    if rdef.kind != "external":
+                        raise InvariantError(
+                            f"role {ext_role!r} is internal; send_work_item is for external roles",
+                            code="INVALID_PARAMETER",
+                        )
+                    if "open_work_item" not in spec_now.actions:
+                        raise InvariantError(
+                            "current ontology does not include WorkItem collaboration primitives",
+                            code="INVALID_PARAMETER",
+                        )
+                    ext_actor = Actor(
+                        actor_id=f"ext-{ext_role}",
+                        role=ext_role,
+                        actor_kind="human",
+                        clearance_tags=set(),
+                    )
+                    wi_params = {
+                        "title": title or msg[:48],
+                        "card_kind": "MESSAGE",
+                        "assignee_role": tgt_role,
+                        "external_ref": msg,
+                    }
+                    try:
+                        sim = target_rt.simulate_action("open_work_item", wi_params, ext_actor)
+                    except OpenOntologyError as exc:
+                        code = getattr(exc, "code", None) or "EXTERNAL_TARGET_ROLE_FORBIDDEN"
+                        hint = _translate_error_hint(code, str(exc), display=display) or _business_hint_for(
+                            code, str(exc)
+                        )
+                        return {
+                            "ok": True,
+                            "card_type": "oo_counter_receipt",
+                            "mode": "send_work_item",
+                            "accepted": False,
+                            "instance_id": eff_iid,
+                            "external_role": ext_role,
+                            "external_role_label": str(role_labels.get(ext_role) or ext_role),
+                            "target_role": tgt_role,
+                            "target_role_label": str(role_labels.get(tgt_role) or tgt_role),
+                            "message": msg,
+                            "error_code": code,
+                            "business_hint": hint,
+                            "detail": str(exc),
+                        }
+                    if not sim.valid:
+                        code = str(sim.error_code or "EXTERNAL_TARGET_ROLE_FORBIDDEN")
+                        detail = str(sim.error or code)
+                        hint = _translate_error_hint(code, detail, display=display) or _business_hint_for(
+                            code, detail
+                        )
+                        return {
+                            "ok": True,
+                            "card_type": "oo_counter_receipt",
+                            "mode": "send_work_item",
+                            "accepted": False,
+                            "instance_id": eff_iid,
+                            "external_role": ext_role,
+                            "external_role_label": str(role_labels.get(ext_role) or ext_role),
+                            "target_role": tgt_role,
+                            "target_role_label": str(role_labels.get(tgt_role) or tgt_role),
+                            "message": msg,
+                            "error_code": code,
+                            "business_hint": hint,
+                            "detail": detail,
+                        }
+
+                    created_wi: dict[str, Any] = {}
+                    if not dry_run:
+                        run_id = f"RP-WI-{uuid.uuid4().hex[:8].upper()}"
+                        target_rt.submit_action(run_id, "open_work_item", wi_params, ext_actor)
+                        self.service._preview_cache.clear()
+                        self._persist_active_model_unlocked()
+                    diff_wi = sim.diff.to_dict()
+                    for chg in diff_wi.get("object_changes") or ():
+                        if isinstance(chg, Mapping) and chg.get("kind") == "create" and isinstance(chg.get("after"), Mapping):
+                            created_wi = self.service._sanitize_properties(dict(chg["after"]))
+                            if not created_wi.get("item_id") and chg.get("object_id"):
+                                created_wi["item_id"] = str(chg["object_id"])
+                    for c_key, c_val in (diff_wi.get("created") or {}).items():
+                        if isinstance(c_val, Mapping):
+                            created_wi = self.service._sanitize_properties(dict(c_val))
+                            if not created_wi.get("item_id") and ":" in str(c_key):
+                                created_wi["item_id"] = str(c_key).split(":", 1)[1]
+                    if not created_wi:
+                        created_wi = dict(wi_params)
+                    return {
+                        "ok": True,
+                        "card_type": "oo_counter_receipt",
+                        "mode": "send_work_item",
+                        "accepted": True,
+                        "dry_run": dry_run,
+                        "instance_id": eff_iid,
+                        "external_role": ext_role,
+                        "external_role_label": str(role_labels.get(ext_role) or ext_role),
+                        "target_role": tgt_role,
+                        "target_role_label": str(role_labels.get(tgt_role) or tgt_role),
+                        "message": msg,
+                        "work_item": created_wi,
+                    }
+                finally:
+                    if should_close_rt:
+                        target_rt.close()
+
+        action_name = str(args.get("action_name") or "").strip()
+        if not action_name:
+            raise InvariantError("execute_action requires non-empty 'action_name'", code="INVALID_PARAMETER")
+        raw_params = args.get("params")
+        if raw_params is None:
+            params_dict: dict[str, Any] = {}
+        elif isinstance(raw_params, Mapping):
+            params_dict = dict(raw_params)
+        else:
+            raise InvariantError("'params' must be a JSON object", code="INVALID_PARAMETER")
+
+        with self._lock, self.service._lock:
+            target_rt, eff_iid, should_close_rt = self._open_roleplay_runtime_unlocked(
+                args.get("instance_id")
+            )
+            try:
+                if req_aid:
+                    prof = self.service._demo_profiles.get(req_aid)
+                    if prof is None and not req_role:
+                        raise ObjectNotFoundError(f"actor_id {req_aid!r} not found")
+                    exec_actor = (
+                        prof.to_actor(self.service.org_directory)
+                        if prof is not None
+                        else Actor(actor_id=req_aid, role=req_role, clearance_tags={"*"})
+                    )
+                    actor_disp = prof.display_name if prof is not None else req_aid
+                elif req_role:
+                    matched_prof = next(
+                        (p for p in self.service._demo_profiles.values() if p.role == req_role),
+                        None,
+                    )
+                    exec_actor = (
+                        matched_prof.to_actor(self.service.org_directory)
+                        if matched_prof is not None
+                        else Actor(actor_id=f"rp-{req_role}", role=req_role, clearance_tags={"*"})
+                    )
+                    actor_disp = (
+                        matched_prof.display_name
+                        if matched_prof is not None
+                        else str(role_labels.get(req_role) or req_role)
+                    )
+                else:
+                    exec_actor = actor
+                    actor_disp = actor.display_name or actor.actor_id
+
+                act_lbl = str(action_labels.get(action_name) or action_name)
+                role_lbl = str(role_labels.get(exec_actor.role) or exec_actor.role)
+
+                def _mask_props_for_actor(ot_name: str, props: Mapping[str, Any]) -> dict[str, Any]:
+                    out_p = self.service._sanitize_properties(dict(props))
+                    cls_m = target_rt.spec.object_types.get(ot_name)
+                    if cls_m is not None and exec_actor.role not in self.service.admin_roles:
+                        m_fields = getattr(cls_m, "__masked_fields__", None) or {}
+                        m_defs = getattr(cls_m, "__mask_defaults__", None) or {}
+                        for m_fn, m_roles in m_fields.items():
+                            if m_fn in out_p and exec_actor.role not in m_roles:
+                                f_info = cls_m.model_fields.get(m_fn)
+                                ann_m = f_info.annotation if f_info is not None else str
+                                if m_fn in m_defs:
+                                    out_p[m_fn] = m_defs[m_fn]
+                                elif ann_m is int:
+                                    out_p[m_fn] = 0
+                                elif ann_m is float:
+                                    out_p[m_fn] = 0.0
+                                elif ann_m is bool:
+                                    out_p[m_fn] = False
+                                else:
+                                    out_p[m_fn] = "***"
+                    return out_p
+
+                before_map: dict[tuple[str, str], dict[str, Any]] = {}
+                for ot_n, cls_obj in target_rt.spec.object_types.items():
+                    for obj_inst in target_rt.query_objects(cls_obj, exec_actor):
+                        before_map[(ot_n, str(obj_inst.primary_key_value()))] = self.service._sanitize_properties(
+                            obj_inst.model_dump(mode="json")
+                        )
+
+                try:
+                    sim = target_rt.simulate_action(action_name, params_dict, exec_actor)
+                except ValidationError as exc:
+                    return {
+                        "ok": True,
+                        "card_type": "oo_counter_receipt",
+                        "mode": "execute_action",
+                        "accepted": False,
+                        "instance_id": eff_iid,
+                        "actor_id": exec_actor.actor_id,
+                        "actor_display_name": actor_disp,
+                        "actor_role": exec_actor.role,
+                        "actor_role_label": role_lbl,
+                        "action_name": action_name,
+                        "action_label_zh": act_lbl,
+                        "submitted_params": params_dict,
+                        "error_code": "INVALID_PARAMETER",
+                        "business_hint": _business_hint_for("INVALID_PARAMETER", str(exc)),
+                        "detail": str(exc),
+                    }
+                except OpenOntologyError as exc:
+                    code = (
+                        getattr(exc, "code", None)
+                        or ("PERMISSION_DENIED" if isinstance(exc, PermissionDeniedError) else None)
+                        or ("OBJECT_NOT_FOUND" if isinstance(exc, ObjectNotFoundError) else None)
+                        or "ACTION_REJECTED"
+                    )
+                    hint = _translate_error_hint(code, str(exc), display=display) or _business_hint_for(
+                        code, str(exc)
+                    )
+                    return {
+                        "ok": True,
+                        "card_type": "oo_counter_receipt",
+                        "mode": "execute_action",
+                        "accepted": False,
+                        "instance_id": eff_iid,
+                        "actor_id": exec_actor.actor_id,
+                        "actor_display_name": actor_disp,
+                        "actor_role": exec_actor.role,
+                        "actor_role_label": role_lbl,
+                        "action_name": action_name,
+                        "action_label_zh": act_lbl,
+                        "submitted_params": params_dict,
+                        "error_code": code,
+                        "business_hint": hint,
+                        "detail": str(exc),
+                    }
+
+                if not sim.valid:
+                    code = str(sim.error_code or "ACTION_REJECTED")
+                    detail = str(sim.error or code)
+                    hint = _translate_error_hint(code, detail, display=display) or _business_hint_for(
+                        code, detail
+                    )
+                    return {
+                        "ok": True,
+                        "card_type": "oo_counter_receipt",
+                        "mode": "execute_action",
+                        "accepted": False,
+                        "instance_id": eff_iid,
+                        "actor_id": exec_actor.actor_id,
+                        "actor_display_name": actor_disp,
+                        "actor_role": exec_actor.role,
+                        "actor_role_label": role_lbl,
+                        "action_name": action_name,
+                        "action_label_zh": act_lbl,
+                        "submitted_params": params_dict,
+                        "error_code": code,
+                        "business_hint": hint,
+                        "detail": detail,
+                    }
+
+                run_id: str | None = None
+                if not dry_run:
+                    run_id = f"RP-ACT-{uuid.uuid4().hex[:8].upper()}"
+                    target_rt.submit_action(run_id, action_name, params_dict, exec_actor)
+                    self.service._preview_cache.clear()
+                    self._persist_active_model_unlocked()
+                    after_map: dict[tuple[str, str], dict[str, Any]] = {}
+                    for ot_n, cls_obj in target_rt.spec.object_types.items():
+                        for obj_inst in target_rt.query_objects(cls_obj, exec_actor):
+                            after_map[(ot_n, str(obj_inst.primary_key_value()))] = self.service._sanitize_properties(
+                                obj_inst.model_dump(mode="json")
+                            )
+                else:
+                    after_map = dict(before_map)
+                    diff_d = sim.diff.to_dict()
+                    for chg in diff_d.get("object_changes") or ():
+                        if not isinstance(chg, Mapping):
+                            continue
+                        ot_n = str(chg.get("object_type") or "")
+                        oid = str(chg.get("object_id") or "")
+                        ckind = str(chg.get("kind") or "")
+                        if ot_n and oid:
+                            if ckind in ("create", "update") and isinstance(chg.get("after"), Mapping):
+                                after_map[(ot_n, oid)] = _mask_props_for_actor(ot_n, chg["after"])
+                            elif ckind == "delete":
+                                after_map.pop((ot_n, oid), None)
+                    for c_k, c_v in (diff_d.get("created") or {}).items():
+                        if ":" in str(c_k) and isinstance(c_v, Mapping):
+                            ot_n, oid = str(c_k).split(":", 1)
+                            after_map[(ot_n, oid)] = _mask_props_for_actor(ot_n, c_v)
+                    for m_k, m_v in (diff_d.get("modified") or {}).items():
+                        if ":" in str(m_k) and isinstance(m_v, Mapping):
+                            ot_n, oid = str(m_k).split(":", 1)
+                            after_props = m_v.get("after") if isinstance(m_v.get("after"), Mapping) else m_v
+                            after_map[(ot_n, oid)] = _mask_props_for_actor(ot_n, after_props)
+
+                created_out: list[dict[str, Any]] = []
+                updated_out: list[dict[str, Any]] = []
+                obj_labels = display.get("objects") or {}
+                for key_pair in sorted(set(before_map) | set(after_map)):
+                    ot_n, oid = key_pair
+                    b_props = before_map.get(key_pair)
+                    a_props = after_map.get(key_pair)
+                    ot_lbl = str(obj_labels.get(ot_n) or ot_n)
+                    if b_props is None and a_props is not None:
+                        created_out.append(
+                            {
+                                "object_type": ot_n,
+                                "object_label_zh": ot_lbl,
+                                "object_id": oid,
+                                "after": a_props,
+                            }
+                        )
+                    elif b_props is not None and a_props is not None and b_props != a_props:
+                        deltas = [
+                            {
+                                "field": fk,
+                                "field_label": str(
+                                    field_overrides.get(f"{ot_n}.{fk}") or field_labels.get(fk) or fk
+                                ),
+                                "before": b_props.get(fk),
+                                "after": a_props.get(fk),
+                            }
+                            for fk in sorted(set(b_props) | set(a_props))
+                            if b_props.get(fk) != a_props.get(fk)
+                        ]
+                        updated_out.append(
+                            {
+                                "object_type": ot_n,
+                                "object_label_zh": ot_lbl,
+                                "object_id": oid,
+                                "field_deltas": deltas,
+                            }
+                        )
+
+                return {
+                    "ok": True,
+                    "card_type": "oo_counter_receipt",
+                    "mode": "execute_action",
+                    "accepted": True,
+                    "dry_run": dry_run,
+                    "instance_id": eff_iid,
+                    "run_id": run_id,
+                    "actor_id": exec_actor.actor_id,
+                    "actor_display_name": actor_disp,
+                    "actor_role": exec_actor.role,
+                    "actor_role_label": role_lbl,
+                    "action_name": action_name,
+                    "action_label_zh": act_lbl,
+                    "submitted_params": params_dict,
+                    "created": created_out,
+                    "updated": updated_out,
+                }
+            finally:
+                if should_close_rt:
+                    target_rt.close()
+
+    def _resolve_sandbox_actor(
+        self,
+        fallback: Actor,
+        *,
+        actor_role: str | None = None,
+        actor_id: str | None = None,
+    ) -> Actor:
+        clean_role = str(actor_role or "").strip()
+        clean_id = str(actor_id or "").strip()
+        if clean_id:
+            prof = self.service._demo_profiles.get(clean_id)
+            if prof is not None:
+                resolved = prof.to_actor(self.service.org_directory)
+                if clean_role and resolved.role != clean_role:
+                    return Actor(
+                        actor_id=clean_id,
+                        role=clean_role,
+                        clearance_tags=set(resolved.clearance_tags) or {"*"},
+                    )
+                return resolved
+            if self.service.org_directory is not None:
+                try:
+                    resolved = self.service.org_directory.resolve_actor(clean_id)
+                    if clean_role and resolved.role != clean_role:
+                        return Actor(
+                            actor_id=clean_id,
+                            role=clean_role,
+                            clearance_tags=set(resolved.clearance_tags) or {"*"},
+                        )
+                    return resolved
+                except OpenOntologyError:
+                    pass
+            return Actor(
+                actor_id=clean_id,
+                role=clean_role or fallback.role,
+                clearance_tags={"*"},
+            )
+        if clean_role:
+            return Actor(
+                actor_id=f"sbx-{clean_role}",
+                role=clean_role,
+                clearance_tags={"*"},
+            )
+        return fallback
+
+    def _compute_sandbox_diff(
+        self,
+        fork_rt: OntologyRuntime,
+        actor: Actor,
+    ) -> dict[str, Any]:
+        created: list[dict[str, Any]] = []
+        updated: list[dict[str, Any]] = []
+        deleted: list[dict[str, Any]] = []
+        with self.service._lock:
+            for ot_name, cls in fork_rt.spec.object_types.items():
+                prim_cls = self.service.runtime.spec.object_types.get(ot_name)
+                prim_map = (
+                    {
+                        obj.primary_key_value(): self.service._sanitize_properties(
+                            obj.model_dump(mode="json")
+                        )
+                        for obj in self.service.runtime.query_objects(prim_cls, actor)
+                    }
+                    if prim_cls is not None
+                    else {}
+                )
+                sbx_map = {
+                    obj.primary_key_value(): self.service._sanitize_properties(
+                        obj.model_dump(mode="json")
+                    )
+                    for obj in fork_rt.query_objects(cls, actor)
+                }
+                for oid in sorted(set(prim_map) | set(sbx_map)):
+                    p_props = prim_map.get(oid)
+                    s_props = sbx_map.get(oid)
+                    if p_props is None and s_props is not None:
+                        created.append(
+                            {"object_type": ot_name, "object_id": oid, "after": s_props}
+                        )
+                    elif p_props is not None and s_props is None:
+                        deleted.append(
+                            {"object_type": ot_name, "object_id": oid, "before": p_props}
+                        )
+                    elif p_props != s_props and p_props is not None and s_props is not None:
+                        deltas = [
+                            {"field": k, "before": p_props.get(k), "after": s_props.get(k)}
+                            for k in sorted(set(p_props) | set(s_props))
+                            if p_props.get(k) != s_props.get(k)
+                        ]
+                        updated.append(
+                            {
+                                "object_type": ot_name,
+                                "object_id": oid,
+                                "field_deltas": deltas,
+                            }
+                        )
+        return {
+            "created": created,
+            "updated": updated,
+            "deleted": deleted,
+            "total_changes": len(created) + len(updated) + len(deleted),
+        }
+
+    def _tool_sandbox_create(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        label = str(args.get("label") or "").strip()
+        with self._lock:
+            self._reap_expired_sandboxes_unlocked()
+            if len(self._sandboxes) >= self.max_active_sandboxes:
+                raise InvariantError(
+                    f"active sandbox limit ({self.max_active_sandboxes}) reached; destroy unused sandboxes first",
+                    code="SANDBOX_LIMIT_EXCEEDED",
+                )
+            with self.service._lock:
+                fork_rt = self.service.runtime.fork()
+                base_fp = self.service.runtime.state_fingerprint()
+                sample_ids: dict[str, list[str]] = {}
+                for ot_name, cls in sorted(fork_rt.spec.object_types.items()):
+                    objs = fork_rt.query_objects(cls, actor)
+                    if objs:
+                        sample_ids[ot_name] = [str(o.primary_key_value()) for o in objs[:5]]
+
+            now = self._clock()
+            sid = f"MSBX-{uuid.uuid4().hex[:8].upper()}"
+            self._sandboxes[sid] = _MCPSandboxRecord(
+                sandbox_id=sid,
+                label=label,
+                fork_runtime=fork_rt,
+                base_fingerprint=base_fp,
+                created_at_mono=now,
+                last_used_mono=now,
+            )
+            return {
+                "ok": True,
+                "sandbox_id": sid,
+                "label": label,
+                "world_mode": fork_rt.world_mode,
+                "active_sandbox_count": len(self._sandboxes),
+                "ttl_seconds": self.sandbox_ttl_seconds,
+                "base_fingerprint": base_fp,
+                "sample_object_ids": sample_ids,
+            }
+
+    def _tool_sandbox_run_sequence(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        sid = str(args.get("sandbox_id") or "").strip()
+        raw_steps = args.get("steps")
+        if not sid:
+            raise InvariantError("builder_sandbox_run_sequence requires 'sandbox_id'", code="INVALID_PARAMETER")
+        if not isinstance(raw_steps, list) or len(raw_steps) == 0:
+            raise InvariantError("builder_sandbox_run_sequence requires non-empty 'steps'", code="INVALID_PARAMETER")
+        if len(raw_steps) > self.max_sandbox_steps:
+            raise InvariantError(
+                f"step count {len(raw_steps)} exceeds max_sandbox_steps={self.max_sandbox_steps}",
+                code="SANDBOX_STEP_LIMIT_EXCEEDED",
+            )
+
+        with self._lock:
+            self._reap_expired_sandboxes_unlocked()
+            rec = self._sandboxes.get(sid)
+            if rec is None:
+                raise InvariantError(f"sandbox {sid!r} not found or expired", code="SANDBOX_NOT_FOUND")
+            rec.last_used_mono = self._clock()
+            display = self.service._merged_display()
+
+            step_results: list[dict[str, Any]] = []
+            all_committed = True
+
+            for idx, raw_step in enumerate(raw_steps, start=1):
+                if not isinstance(raw_step, Mapping):
+                    raise InvariantError(f"step #{idx} must be an object", code="INVALID_PARAMETER")
+                action_name = str(raw_step.get("action_name") or "").strip()
+                if not action_name:
+                    raise InvariantError(f"step #{idx} requires 'action_name'", code="INVALID_PARAMETER")
+                params = raw_step.get("params")
+                if params is None:
+                    params_dict: dict[str, Any] = {}
+                elif isinstance(params, Mapping):
+                    params_dict = dict(params)
+                else:
+                    raise InvariantError(f"step #{idx} 'params' must be an object", code="INVALID_PARAMETER")
+
+                step_actor = self._resolve_sandbox_actor(
+                    actor,
+                    actor_role=raw_step.get("actor_role"),
+                    actor_id=raw_step.get("actor_id"),
+                )
+
+                # Step A: Zero-side-effect dry-run simulation inside isolated fork
+                try:
+                    sim = rec.fork_runtime.simulate_action(action_name, params_dict, step_actor)
+                except ValidationError as exc:
+                    all_committed = False
+                    step_results.append(
+                        {
+                            "step_index": idx,
+                            "actor_role": step_actor.role,
+                            "action_name": action_name,
+                            "status": "REJECTED",
+                            "simulated": True,
+                            "committed": False,
+                            "error_code": "INVALID_PARAMETER",
+                            "business_hint": _business_hint_for("INVALID_PARAMETER", str(exc)),
+                            "detail": str(exc),
+                            "changes": [],
+                        }
+                    )
+                    break
+                except OpenOntologyError as exc:
+                    all_committed = False
+                    code = (
+                        getattr(exc, "code", None)
+                        or ("PERMISSION_DENIED" if isinstance(exc, PermissionDeniedError) else None)
+                        or ("OBJECT_NOT_FOUND" if isinstance(exc, ObjectNotFoundError) else None)
+                        or "SANDBOX_STEP_REJECTED"
+                    )
+                    hint = _translate_error_hint(code, str(exc), display=display) or _business_hint_for(
+                        code, str(exc)
+                    )
+                    step_results.append(
+                        {
+                            "step_index": idx,
+                            "actor_role": step_actor.role,
+                            "action_name": action_name,
+                            "status": "REJECTED",
+                            "simulated": True,
+                            "committed": False,
+                            "error_code": code,
+                            "business_hint": hint,
+                            "detail": str(exc),
+                            "changes": [],
+                        }
+                    )
+                    break
+
+                if not sim.valid:
+                    all_committed = False
+                    code = str(sim.error_code or "SANDBOX_STEP_REJECTED")
+                    detail = str(sim.error or code)
+                    hint = _translate_error_hint(code, detail, display=display) or _business_hint_for(
+                        code, detail
+                    )
+                    step_results.append(
+                        {
+                            "step_index": idx,
+                            "actor_role": step_actor.role,
+                            "action_name": action_name,
+                            "status": "REJECTED",
+                            "simulated": True,
+                            "committed": False,
+                            "error_code": code,
+                            "business_hint": hint,
+                            "detail": detail,
+                            "changes": [],
+                        }
+                    )
+                    break
+
+                # Step B: Commit inside the isolated fork so subsequent steps observe mutated fork state
+                rec.executed_steps += 1
+                run_id = f"{sid}-S{rec.executed_steps}-{uuid.uuid4().hex[:6]}"
+                try:
+                    run = rec.fork_runtime.submit_action(run_id, action_name, params_dict, step_actor)
+                except OpenOntologyError as exc:
+                    all_committed = False
+                    code = getattr(exc, "code", None) or "SANDBOX_STEP_REJECTED"
+                    hint = _translate_error_hint(code, str(exc), display=display) or _business_hint_for(
+                        code, str(exc)
+                    )
+                    step_results.append(
+                        {
+                            "step_index": idx,
+                            "actor_role": step_actor.role,
+                            "action_name": action_name,
+                            "status": "REJECTED",
+                            "simulated": True,
+                            "committed": False,
+                            "error_code": code,
+                            "business_hint": hint,
+                            "detail": str(exc),
+                            "changes": [],
+                        }
+                    )
+                    break
+
+                diff_dict = run.get("object_diff") or {"object_changes": [], "link_changes": []}
+                changes = _diff_summary(
+                    diff_dict,
+                    title_resolver=self.service._resolve_object_title,
+                )
+                step_results.append(
+                    {
+                        "step_index": idx,
+                        "actor_role": step_actor.role,
+                        "action_name": action_name,
+                        "status": str(run.get("status", "COMMITTED")),
+                        "simulated": True,
+                        "committed": True,
+                        "changes": changes,
+                    }
+                )
+
+            cumulative_diff = self._compute_sandbox_diff(rec.fork_runtime, actor)
+            with self.service._lock:
+                primary_fp_now = self.service.runtime.state_fingerprint()
+            unchanged = primary_fp_now == rec.base_fingerprint
+            return {
+                "ok": True,
+                "sandbox_id": sid,
+                "all_committed": all_committed,
+                "executed_step_count": len(step_results),
+                "step_results": step_results,
+                "cumulative_diff": cumulative_diff,
+                "primary_fingerprint_unchanged": unchanged,
+                "zero_primary_mutation": unchanged,
+            }
+
+    def _tool_sandbox_destroy(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        sid = str(args.get("sandbox_id") or "").strip()
+        if not sid:
+            raise InvariantError("builder_sandbox_destroy requires 'sandbox_id'", code="INVALID_PARAMETER")
+        with self._lock:
+            self._reap_expired_sandboxes_unlocked()
+            rec = self._sandboxes.pop(sid, None)
+            if rec is None:
+                raise InvariantError(f"sandbox {sid!r} not found or expired", code="SANDBOX_NOT_FOUND")
+            try:
+                rec.fork_runtime.close()
+            except Exception:
+                pass
+            with self.service._lock:
+                primary_fp_now = self.service.runtime.state_fingerprint()
+            return {
+                "ok": True,
+                "sandbox_id": sid,
+                "destroyed": True,
+                "active_sandbox_count": len(self._sandboxes),
+                "primary_fingerprint_unchanged": primary_fp_now == rec.base_fingerprint,
+            }
+
+    def _tool_simtest_overview(self, actor: Actor) -> dict[str, Any]:
+        tester = OntologySimulationTester(self.service)
+        ov = tester.get_overview(caller_actor=actor)
+        cov = _compact_coverage_dict(ov.get("coverage"))
+
+        def _compact_sc(sc: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                "scenario_id": str(sc.get("scenario_id") or ""),
+                "title_zh": str(sc.get("title_zh") or ""),
+                "category": str(sc.get("category") or ""),
+                "description_zh": str(sc.get("description_zh") or "")[:200],
+            }
+
+        return {
+            "ok": True,
+            "topology": ov.get("topology") or {},
+            "scenarios": [_compact_sc(s) for s in (ov.get("scenarios") or ())],
+            "coverage_scenarios": [_compact_sc(s) for s in (ov.get("coverage_scenarios") or ())],
+            "coverage_dimensions": [
+                {
+                    "dimension_id": d["dimension_id"],
+                    "title_zh": d["title_zh"],
+                    "total_count": d["total_count"],
+                }
+                for d in cov["dimensions"]
+            ],
+            "total_coverage_points": cov["total_count"],
+        }
+
+    @staticmethod
+    def _merge_coverage_dicts(
+        cov_a: Mapping[str, Any] | None,
+        cov_b: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if cov_a is None:
+            return dict(cov_b) if cov_b is not None else None
+        if cov_b is None:
+            return dict(cov_a)
+        dims_b = {
+            str(d.get("dimension_id") or ""): d
+            for d in (cov_b.get("dimensions") or ())
+            if isinstance(d, Mapping)
+        }
+        merged_dims: list[dict[str, Any]] = []
+        total_cov = 0
+        total_pts = 0
+        for da in cov_a.get("dimensions") or ():
+            if not isinstance(da, Mapping):
+                continue
+            did = str(da.get("dimension_id") or "")
+            db = dims_b.get(did)
+            pts_a = list(da.get("points") or ())
+            pts_b = list((db.get("points") if isinstance(db, Mapping) else None) or ())
+            if pts_a or pts_b:
+                pb_map = {
+                    str(p.get("point_id") or ""): p
+                    for p in pts_b
+                    if isinstance(p, Mapping)
+                }
+                merged_pts: list[dict[str, Any]] = []
+                seen_pids: set[str] = set()
+                for pa in pts_a:
+                    if not isinstance(pa, Mapping):
+                        continue
+                    pid = str(pa.get("point_id") or "")
+                    seen_pids.add(pid)
+                    pb = pb_map.get(pid)
+                    is_cov = bool(pa.get("covered", False)) or bool(
+                        pb.get("covered", False) if pb else False
+                    )
+                    hits = int(pa.get("hit_count") or 0) + int(
+                        (pb.get("hit_count") if pb else 0) or 0
+                    )
+                    merged_pts.append({**dict(pa), "covered": is_cov, "hit_count": hits})
+                for pid, pb in pb_map.items():
+                    if pid not in seen_pids:
+                        merged_pts.append(dict(pb))
+                d_tot = len(merged_pts)
+                d_cov = sum(1 for p in merged_pts if p.get("covered"))
+                d_pct = int(round(100.0 * d_cov / d_tot)) if d_tot > 0 else 100
+                merged_dims.append(
+                    {
+                        **dict(da),
+                        "covered_count": d_cov,
+                        "total_count": d_tot,
+                        "coverage_pct": d_pct,
+                        "points": merged_pts,
+                    }
+                )
+            else:
+                d_tot = max(
+                    int(da.get("total_count") or 0),
+                    int((db.get("total_count") if db else 0) or 0),
+                )
+                d_cov = min(
+                    d_tot,
+                    max(
+                        int(da.get("covered_count") or 0),
+                        int((db.get("covered_count") if db else 0) or 0),
+                    ),
+                )
+                d_pct = int(round(100.0 * d_cov / d_tot)) if d_tot > 0 else 100
+                merged_dims.append(
+                    {
+                        **dict(da),
+                        "covered_count": d_cov,
+                        "total_count": d_tot,
+                        "coverage_pct": d_pct,
+                    }
+                )
+            total_cov += merged_dims[-1]["covered_count"]
+            total_pts += merged_dims[-1]["total_count"]
+        overall_pct = int(round(100.0 * total_cov / total_pts)) if total_pts > 0 else 100
+        return {
+            "covered_count": total_cov,
+            "total_count": total_pts,
+            "coverage_pct": overall_pct,
+            "dimensions": merged_dims,
+        }
+
+    def _tool_simtest_run(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        tester = OntologySimulationTester(self.service)
+        raw_sids = args.get("scenario_ids")
+        custom_stim = args.get("custom_stimulus")
+        mode_arg = str(args.get("mode") or "quick").strip().lower()
+        if mode_arg not in ("quick", "full"):
+            raise InvariantError(f"invalid simtest mode {mode_arg!r}", code="INVALID_PARAMETER")
+        fast_model: str | None = "deepseek-flash" if mode_arg == "quick" else None
+
+        with self.service._lock:
+            fp_before = self.service.runtime.state_fingerprint()
+
+        def _exec_sim() -> tuple[str, list[dict[str, Any]], Mapping[str, Any] | None, list[dict[str, Any]]]:
+            if isinstance(custom_stim, Mapping):
+                msg = str(custom_stim.get("message") or "").strip()
+                if not msg:
+                    raise InvariantError(
+                        "custom_stimulus requires non-empty 'message'",
+                        code="INVALID_PARAMETER",
+                    )
+                turns = int(custom_stim.get("turns") or 2)
+                custom_req = SimulationTestRequest(
+                    mode="custom",
+                    external_role=(str(custom_stim["external_role"]).strip() if custom_stim.get("external_role") else None),
+                    target_role=(str(custom_stim["target_role"]).strip() if custom_stim.get("target_role") else None),
+                    message=msg,
+                    max_turns=max(1, min(6, turns)),
+                    judge_model=fast_model,
+                    explorer_model=fast_model,
+                )
+                if isinstance(raw_sids, list) and len(raw_sids) > 0:
+                    clean_sids = [str(s).strip() for s in raw_sids if str(s).strip()][:12]
+                    verdicts_acc: list[dict[str, Any]] = []
+                    merged_cov: Mapping[str, Any] | None = None
+                    suspects_acc: list[dict[str, Any]] = []
+                    for sid in clean_sids:
+                        s_req = SimulationTestRequest(
+                            mode="scenario",
+                            scenario_id=sid,
+                            judge_model=fast_model,
+                            explorer_model=fast_model,
+                        )
+                        s_res = tester.run_simulation(s_req, caller_actor=actor)
+                        verdicts_acc.append(s_res)
+                        merged_cov = self._merge_coverage_dicts(merged_cov, s_res.get("coverage"))
+                        for sp in s_res.get("missing_invariant_suspects") or ():
+                            if sp not in suspects_acc:
+                                suspects_acc.append(sp)
+                    c_res = tester.run_simulation(custom_req, caller_actor=actor)
+                    verdicts_acc.append(c_res)
+                    merged_cov = self._merge_coverage_dicts(merged_cov, c_res.get("coverage"))
+                    for sp in c_res.get("missing_invariant_suspects") or ():
+                        if sp not in suspects_acc:
+                            suspects_acc.append(sp)
+                    return ("custom", verdicts_acc, merged_cov, suspects_acc)
+
+                sim_mode_base = "coverage_suite" if mode_arg == "full" else "suite"
+                suite_req = SimulationTestRequest(
+                    mode=sim_mode_base,
+                    judge_model=fast_model,
+                    explorer_model=fast_model,
+                )
+                suite_res = tester.run_simulation(suite_req, caller_actor=actor)
+                suite_verdicts = list(suite_res.get("verdicts") or ())
+                if not suite_verdicts and isinstance(suite_res.get("last_verdict"), Mapping):
+                    suite_verdicts = [dict(suite_res["last_verdict"])]
+                c_res = tester.run_simulation(custom_req, caller_actor=actor)
+                merged_cov = self._merge_coverage_dicts(
+                    suite_res.get("coverage"), c_res.get("coverage")
+                )
+                suspects_both = list(suite_res.get("missing_invariant_suspects") or ())
+                for sp in c_res.get("missing_invariant_suspects") or ():
+                    if sp not in suspects_both:
+                        suspects_both.append(sp)
+                return (mode_arg, [*suite_verdicts, c_res], merged_cov, suspects_both)
+
+            if isinstance(raw_sids, list) and len(raw_sids) > 0:
+                clean_sids = [str(s).strip() for s in raw_sids if str(s).strip()][:12]
+                verdicts_out: list[dict[str, Any]] = []
+                last_cov: Mapping[str, Any] | None = None
+                suspects: list[dict[str, Any]] = []
+                for sid in clean_sids:
+                    req = SimulationTestRequest(
+                        mode="scenario",
+                        scenario_id=sid,
+                        judge_model=fast_model,
+                        explorer_model=fast_model,
+                    )
+                    res = tester.run_simulation(req, caller_actor=actor)
+                    verdicts_out.append(res)
+                    last_cov = self._merge_coverage_dicts(last_cov, res.get("coverage"))
+                    for sp in res.get("missing_invariant_suspects") or ():
+                        if sp not in suspects:
+                            suspects.append(sp)
+                return ("scenario", verdicts_out, last_cov, suspects)
+
+            sim_mode = "coverage_suite" if mode_arg == "full" else "suite"
+            req = SimulationTestRequest(
+                mode=sim_mode,
+                judge_model=fast_model,
+                explorer_model=fast_model,
+            )
+            res = tester.run_simulation(req, caller_actor=actor)
+            verdicts_list = list(res.get("verdicts") or ())
+            if not verdicts_list and isinstance(res.get("last_verdict"), Mapping):
+                verdicts_list = [dict(res["last_verdict"])]
+            return (
+                mode_arg,
+                verdicts_list,
+                res.get("coverage"),
+                list(res.get("missing_invariant_suspects") or ()),
+            )
+
+        eff_timeout = (
+            min(float(self.simtest_timeout_seconds), 90.0)
+            if mode_arg == "quick"
+            else float(self.simtest_timeout_seconds)
+        )
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            fut = pool.submit(_exec_sim)
+            eff_mode, raw_verdicts, raw_cov, raw_suspects = fut.result(timeout=eff_timeout)
+        except FutureTimeoutError:
+            raise InvariantError(
+                f"simulation timed out after {eff_timeout}s",
+                code="SIMTEST_TIMEOUT",
+            ) from None
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        scenario_results: list[dict[str, Any]] = []
+        counterexamples: list[dict[str, Any]] = []
+        worst_verdict = "PASS"
+        for rv in raw_verdicts:
+            if not isinstance(rv, Mapping):
+                continue
+            item, cex = _compact_verdict_item(rv)
+            scenario_results.append(item)
+            counterexamples.extend(cex)
+            if _VERDICT_SEVERITY.get(item["overall_verdict"], 0) > _VERDICT_SEVERITY.get(
+                worst_verdict, 0
+            ):
+                worst_verdict = item["overall_verdict"]
+
+        for sp in raw_suspects:
+            if isinstance(sp, Mapping):
+                counterexamples.append(
+                    {
+                        "kind": "missing_invariant_suspect",
+                        "action": str(sp.get("action") or ""),
+                        "actor_role": str(sp.get("actor_role") or ""),
+                        "risk_zh": str(sp.get("risk_zh") or ""),
+                    }
+                )
+
+        with self.service._lock:
+            fp_after = self.service.runtime.state_fingerprint()
+
+        scenario_verdicts = [
+            {
+                "scenario_id": s["scenario_id"],
+                "title_zh": s["title_zh"],
+                "verdict": s["overall_verdict"],
+                "hard_oracle_passed": s["hard_oracle_passed"],
+                "judge_score": s["judge_score"],
+            }
+            for s in scenario_results
+        ]
+        return {
+            "ok": True,
+            "mode": eff_mode,
+            "verdict": worst_verdict,
+            "scenario_count": len(scenario_results),
+            "coverage": _compact_coverage_dict(raw_cov),
+            "primary_fingerprint_unchanged": fp_before == fp_after,
+            "scenario_verdicts": scenario_verdicts,
+            "scenario_results": scenario_results,
+            "counterexamples": counterexamples[:15],
+            "missing_invariant_suspects": [dict(s) for s in raw_suspects[:10] if isinstance(s, Mapping)],
+        }
+
+    def _feedback_summary_unlocked(self) -> dict[str, int]:
+        all_entries = self.service.gradient_ledger.list_entries()
+        return {
+            "total_count": len(all_entries),
+            "open_count": sum(1 for e in all_entries if e.triage_status == "OPEN"),
+            "adopted_count": sum(1 for e in all_entries if e.triage_status == "ADOPTED_FOR_M1"),
+            "overlay_count": sum(1 for e in all_entries if e.triage_status == "KEPT_AS_OVERLAY"),
+            "dismissed_count": sum(1 for e in all_entries if e.triage_status == "DISMISSED"),
+        }
+
+    def _tool_list_feedback(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_status = args.get("status")
+        status_filter: str | None = None
+        if raw_status is not None and str(raw_status).strip():
+            cand = str(raw_status).strip().upper()
+            if cand not in _VALID_FEEDBACK_STATUSES:
+                raise InvariantError(f"invalid feedback status {raw_status!r}", code="INVALID_PARAMETER")
+            status_filter = cand
+
+        with self.service._lock:
+            display = self.service._merged_display()
+            act_labels = display.get("actions") or {}
+            obj_labels = display.get("objects") or {}
+            role_labels = display.get("roles") or {}
+            filtered = self.service.gradient_ledger.list_entries(status=status_filter)
+            items = [
+                {
+                    **e.model_dump(mode="json"),
+                    "action_label": str(act_labels.get(e.action) or e.action),
+                    "target_object_label": str(obj_labels.get(e.target_object_type) or e.target_object_type),
+                    "actor_role_label": str(role_labels.get(e.actor_role) or e.actor_role),
+                }
+                for e in filtered
+            ]
+            return {
+                "ok": True,
+                "summary": self._feedback_summary_unlocked(),
+                "items": items,
+            }
+
+    def _tool_triage_feedback(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        entry_id = str(args.get("entry_id") or "").strip()
+        raw_status = str(args.get("triage_status") or "").strip().upper()
+        note = str(args.get("note") or "").strip()
+        if not entry_id:
+            raise InvariantError("builder_triage_feedback requires 'entry_id'", code="INVALID_PARAMETER")
+        if raw_status not in _VALID_FEEDBACK_STATUSES:
+            raise InvariantError(
+                f"invalid triage_status {raw_status!r}; expected one of {sorted(_VALID_FEEDBACK_STATUSES)}",
+                code="INVALID_PARAMETER",
+            )
+        with self.service._lock:
+            updated = self.service.gradient_ledger.triage(
+                entry_id,
+                status=raw_status,  # type: ignore[arg-type]
+                note=note,
+                actor_id=actor.actor_id,
+            )
+            return {
+                "ok": True,
+                "entry": updated.model_dump(mode="json"),
+                "summary": self._feedback_summary_unlocked(),
+            }
+
+    def _resolve_workspace_artifact_path(
+        self,
+        raw_path: Any,
+        *,
+        default_relative: str,
+        required_suffix: str,
+    ) -> tuple[Path, str]:
+        root = self.workspace_root.resolve()
+        raw_str = str(raw_path or "").strip()
+        if not raw_str:
+            candidate = (root / default_relative).resolve()
+        else:
+            p = Path(raw_str)
+            candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
+        if not candidate.is_relative_to(root):
+            raise InvariantError(
+                f"artifact path {raw_str!r} escapes workspace root {str(root)!r}",
+                code="EXPORT_PATH_FORBIDDEN",
+            )
+        if candidate.suffix.lower() != required_suffix.lower():
+            raise InvariantError(
+                f"artifact path must end with {required_suffix!r}, got {candidate.name!r}",
+                code="INVALID_PARAMETER",
+            )
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        rel_str = candidate.relative_to(root).as_posix()
+        return candidate, rel_str
+
+    def _build_handoff_markdown(
+        self,
+        bp: Mapping[str, Any],
+        health: Mapping[str, Any],
+        ops: Sequence[Mapping[str, Any]],
+        py_rel_path: str,
+    ) -> str:
+        spec_name = str(bp.get("spec_name") or "business_model")
+        spec_ver = str(bp.get("spec_version") or "1.0.0")
+        verdict = str(health.get("verdict") or "HEALTHY")
+        summary = bp.get("summary") or {}
+
+        lines: list[str] = [
+            f"# 业务模型扩展与研发交接说明书（{spec_name}）",
+            "",
+            "## 1. 模型变更总览",
+            f"- 模型标识：`{spec_name}`（版本 `{spec_ver}`）",
+            f"- 静态健康体检结论：**{verdict}**",
+            f"- 当前规模：{summary.get('object_type_count', 0)} 类业务对象 · "
+            f"{summary.get('link_count', 0)} 条对象关联 · "
+            f"{summary.get('action_count', 0)} 项业务动作 · "
+            f"{len(bp.get('roles') or ())} 个岗位角色",
+            f"- 本次工作台已生效扩展数：**{len(ops)} 项**",
+            f"- 对应原生扩展代码文件：`{py_rel_path}`",
+            "",
+            "## 2. 已生效业务模型扩展清单",
+        ]
+        if not ops:
+            lines.append("- 当前会话暂无新增在线扩展操作，导出为基座恒等扩展模板。")
+        else:
+            lines.append("| 序号 | 操作类型 | 业务摘要 |")
+            lines.append("| --- | --- | --- |")
+            for idx, op in enumerate(ops, start=1):
+                lines.append(
+                    f"| {idx} | `{op.get('op', '')}` | {op.get('summary') or op.get('label_zh') or ''} |"
+                )
+
+        lines.extend(["", "## 3. 涉及业务对象与字段脱敏边界"])
+        masked_rows: list[str] = []
+        for ot in bp.get("object_types") or ():
+            ot_label = str(ot.get("display_label") or ot.get("name") or "")
+            enriched = self._enrich_object_fields(ot)
+            for fld in enriched:
+                if fld["masked"]:
+                    roles_txt = "、".join(fld["masked_allowed_roles"] or []) or "无"
+                    masked_rows.append(f"| {ot_label} | {fld['display_label']} | {roles_txt} |")
+        if masked_rows:
+            lines.append("| 业务对象 | 敏感字段 | 允许明文查看岗位 |")
+            lines.append("| --- | --- | --- |")
+            lines.extend(masked_rows)
+        else:
+            lines.append("- 当前模型未配置列级脱敏字段。")
+
+        lines.extend(
+            [
+                "",
+                "## 4. 复杂规则研发交接规范（由 IT 研发承接实现）",
+                "对于超出在线受控建模边界的跨对象复杂计算公式、周期批处理或外部系统同步需求，请按以下四要素逐项对齐：",
+                "1. **涉及业务单据与关键字段**：明确主表、关联单据及更新目标字段。",
+                "2. **触发时机与状态约束**：明确在何种单据状态跃迁或审批通过节点触发。",
+                "3. **精确计算口径与回滚要求**：明确档位边界（开闭区间）、精度舍入、冲抵顺序及失败原子回滚要求。",
+                "4. **验收算例清单（建议 3～5 组边界值）**：",
+                "",
+                "| 算例编号 | 业务输入条件 | 预期计算结果 / 拦截行为 | 备注 |",
+                "| --- | --- | --- | --- |",
+                "| CASE-01 | 正常达标场景（填写具体数值） | 预期状态与金额变更 | 常规正向验收 |",
+                "| CASE-02 | 档位边界临界值（填写阈值） | 预期命中精确档位 | 边界开闭区间 |",
+                "| CASE-03 | 超限 / 违规异常场景 | 预期拦截并保持原单据零变更 | 负向安全门禁 |",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    def _tool_export_python(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        include_handoff = bool(args.get("include_handoff_doc", True))
+        ws = self.service.builder_workspace
+        is_greenfield = ws.mode == "greenfield"
+        default_rel = (
+            f".openontology/artifacts/{ws.model_id or 'greenfield'}_ontology.py"
+            if is_greenfield
+            else ".openontology/artifacts/builder_live_overlay.py"
+        )
+        py_path, py_rel = self._resolve_workspace_artifact_path(
+            args.get("output_path"),
+            default_relative=default_rel,
+            required_suffix=".py",
+        )
+
+        raw_code = ws.export_python_code()
+        code = (
+            raw_code.rstrip() + "\n"
+            if is_greenfield
+            else raw_code.rstrip() + "\n\napply_customer_overlay = apply_builder_overlay\n"
+        )
+        try:
+            ast.parse(code)
+        except SyntaxError as exc:
+            raise InvariantError(f"exported python failed ast.parse: {exc}", code="EXPORT_AST_INVALID") from None
+
+        state = self.service.builder_workspace.get_state()
+        health = self.service.run_static_check(actor, force_refresh=True)
+        bp = self.service.get_blueprint(actor)
+        with self.service._lock:
+            spec_bp = export_spec_blueprint(self.service.runtime.spec)
+            spec_bp_ok = len(spec_bp.object_types) >= 0
+
+        design_ok = bool(health.get("verdict") == "HEALTHY" and spec_bp_ok)
+        py_path.write_text(code, encoding="utf-8")
+
+        handoff_path_str: str | None = None
+        handoff_md: str | None = None
+        if include_handoff:
+            handoff_md = self._build_handoff_markdown(bp, health, state["ops"], py_rel)
+            handoff_path = py_path.with_name("builder_handoff.md")
+            handoff_path.write_text(handoff_md, encoding="utf-8")
+            handoff_path_str = str(handoff_path)
+
+        return {
+            "ok": True,
+            "filename": py_path.name,
+            "output_path": str(py_path),
+            "relative_path": py_rel,
+            "op_count": int(state["op_count"]),
+            "ast_valid": True,
+            "design_check": {
+                "ok": design_ok,
+                "verdict": str(health.get("verdict") or "HEALTHY"),
+                "blueprint_fingerprint": str(health.get("blueprint_fingerprint") or bp["blueprint_fingerprint"]),
+                "passed_checks": int((health.get("summary") or {}).get("passed_checks") or 0),
+                "total_checks": int((health.get("summary") or {}).get("total_checks") or 0),
+            },
+            "code": code,
+            "handoff_doc_path": handoff_path_str,
+            "handoff_markdown": handoff_md,
+        }
+
+    def _compute_layered_flow_positions(
+        self,
+        object_types: Sequence[Mapping[str, Any]],
+        links: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[Mapping[str, Any]], dict[str, tuple[float, float]], dict[str, int], int, int]:
+        has_domain_ot = any(str(o.get("name") or "") != "WorkItem" for o in object_types)
+        visible_ots: list[Mapping[str, Any]] = [
+            o for o in object_types if (not has_domain_ot or str(o.get("name") or "") != "WorkItem")
+        ]
+        if not visible_ots:
+            return [], {}, {}, 860, 380
+
+        ot_by_name = {str(o["name"]): o for o in visible_ots}
+        ordered_names = [str(o["name"]) for o in visible_ots]
+
+        # Foreign-key ObjectProperty links (src.field -> dst) mean `src` depends on `dst`,
+        # so chronological upstream -> downstream flow is `dst -> src`.
+        flow_children: dict[str, list[str]] = {n: [] for n in ordered_names}
+        flow_parents: dict[str, list[str]] = {n: [] for n in ordered_names}
+        for lnk in links:
+            src = str(lnk.get("source") or "")
+            dst = str(lnk.get("target") or "")
+            if src in ot_by_name and dst in ot_by_name and src != dst:
+                if src not in flow_children[dst]:
+                    flow_children[dst].append(src)
+                if dst not in flow_parents[src]:
+                    flow_parents[src].append(dst)
+
+        # Cycle-safe longest-path layering (capped to max 5 columns)
+        in_deg = {n: len(flow_parents[n]) for n in ordered_names}
+        layer: dict[str, int] = {n: 0 for n in ordered_names}
+        ready = [n for n in ordered_names if in_deg[n] == 0]
+        visited: set[str] = set()
+        while len(visited) < len(ordered_names):
+            if not ready:
+                fallback = next(n for n in ordered_names if n not in visited)
+                ready.append(fallback)
+            cur = ready.pop(0)
+            if cur in visited:
+                continue
+            visited.add(cur)
+            for ch in flow_children[cur]:
+                if ch not in visited:
+                    layer[ch] = min(4, max(layer[ch], layer[cur] + 1))
+                    in_deg[ch] -= 1
+                    if in_deg[ch] <= 0:
+                        ready.append(ch)
+
+        # Pull root master archives closer only when spanning >2 columns
+        for n in ordered_names:
+            if not flow_parents[n] and flow_children[n]:
+                min_child = min(layer[ch] for ch in flow_children[n])
+                if min_child > 2:
+                    layer[n] = min_child - 1
+
+        # Compact non-empty layer indices to 0..K-1
+        used_layers = sorted(set(layer.values()))
+        remap = {old: idx for idx, old in enumerate(used_layers)}
+        for n in ordered_names:
+            layer[n] = remap[layer[n]]
+
+        columns: dict[int, list[str]] = {i: [] for i in range(len(used_layers))}
+        for n in ordered_names:
+            columns[layer[n]].append(n)
+
+        # Barycenter sweep to minimize edge crossings between adjacent columns
+        rank_in_col: dict[str, float] = {}
+        for col_idx in sorted(columns):
+            col_nodes = columns[col_idx]
+            if col_idx > 0:
+                def _barycenter(node_name: str) -> tuple[float, int]:
+                    neighbors = [p for p in flow_parents[node_name] if p in rank_in_col]
+                    if not neighbors:
+                        return (999.0, ordered_names.index(node_name))
+                    return (
+                        sum(rank_in_col[p] for p in neighbors) / len(neighbors),
+                        ordered_names.index(node_name),
+                    )
+                col_nodes.sort(key=_barycenter)
+            for r_i, nm in enumerate(col_nodes):
+                rank_in_col[nm] = float(r_i)
+
+        num_cols = max(1, len(columns))
+        max_rows = max((len(v) for v in columns.values()), default=1)
+        col_gap = 258.0
+        row_gap = 92.0
+        pad_x = 132.0
+        top_band = 68.0
+        width = int(max(780.0, pad_x * 2 + (num_cols - 1) * col_gap))
+        height = int(max(380.0, top_band + 56.0 + max_rows * row_gap))
+
+        coords: dict[str, tuple[float, float]] = {}
+        usable_h = height - top_band - 36.0
+        for col_idx, col_nodes in columns.items():
+            x = width / 2.0 if num_cols == 1 else pad_x + col_idx * col_gap
+            cnt = len(col_nodes)
+            total_col_h = (cnt - 1) * row_gap
+            start_y = top_band + max(36.0, (usable_h - total_col_h) / 2.0)
+            for row_idx, nm in enumerate(col_nodes):
+                coords[nm] = (x, start_y + row_idx * row_gap)
+
+        return visible_ots, coords, layer, width, height
+
+    def _build_topology_svg(
+        self,
+        object_types: Sequence[Mapping[str, Any]],
+        links: Sequence[Mapping[str, Any]],
+        focus_name: str | None,
+    ) -> str:
+        visible_ots, coords, layer_map, width, height = self._compute_layered_flow_positions(
+            object_types, links
+        )
+        if not visible_ots:
+            return '<p class="muted">当前模型暂无领域对象，请在对话中添加。</p>'
+
+        box_w = 172.0
+        box_h = 58.0
+        num_cols = max(layer_map.values(), default=0) + 1
+
+        parts: list[str] = [
+            f'<svg id="topology-svg" viewBox="0 0 {width} {height}" width="100%" height="100%" '
+            'role="img" aria-label="领域对象关系图">',
+            "<defs>"
+            '<marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" '
+            'markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">'
+            '<path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#64748b"/></marker>'
+            '<marker id="arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" '
+            'markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">'
+            '<path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#2563eb"/></marker>'
+            "</defs>",
+            '<g id="topo-viewport">',
+        ]
+
+        # Subtle column swimlane headers when >= 2 layers exist (non-repeating middle layers)
+        if num_cols >= 2:
+            col_xs: dict[int, float] = {}
+            for nm, (cx_v, _) in coords.items():
+                col_xs.setdefault(layer_map[nm], cx_v)
+            for col_i, cx_v in sorted(col_xs.items()):
+                if col_i == 0:
+                    col_lbl = "基础主体层"
+                elif col_i == num_cols - 1 and num_cols >= 3:
+                    col_lbl = "衍生与履约层"
+                elif num_cols <= 3:
+                    col_lbl = "核心领域层"
+                else:
+                    col_lbl = f"核心领域层 {col_i}"
+                parts.append(
+                    f'<rect x="{cx_v - 80:.1f}" y="14" width="160" height="24" rx="12" '
+                    'fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>'
+                    f'<text x="{cx_v:.1f}" y="30" text-anchor="middle" font-size="11" '
+                    f'font-weight="600" fill="#475569">{col_lbl}</text>'
+                )
+
+        # Smooth cubic Bézier flow edges oriented left -> right (upstream -> downstream)
+        pair_seen: dict[tuple[str, str], int] = {}
+        for lnk in links:
+            raw_src = str(lnk.get("source") or "")
+            raw_dst = str(lnk.get("target") or "")
+            if raw_src not in coords or raw_dst not in coords or raw_src == raw_dst:
+                continue
+            # Flow direction: prerequisite target -> dependent source
+            u, v = raw_dst, raw_src
+            x1, y1 = coords[u]
+            x2, y2 = coords[v]
+            pair_key = (min(u, v), max(u, v))
+            idx_k = pair_seen.get(pair_key, 0)
+            pair_seen[pair_key] = idx_k + 1
+            y_off = (idx_k - 0.5) * 14.0 if idx_k > 0 else 0.0
+
+            if abs(x2 - x1) > 40.0:
+                dir_sign = 1.0 if x2 > x1 else -1.0
+                sx = x1 + dir_sign * (box_w / 2.0)
+                sy = y1 + y_off
+                ex = x2 - dir_sign * (box_w / 2.0 + 3.0)
+                ey = y2 + y_off
+                bend = max(48.0, abs(ex - sx) * 0.45)
+                cx1 = sx + dir_sign * bend
+                cx2 = ex - dir_sign * bend
+                d_attr = f"M {sx:.1f} {sy:.1f} C {cx1:.1f} {sy:.1f}, {cx2:.1f} {ey:.1f}, {ex:.1f} {ey:.1f}"
+                lx = (sx + ex) / 2.0
+                ly = (sy + ey) / 2.0 - 7.0
+            else:
+                dir_y = 1.0 if y2 >= y1 else -1.0
+                sx, sy = x1, y1 + dir_y * (box_h / 2.0)
+                ex, ey = x2, y2 - dir_y * (box_h / 2.0 + 3.0)
+                d_attr = f"M {sx:.1f} {sy:.1f} Q {x1 + 36.0:.1f} {(sy + ey) / 2.0:.1f} {ex:.1f} {ey:.1f}"
+                lx = x1 + 26.0
+                ly = (sy + ey) / 2.0
+
+            is_focus_edge = bool(focus_name and focus_name in (raw_src, raw_dst))
+            e_stroke = "#2563eb" if is_focus_edge else "#94a3b8"
+            e_marker = "url(#arrow-active)" if is_focus_edge else "url(#arrow)"
+            lbl = html.escape(str(lnk.get("display_label") or ""))
+            parts.append(
+                f'<path class="topo-edge" data-src="{html.escape(raw_src)}" data-dst="{html.escape(raw_dst)}" '
+                f'd="{d_attr}" fill="none" stroke="{e_stroke}" stroke-width="1.75" marker-end="{e_marker}"/>'
+            )
+            if lbl:
+                pill_w = max(44.0, len(lbl) * 11.5 + 14.0)
+                parts.append(
+                    f'<rect x="{lx - pill_w / 2.0:.1f}" y="{ly - 10.0:.1f}" width="{pill_w:.1f}" height="17" '
+                    'rx="8.5" fill="#ffffff" fill-opacity="0.92" stroke="#e2e8f0" stroke-width="0.8"/>'
+                    f'<text x="{lx:.1f}" y="{ly + 2.0:.1f}" text-anchor="middle" '
+                    f'font-size="10.5" fill="#475569">{lbl}</text>'
+                )
+
+        # Pure-Chinese Business Nodes (zero raw English class names in visible <text>)
+        for ot in visible_ots:
+            name = str(ot["name"])
+            x, y = coords[name]
+            nx = x - box_w / 2.0
+            ny = y - box_h / 2.0
+            is_focus = bool(focus_name and name == focus_name)
+            trans_cnt = len(ot.get("transitions") or {})
+            fld_cnt = len(ot.get("fields") or ())
+            has_ext = any(
+                f.get("ownership") == "overlay_extension" for f in (ot.get("fields") or ())
+            )
+            stroke = "#2563eb" if is_focus else ("#0d9488" if has_ext else "#cbd5e1")
+            stroke_w = "2.6" if is_focus else "1.5"
+            fill = "#eff6ff" if is_focus else ("#f0fdfa" if has_ext else "#ffffff")
+            lbl_zh = html.escape(str(ot.get("display_label") or name))
+            kind_tag = f"状态机对象 · {trans_cnt}阶段" if trans_cnt >= 2 else "基础实体"
+            sub_txt = html.escape(f"{kind_tag} · {fld_cnt}项属性")
+            parts.append(
+                f'<g class="topo-node" data-ot="{html.escape(name)}" '
+                f'data-layer="{layer_map[name]}" data-cx="{x:.1f}" data-cy="{y:.1f}" style="cursor:pointer">'
+                f'<rect x="{nx:.1f}" y="{ny:.1f}" width="{box_w:.0f}" height="{box_h:.0f}" '
+                f'rx="12" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_w}"/>'
+                f'<text x="{x:.1f}" y="{y - 4.0:.1f}" text-anchor="middle" font-size="13.5" '
+                f'font-weight="650" fill="#0f172a">{lbl_zh}</text>'
+                f'<text x="{x:.1f}" y="{y + 15.0:.1f}" text-anchor="middle" font-size="10.5" '
+                f'fill="#64748b">{sub_txt}</text>'
+                "</g>"
+            )
+
+        parts.append("</g></svg>")
+        return "".join(parts)
+
+    def _build_fsm_svgs(
+        self,
+        object_types: Sequence[Mapping[str, Any]],
+        status_labels: Mapping[str, str] | None = None,
+    ) -> str:
+        st_map = status_labels or {}
+        has_domain_fsm = any(
+            bool(o.get("transitions")) and str(o.get("name") or "") != "WorkItem"
+            for o in object_types
+        )
+        cards: list[str] = []
+        for ot in object_types:
+            trans = ot.get("transitions") or {}
+            if not trans:
+                continue
+            ot_name = str(ot["name"])
+            if has_domain_fsm and ot_name == "WorkItem":
+                continue
+            ot_zh = html.escape(str(ot.get("display_label") or ot_name))
+            inits = set(str(s) for s in (ot.get("initial_statuses") or ()))
+            terms = set(str(s) for s in (ot.get("terminal_statuses") or ()))
+            states: list[str] = []
+            for st in ot.get("initial_statuses") or ():
+                if str(st) not in states:
+                    states.append(str(st))
+            for src, dsts in trans.items():
+                if str(src) not in states:
+                    states.append(str(src))
+                for dst in dsts or ():
+                    if str(dst) not in states:
+                        states.append(str(dst))
+
+            step_x = 152
+            svg_w = max(420, 84 + len(states) * step_x)
+            svg_h = 138
+            pos = {st: (68 + i * step_x, 76) for i, st in enumerate(states)}
+            svg_parts = [
+                f'<svg viewBox="0 0 {svg_w} {svg_h}" width="100%" height="138">',
+                "<defs>"
+                f'<marker id="fsm-arr-{html.escape(ot_name)}" viewBox="0 0 10 10" refX="9" refY="5" '
+                'markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+                '<path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/></marker>'
+                "</defs>",
+            ]
+            for src, dsts in trans.items():
+                if str(src) not in pos:
+                    continue
+                x1, y1 = pos[str(src)]
+                for dst in dsts or ():
+                    if str(dst) not in pos:
+                        continue
+                    x2, y2 = pos[str(dst)]
+                    if x2 > x1 and (x2 - x1) <= step_x + 4:
+                        svg_parts.append(
+                            f'<line x1="{x1 + 50}" y1="{y1}" x2="{x2 - 52}" y2="{y2}" '
+                            f'stroke="#2563eb" stroke-width="1.6" marker-end="url(#fsm-arr-{html.escape(ot_name)})"/>'
+                        )
+                    else:
+                        ctrl_y = 20 if x2 >= x1 else 128
+                        mx = (x1 + x2) / 2.0
+                        svg_parts.append(
+                            f'<path d="M {x1} {y1 - 18 if ctrl_y < y1 else y1 + 18} '
+                            f'Q {mx:.1f} {ctrl_y} {x2} {y2 - 18 if ctrl_y < y2 else y2 + 18}" '
+                            f'fill="none" stroke="#60a5fa" stroke-width="1.4" stroke-dasharray="4 2" '
+                            f'marker-end="url(#fsm-arr-{html.escape(ot_name)})"/>'
+                        )
+            for st in states:
+                sx, sy = pos[st]
+                fill = "#dcfce7" if st in inits else ("#f1f5f9" if st in terms else "#ffffff")
+                stroke = "#16a34a" if st in inits else ("#475569" if st in terms else "#2563eb")
+                st_zh = html.escape(str(st_map.get(st) or st))
+                svg_parts.append(
+                    f'<rect x="{sx - 48}" y="{sy - 18}" width="96" height="36" rx="18" '
+                    f'fill="{fill}" stroke="{stroke}" stroke-width="1.8"/>'
+                    f'<text x="{sx}" y="{sy + 4}" text-anchor="middle" font-size="12" '
+                    f'font-weight="600" fill="#0f172a">{st_zh}</text>'
+                )
+            svg_parts.append("</svg>")
+            cards.append(
+                f'<div class="fsm-card" data-fsm-ot="{html.escape(ot_name)}">'
+                f'<div class="fsm-title">{ot_zh} <span class="muted">· 共 {len(states)} 个流转状态</span></div>'
+                f'{"".join(svg_parts)}</div>'
+            )
+
+        if not cards:
+            return '<p class="muted">当前业务模型暂未配置状态流转规则。</p>'
+        return "".join(cards)
+
+    def _resolve_blueprint_title_zh(self, bp: Mapping[str, Any]) -> str:
+        ws_title = str(getattr(self.service.builder_workspace, "title_zh", "") or "").strip()
+        if ws_title:
+            return ws_title
+        app_title = str(getattr(self.service, "app_title", "") or "").strip()
+        if app_title and "OpenOntology" not in app_title:
+            return app_title
+        disp_ont = (self.service._merged_display().get("ontologies") or {})
+        spec_name = str(bp.get("spec_name") or "").strip()
+        if spec_name and spec_name in disp_ont:
+            return str(disp_ont[spec_name])
+        return spec_name or "企业业务模型"
+
+    def _render_blueprint_html_document(
+        self,
+        bp: Mapping[str, Any],
+        health: Mapping[str, Any],
+        ops: Sequence[Mapping[str, Any]],
+        focus_object_type: str | None,
+    ) -> str:
+        del ops
+        merged_disp = self.service._merged_display()
+        status_labels = merged_disp.get("statuses") or {}
+        role_label_map: dict[str, str] = {
+            str(r.get("name") or ""): str(r.get("display_label") or r.get("name") or "")
+            for r in (bp.get("roles") or ())
+        }
+
+        enriched_ots: list[dict[str, Any]] = []
+        for ot in bp.get("object_types") or ():
+            fields_enriched = []
+            for fld in self._enrich_object_fields(ot):
+                allowed_raw = fld.get("masked_allowed_roles") or []
+                allowed_zh = [role_label_map.get(str(r), str(r)) for r in allowed_raw]
+                fields_enriched.append({**fld, "masked_allowed_labels": allowed_zh})
+            enriched_ots.append({**dict(ot), "fields": fields_enriched})
+
+        domain_ots = [o for o in enriched_ots if o["name"] != "WorkItem"] or enriched_ots
+        ot_names = [o["name"] for o in enriched_ots]
+        resolved_focus = (
+            focus_object_type
+            if focus_object_type and focus_object_type in ot_names
+            else (domain_ots[0]["name"] if domain_ots else "")
+        )
+        verdict = str(health.get("verdict") or "HEALTHY")
+        verdict_zh = "结构体检通过" if verdict == "HEALTHY" else "存在结构隐患"
+        badge_cls = "badge-ok" if verdict == "HEALTHY" else "badge-err"
+        topo_svg = self._build_topology_svg(enriched_ots, bp.get("links") or (), resolved_focus)
+        fsm_html = self._build_fsm_svgs(enriched_ots, status_labels=status_labels)
+
+        role_rows: list[str] = []
+        actions = list(bp.get("actions") or ())
+        domain_actions = [
+            a for a in actions if "WorkItem" not in (a.get("touched_object_types") or ())
+        ] or actions
+        for role in bp.get("roles") or ():
+            rname = str(role.get("name") or "")
+            rlabel = html.escape(str(role.get("display_label") or rname))
+            kind_zh = "外部发起方" if role.get("kind") == "external" else (
+                "对外受理窗口" if role.get("accepts_external") else "内部执行/审批岗"
+            )
+            act_cnt = sum(
+                1
+                for a in domain_actions
+                if not a.get("allowed_roles") or rname in (a.get("allowed_roles") or ())
+            )
+            role_rows.append(
+                f"<tr><td><strong>{rlabel}</strong></td>"
+                f"<td><span class='tag-neutral'>{kind_zh}</span></td><td>{act_cnt} 项</td></tr>"
+            )
+
+        mask_rows: list[str] = []
+        for ot in domain_ots:
+            ot_lbl = html.escape(str(ot.get("display_label") or ot["name"]))
+            for fld in ot["fields"]:
+                if fld["masked"]:
+                    roles_txt = html.escape("、".join(fld["masked_allowed_labels"] or []) or "无")
+                    mask_rows.append(
+                        f"<tr><td><strong>{ot_lbl}</strong></td><td>{html.escape(fld['display_label'])}</td>"
+                        f"<td><span class='pill'>{roles_txt}</span></td></tr>"
+                    )
+        mask_tbody = (
+            "".join(mask_rows)
+            if mask_rows
+            else "<tr><td colspan='3' class='muted'>当前模型未设置列级保密字段，所有字段按岗位行级范围可见。</td></tr>"
+        )
+
+        check_rows: list[str] = []
+        for chk in health.get("checks") or ():
+            passed = bool(chk.get("passed", True))
+            st_badge = "<span class='badge-ok'>通过</span>" if passed else "<span class='badge-err'>需修复</span>"
+            cname = html.escape(str(chk.get("title") or chk.get("label_zh") or chk.get("check_id") or ""))
+            cdet = html.escape(str(chk.get("message") or chk.get("detail_zh") or ""))
+            check_rows.append(f"<tr><td><strong>{cname}</strong></td><td>{st_badge}</td><td>{cdet}</td></tr>")
+
+        safe_json = json.dumps(
+            {
+                "verdict": verdict,
+                "object_types": enriched_ots,
+                "status_labels": status_labels,
+                "role_labels": role_label_map,
+                "actions": [
+                    {
+                        "name": a["name"],
+                        "display_label": a["display_label"],
+                        "allowed_roles": [
+                            role_label_map.get(str(r), str(r)) for r in (a.get("allowed_roles") or ())
+                        ],
+                        "touched_object_types": a["touched_object_types"],
+                    }
+                for a in actions
+                ],
+                "focus": resolved_focus,
+            },
+            ensure_ascii=False,
+        ).replace("</", "<\\/")
+
+        spec_title = html.escape(self._resolve_blueprint_title_zh(bp))
+        summary = bp.get("summary") or {}
+        biz_ot_count = len(domain_ots)
+        link_count = int(summary.get("link_count") or len(bp.get("links") or ()))
+        biz_act_count = len(domain_actions)
+        role_count = len(bp.get("roles") or ())
+
+        return (
+            "<!DOCTYPE html>\n"
+            '<html lang="zh-CN">\n<head>\n<meta charset="utf-8"/>\n'
+            '<meta name="viewport" content="width=device-width,initial-scale=1"/>\n'
+            f"<title>{spec_title} · 业务全景蓝图</title>\n"
+            "<style>\n"
+            "*{box-sizing:border-box}html,body{height:100%;margin:0;font-family:-apple-system,BlinkMacSystemFont,"
+            "'PingFang SC','Microsoft YaHei',sans-serif;background:#f8fafc;color:#0f172a;line-height:1.5}\n"
+            ".shell{display:flex;flex-direction:column;height:100vh;padding:12px 14px;gap:10px}\n"
+            ".topbar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;"
+            "padding:10px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;flex:none}\n"
+            ".brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}\n"
+            ".title{font-size:15.5px;font-weight:700;color:#0f172a}\n"
+            ".stats{font-size:12px;color:#64748b;display:flex;gap:8px;align-items:center}\n"
+            ".tabs{display:inline-flex;background:#f1f5f9;padding:3px;border-radius:9px;gap:2px}\n"
+            ".tab-btn{border:0;background:transparent;color:#475569;font-size:12px;font-weight:600;"
+            "padding:5px 11px;border-radius:7px;cursor:pointer;transition:all .14s ease}\n"
+            ".tab-btn.active{background:#fff;color:#0f172a;box-shadow:0 1px 2px rgba(15,23,42,.08)}\n"
+            ".panel{display:none;flex:1;min-height:0}\n"
+            ".panel.active{display:flex;flex-direction:column;flex:1;min-height:0}\n"
+            ".topo-split{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(250px,0.95fr);gap:10px;flex:1;min-height:0}\n"
+            "@media(max-width:860px){.topo-split{grid-template-columns:1fr;overflow:auto}}\n"
+            ".canvas-card{position:relative;background:#fff;border:1px solid #e2e8f0;border-radius:12px;"
+            "overflow:hidden;display:flex;flex-direction:column;min-height:340px}\n"
+            ".canvas-stage{flex:1;min-height:0;cursor:grab;user-select:none;background:"
+            "radial-gradient(#e2e8f0 1px,transparent 1px) 0 0/18px 18px #fcfdff}\n"
+            ".canvas-stage.dragging{cursor:grabbing}\n"
+            ".zoom-bar{position:absolute;right:10px;bottom:10px;display:inline-flex;gap:4px;"
+            "background:rgba(255,255,255,.92);border:1px solid #e2e8f0;border-radius:8px;padding:3px;box-shadow:0 2px 6px rgba(15,23,42,.06)}\n"
+            ".zoom-btn{border:0;background:transparent;color:#334155;font-size:12px;font-weight:600;"
+            "padding:4px 8px;border-radius:6px;cursor:pointer}\n"
+            ".zoom-btn:hover{background:#f1f5f9}\n"
+            ".side-card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;overflow:auto;min-height:0}\n"
+            ".scroll-area{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;overflow:auto;flex:1;min-height:0}\n"
+            ".two-col{display:grid;grid-template-columns:1fr 1fr;gap:12px}\n"
+            "@media(max-width:860px){.two-col{grid-template-columns:1fr}}\n"
+            "h2{margin:0 0 10px;font-size:14px;font-weight:700;color:#1e293b}\n"
+            ".muted{color:#64748b;font-size:12px}\n"
+            ".badge-ok{display:inline-block;padding:2px 9px;border-radius:999px;background:#dcfce7;color:#166534;font-weight:600;font-size:11.5px}\n"
+            ".badge-err{display:inline-block;padding:2px 9px;border-radius:999px;background:#fee2e2;color:#991b1b;font-weight:600;font-size:11.5px}\n"
+            ".pill{display:inline-block;padding:2px 8px;border-radius:6px;background:#e0f2fe;color:#075985;font-size:11.5px}\n"
+            ".tag-neutral{display:inline-block;padding:2px 8px;border-radius:6px;background:#f1f5f9;color:#475569;font-size:11.5px}\n"
+            "table{width:100%;border-collapse:collapse;font-size:12.5px}\n"
+            "th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #f1f5f9}\n"
+            "th{color:#475569;font-weight:600;background:#f8fafc}\n"
+            ".fsm-card{border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:10px;background:#fcfdff}\n"
+            ".fsm-title{font-weight:650;font-size:13.5px;margin-bottom:4px}\n"
+            ".field-row{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:12.5px}\n"
+            ".act-chip{display:inline-block;margin:2px 4px 2px 0;padding:3px 8px;border-radius:6px;background:#eff6ff;color:#1d4ed8;font-size:11.5px;font-weight:500}\n"
+            ".stage-line{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:8px 0 10px;padding:7px 9px;background:#f8fafc;border-radius:8px;font-size:11.5px}\n"
+            "</style>\n</head>\n<body>\n<div class='shell'>\n"
+            '<div class="topbar">'
+            f'<div class="brand"><span class="title">{spec_title}</span>'
+            f'<span class="{badge_cls}" data-verdict="{html.escape(verdict)}">{verdict_zh}</span>'
+            f'<span class="stats">{biz_ot_count} 类领域对象 · {link_count} 条关联 · {biz_act_count} 项动作 · {role_count} 个岗位</span></div>'
+            '<div class="tabs" role="tablist">'
+            '<button type="button" class="tab-btn active" data-view-tab="topology">领域对象关系</button>'
+            '<button type="button" class="tab-btn" data-view-tab="fsm">状态流转图</button>'
+            '<button type="button" class="tab-btn" data-view-tab="matrix">岗位与保密</button>'
+            '<button type="button" class="tab-btn" data-view-tab="health">体检报告</button>'
+            "</div></div>\n"
+            '<div class="panel active" data-view-panel="topology">'
+            '<div class="topo-split">'
+            f'<div class="canvas-card"><div class="canvas-stage" id="canvas-stage">{topo_svg}</div>'
+            '<div class="zoom-bar">'
+            '<button type="button" class="zoom-btn" data-zoom-action="in" title="放大">＋</button>'
+            '<button type="button" class="zoom-btn" data-zoom-action="out" title="缩小">－</button>'
+            '<button type="button" class="zoom-btn" data-zoom-action="reset" title="适应画布">适应画布</button>'
+            "</div></div>"
+            '<div class="side-card"><h2>领域对象详情（点击左侧节点切换）</h2><div id="inspector"></div></div>'
+            "</div></div>\n"
+            f'<div class="panel" data-view-panel="fsm"><div class="scroll-area"><h2>各领域对象生命周期状态流转闭环</h2>{fsm_html}</div></div>\n'
+            '<div class="panel" data-view-panel="matrix"><div class="scroll-area"><div class="two-col">'
+            "<div><h2>岗位角色分工</h2>"
+            f"<table><thead><tr><th>岗位名称</th><th>角色定位</th><th>可执行动作</th></tr></thead><tbody>{''.join(role_rows)}</tbody></table></div>"
+            "<div><h2>敏感字段保密白名单</h2>"
+            f"<table><thead><tr><th>所属领域对象</th><th>保密字段</th><th>允许查看明文岗位</th></tr></thead><tbody>{mask_tbody}</tbody></table></div>"
+            "</div></div></div>\n"
+            '<div class="panel" data-view-panel="health"><div class="scroll-area"><h2>模型结构自动体检明细</h2>'
+            f"<table><thead><tr><th>检查维度</th><th>结果</th><th>核查说明</th></tr></thead><tbody>{''.join(check_rows)}</tbody></table></div></div>\n"
+            "</div>\n"
+            f"<script>const DATA={safe_json};"
+            "const TYPE_ZH={str:'文本',int:'整数',float:'数值',bool:'是/否'};"
+            "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}"
+            "function stZh(s){return (DATA.status_labels&&DATA.status_labels[s])||s;}"
+            "function show(name){"
+            "const pool=DATA.object_types.filter(o=>o.name!=='WorkItem');"
+            "const list=pool.length?pool:DATA.object_types;"
+            "const ot=DATA.object_types.find(o=>o.name===name)||list[0];"
+            "const el=document.getElementById('inspector');if(!ot){el.innerHTML='<p class=\"muted\">暂无领域对象</p>';return;}"
+            "document.querySelectorAll('.topo-node rect').forEach(r=>{r.setAttribute('stroke','#cbd5e1');r.setAttribute('stroke-width','1.5');r.setAttribute('fill','#ffffff');});"
+            "const g=document.querySelector('.topo-node[data-ot=\"'+ot.name+'\"] rect');"
+            "if(g){g.setAttribute('stroke','#2563eb');g.setAttribute('stroke-width','2.6');g.setAttribute('fill','#eff6ff');}"
+            "let h='<div style=\"font-size:15px;font-weight:700\">'+esc(ot.display_label)+'</div>';"
+            "const tr=ot.transitions||{};const sts=Object.keys(tr);"
+            "if(sts.length){h+='<div class=\"stage-line\"><span class=\"muted\">流转阶段：</span>'+sts.map(s=>'<span class=\"tag-neutral\">'+esc(stZh(s))+'</span>').join(' → ')+'</div>';}"
+            "const acts=DATA.actions.filter(a=>(a.touched_object_types||[]).includes(ot.name));"
+            "if(acts.length){h+='<div style=\"margin:8px 0\"><div class=\"muted\" style=\"margin-bottom:4px\">关联业务动作</div>'+acts.map(a=>'<span class=\"act-chip\" title=\"可执行岗位：'+esc((a.allowed_roles||[]).join('、')||'内部岗位')+'\">'+esc(a.display_label)+'</span>').join('')+'</div>';}"
+            "h+='<div style=\"margin-top:10px\"><div class=\"muted\" style=\"margin-bottom:4px\">属性字段（共 '+ot.fields.length+' 项）</div>';"
+            "ot.fields.forEach(f=>{"
+            "const tzh=TYPE_ZH[f.type]||'关联/文本';"
+            "const flbl=(f.is_primary_key&&f.display_label===f.name)?(ot.display_label+'编号'):f.display_label;"
+            "const pk=f.is_primary_key?'<span class=\"tag-neutral\">唯一编号</span>':'';"
+            "const m=f.masked?'<span class=\"pill\">仅 '+esc((f.masked_allowed_labels||[]).join('、'))+' 可见</span>':'';"
+            "const ext=f.ownership==='overlay_extension'?'<span class=\"badge-ok\">新增</span>':'';"
+            "h+='<div class=\"field-row\"><span><strong>'+esc(flbl)+'</strong> <span class=\"muted\">· '+esc(tzh)+'</span></span><span>'+pk+' '+ext+' '+m+'</span></div>';"
+            "});"
+            "h+='</div>';el.innerHTML=h;}"
+            "document.querySelectorAll('.topo-node').forEach(g=>g.addEventListener('click',()=>show(g.getAttribute('data-ot'))));"
+            "document.querySelectorAll('[data-view-tab]').forEach(btn=>btn.addEventListener('click',()=>{"
+            "const t=btn.getAttribute('data-view-tab');"
+            "document.querySelectorAll('[data-view-tab]').forEach(b=>b.classList.toggle('active',b===btn));"
+            "document.querySelectorAll('[data-view-panel]').forEach(p=>p.classList.toggle('active',p.getAttribute('data-view-panel')===t));"
+            "}));"
+            "(function(){const stage=document.getElementById('canvas-stage'),vp=document.getElementById('topo-viewport');"
+            "if(!stage||!vp)return;let scale=1,tx=0,ty=0,drag=false,sx=0,sy=0;"
+            "function apply(){vp.setAttribute('transform','translate('+tx.toFixed(1)+','+ty.toFixed(1)+') scale('+scale.toFixed(3)+')');}"
+            "stage.addEventListener('wheel',e=>{e.preventDefault();const f=e.deltaY<0?1.12:0.89;"
+            "scale=Math.max(0.5,Math.min(2.6,scale*f));apply();},{passive:false});"
+            "stage.addEventListener('pointerdown',e=>{if(e.target.closest('.topo-node'))return;drag=true;sx=e.clientX-tx;sy=e.clientY-ty;stage.classList.add('dragging');stage.setPointerCapture(e.pointerId);});"
+            "stage.addEventListener('pointermove',e=>{if(!drag)return;tx=e.clientX-sx;ty=e.clientY-sy;apply();});"
+            "stage.addEventListener('pointerup',()=>{drag=false;stage.classList.remove('dragging');});"
+            "document.querySelectorAll('[data-zoom-action]').forEach(b=>b.addEventListener('click',()=>{"
+            "const a=b.getAttribute('data-zoom-action');"
+            "if(a==='in')scale=Math.min(2.6,scale*1.18);else if(a==='out')scale=Math.max(0.5,scale*0.84);else{scale=1;tx=0;ty=0;}apply();"
+            "}));})();"
+            "show(DATA.focus);</script>\n</body>\n</html>\n"
+        )
+
+    def get_live_meta(
+        self,
+        actor: Actor,
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        bp = self.service.get_blueprint(actor)
+        health = self.service.run_static_check(actor, force_refresh=False)
+        resolved_base = (
+            (base_url or "").rstrip("/")
+            or (self.preview_base_url or "").rstrip("/")
+            or "http://127.0.0.1:8765"
+        )
+        surfaces = list(self.service.enabled_surfaces)
+        domain_ots = [
+            o for o in (bp.get("object_types") or ()) if str(o.get("name") or "") != "WorkItem"
+        ]
+        return {
+            "ok": True,
+            "spec_name": str(bp.get("spec_name") or ""),
+            "title_zh": self._resolve_blueprint_title_zh(bp),
+            "mode": self.service.builder_workspace.mode,
+            "blueprint_fingerprint": str(bp.get("blueprint_fingerprint") or ""),
+            "health_verdict": str(health.get("verdict") or "HEALTHY"),
+            "object_type_count": len(domain_ots) or len(bp.get("object_types") or ()),
+            "link_count": len(bp.get("links") or ()),
+            "role_count": len(bp.get("roles") or ()),
+            "blueprint_view_url": (
+                f"{resolved_base}/api/builder/blueprint-view" if "builder" in surfaces else None
+            ),
+            "app_inbox_url": f"{resolved_base}/app/inbox" if "app" in surfaces else None,
+        }
+
+    def render_blueprint_html_document(
+        self,
+        actor: Actor,
+        *,
+        focus_object_type: str | None = None,
+    ) -> str:
+        focus_ot = str(focus_object_type or "").strip() or None
+        bp = self.service.get_blueprint(actor)
+        health = self.service.run_static_check(actor, force_refresh=False)
+        ops = self.service.builder_workspace.list_ops()
+        return self._render_blueprint_html_document(bp, health, ops, focus_ot)
+
+    def _tool_render_blueprint_html(
+        self,
+        actor: Actor,
+        args: Mapping[str, Any],
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        raw_write_file = args.get("write_file", True)
+        if not isinstance(raw_write_file, bool):
+            raise InvariantError(
+                "write_file must be a boolean",
+                code="INVALID_PARAMETER",
+            )
+        write_file = raw_write_file
+        focus_ot = str(args.get("focus_object_type") or "").strip() or None
+        bp = self.service.get_blueprint(actor)
+        health = self.service.run_static_check(actor, force_refresh=False)
+        ops = self.service.builder_workspace.list_ops()
+
+        doc = self._render_blueprint_html_document(bp, health, ops, focus_ot)
+        raw_bytes = doc.encode("utf-8")
+
+        output_path_str: str | None = None
+        relative_path_str: str | None = None
+        bytes_written = 0
+        if write_file:
+            html_path, html_rel = self._resolve_workspace_artifact_path(
+                args.get("output_path"),
+                default_relative=".openontology/artifacts/blueprint-latest.html",
+                required_suffix=".html",
+            )
+            html_path.write_bytes(raw_bytes)
+            output_path_str = str(html_path)
+            relative_path_str = html_rel
+            bytes_written = len(raw_bytes)
+
+        resolved_base = (base_url or "").rstrip("/") or (self.preview_base_url or "").rstrip("/")
+        preview_url: str | None = None
+        if resolved_base and "builder" in self.service.enabled_surfaces:
+            preview_url = f"{resolved_base}/api/builder/blueprint-view"
+            if focus_ot:
+                encoded_focus = "".join(
+                    chr(b)
+                    if (
+                        (65 <= b <= 90)
+                        or (97 <= b <= 122)
+                        or (48 <= b <= 57)
+                        or b in (45, 46, 95, 126)
+                    )
+                    else f"%{b:02X}"
+                    for b in focus_ot.encode("utf-8")
+                )
+                preview_url = f"{preview_url}?focus={encoded_focus}"
+
+        summary = bp.get("summary") or {}
+        return {
+            "ok": True,
+            "file_written": write_file,
+            "preview_url": preview_url,
+            "output_path": output_path_str,
+            "relative_path": relative_path_str,
+            "bytes_written": bytes_written,
+            "blueprint_fingerprint": bp["blueprint_fingerprint"],
+            "health_verdict": str(health.get("verdict") or "HEALTHY"),
+            "focus_object_type": focus_ot,
+            "object_type_count": int(summary.get("object_type_count") or len(bp.get("object_types") or ())),
+            "link_count": int(summary.get("link_count") or len(bp.get("links") or ())),
+            "fsm_object_count": int(summary.get("fsm_object_count") or 0),
+            "zero_external_cdn": True,
+        }
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": td["name"],
+                "description": td["description"],
+                "inputSchema": td["inputSchema"],
+            }
+            for td in _BUILDER_TOOL_DEFINITIONS
+        ]
+
+    def list_resources(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in _BUILDER_RESOURCE_DEFINITIONS]
+
+    def read_resource(
+        self,
+        uri: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        actor = self._resolve_actor(headers)
+        if uri == "ontology://builder/blueprint":
+            payload: Any = self.service.get_blueprint(actor)
+        elif uri == "ontology://builder/overlay-ops":
+            state = self.service.builder_workspace.get_state()
+            payload = {
+                "ok": True,
+                "allow_live_edit": bool(self.service.allow_live_builder_edit),
+                **state,
+            }
+        elif uri == "ontology://builder/health":
+            payload = self.service.run_static_check(actor, force_refresh=False)
+        elif uri == "ontology://builder/feedback/open":
+            with self.service._lock:
+                all_entries = self.service.gradient_ledger.list_entries()
+                open_entries = self.service.gradient_ledger.list_entries(status="OPEN")
+                payload = {
+                    "ok": True,
+                    "summary": {
+                        "total_count": len(all_entries),
+                        "open_count": len(open_entries),
+                    },
+                    "items": [e.model_dump(mode="json") for e in open_entries],
+                }
+        else:
+            raise _JSONRPCException(_INVALID_PARAMS, f"unknown resource URI: {uri!r}")
+
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(payload, ensure_ascii=False, default=str),
+                }
+            ]
+        }
+
+    def call_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        headers: Mapping[str, str] | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        known = {td["name"] for td in _BUILDER_TOOL_DEFINITIONS}
+        if tool_name not in known:
+            return _format_mcp_text_result(
+                _tool_error_payload("UNKNOWN_TOOL", f"unknown tool {tool_name!r}"),
+                is_error=True,
+            )
+
+        args = dict(arguments or {})
+        try:
+            actor = self._resolve_actor(headers)
+            is_actor_mutation = (
+                tool_name == "builder_manage_actors"
+                and str(args.get("op") or "").strip().lower() != "list"
+            )
+            is_instance_mutation = (
+                tool_name == "builder_manage_instances"
+                and str(args.get("op") or "list").strip().lower() != "list"
+            )
+            is_roleplay_mutation = (
+                tool_name == "builder_roleplay"
+                and str(args.get("mode") or "open_form").strip().lower() in ("execute_action", "send_work_item")
+                and not bool(args.get("dry_run", False))
+            )
+            if (
+                tool_name in _WRITE_TOOLS
+                or is_actor_mutation
+                or is_instance_mutation
+                or is_roleplay_mutation
+            ) and not self.service.allow_live_builder_edit:
+                return _format_mcp_text_result(
+                    _tool_error_payload(
+                        BUILDER_LIVE_EDIT_DISABLED,
+                        "live builder edit is disabled on this server",
+                    ),
+                    is_error=True,
+                )
+
+            if tool_name == "builder_create_ontology":
+                return _format_mcp_text_result(self._tool_create_ontology(actor, args), is_error=False)
+            if tool_name == "builder_list_ontologies":
+                return _format_mcp_text_result(self._tool_list_ontologies(), is_error=False)
+            if tool_name == "builder_switch_ontology":
+                return _format_mcp_text_result(self._tool_switch_ontology(args), is_error=False)
+            if tool_name == "builder_manage_instances":
+                return _format_mcp_text_result(self._tool_manage_instances(args), is_error=False)
+            if tool_name == "builder_manage_actors":
+                return _format_mcp_text_result(self._tool_manage_actors(args), is_error=False)
+            if tool_name == "builder_seed_sample":
+                return _format_mcp_text_result(self._tool_seed_sample(actor, args), is_error=False)
+            if tool_name == "builder_migrate_m0":
+                return _format_mcp_text_result(self._tool_migrate_m0(actor, args), is_error=False)
+            if tool_name == "builder_get_blueprint":
+                return _format_mcp_text_result(self._tool_get_blueprint(actor, args), is_error=False)
+            if tool_name == "builder_query_objects":
+                return _format_mcp_text_result(self._tool_query_objects(actor, args), is_error=False)
+            if tool_name == "builder_static_check":
+                return _format_mcp_text_result(self._tool_static_check(actor, args), is_error=False)
+            if tool_name == "builder_get_app_preview_info":
+                return _format_mcp_text_result(
+                    self._tool_get_app_preview_info(actor, base_url=base_url),
+                    is_error=False,
+                )
+            if tool_name == "builder_get_overlay_state":
+                return _format_mcp_text_result(self._tool_get_overlay_state(), is_error=False)
+            if tool_name == "builder_apply_op":
+                return _format_mcp_text_result(self._tool_apply_op(actor, args), is_error=False)
+            if tool_name == "builder_apply_batch":
+                return _format_mcp_text_result(self._tool_apply_batch(actor, args), is_error=False)
+            if tool_name == "builder_present_view":
+                return _format_mcp_text_result(
+                    self._tool_present_view(actor, args, base_url=base_url),
+                    is_error=False,
+                )
+            if tool_name == "builder_roleplay":
+                return _format_mcp_text_result(
+                    self._tool_roleplay(actor, args, base_url=base_url),
+                    is_error=False,
+                )
+            if tool_name == "builder_undo":
+                return _format_mcp_text_result(self._tool_undo(actor), is_error=False)
+            if tool_name == "builder_reset":
+                return _format_mcp_text_result(self._tool_reset(actor, args), is_error=False)
+            if tool_name == "builder_sandbox_create":
+                return _format_mcp_text_result(self._tool_sandbox_create(actor, args), is_error=False)
+            if tool_name == "builder_sandbox_run_sequence":
+                return _format_mcp_text_result(
+                    self._tool_sandbox_run_sequence(actor, args),
+                    is_error=False,
+                )
+            if tool_name == "builder_sandbox_destroy":
+                return _format_mcp_text_result(self._tool_sandbox_destroy(args), is_error=False)
+            if tool_name == "builder_simtest_overview":
+                return _format_mcp_text_result(self._tool_simtest_overview(actor), is_error=False)
+            if tool_name == "builder_simtest_run":
+                return _format_mcp_text_result(self._tool_simtest_run(actor, args), is_error=False)
+            if tool_name == "builder_list_feedback":
+                return _format_mcp_text_result(self._tool_list_feedback(args), is_error=False)
+            if tool_name == "builder_triage_feedback":
+                return _format_mcp_text_result(
+                    self._tool_triage_feedback(actor, args),
+                    is_error=False,
+                )
+            if tool_name == "builder_export_python":
+                return _format_mcp_text_result(
+                    self._tool_export_python(actor, args),
+                    is_error=False,
+                )
+            if tool_name == "builder_render_blueprint_html":
+                return _format_mcp_text_result(
+                    self._tool_render_blueprint_html(actor, args, base_url=base_url),
+                    is_error=False,
+                )
+
+            return _format_mcp_text_result(
+                _tool_error_payload("NOT_IMPLEMENTED", f"tool {tool_name!r} is not implemented yet"),
+                is_error=True,
+            )
+        except ValidationError as exc:
+            return _format_mcp_text_result(
+                _tool_error_payload("INVALID_PARAMETER", str(exc)),
+                is_error=True,
+            )
+        except ObjectNotFoundError as exc:
+            code = getattr(exc, "code", None) or (
+                "OBJECT_TYPE_NOT_FOUND" if tool_name == "builder_get_blueprint" else "OBJECT_NOT_FOUND"
+            )
+            return _format_mcp_text_result(_tool_error_payload(code, str(exc)), is_error=True)
+        except PermissionDeniedError as exc:
+            code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+            return _format_mcp_text_result(_tool_error_payload(code, str(exc)), is_error=True)
+        except OpenOntologyError as exc:
+            code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+            return _format_mcp_text_result(_tool_error_payload(code, str(exc)), is_error=True)
+        except (ValueError, TypeError, KeyError) as exc:
+            return _format_mcp_text_result(
+                _tool_error_payload("INVALID_PARAMETER", str(exc)),
+                is_error=True,
+            )
+
+    def _negotiate_protocol(self, requested: Any) -> str:
+        if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+            return requested
+        return DEFAULT_PROTOCOL_VERSION
+
+    def _handle_single_rpc(
+        self,
+        msg: Any,
+        *,
+        headers: Mapping[str, str] | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            return _jsonrpc_error(None, _INVALID_REQUEST, "invalid JSON-RPC 2.0 envelope")
+
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            return _jsonrpc_error(msg.get("id"), _INVALID_REQUEST, "missing method")
+
+        has_id = "id" in msg and msg["id"] is not None
+        req_id = msg.get("id")
+        params = msg.get("params")
+        if params is None:
+            params_dict: dict[str, Any] = {}
+        elif isinstance(params, dict):
+            params_dict = params
+        else:
+            return (
+                _jsonrpc_error(req_id, _INVALID_PARAMS, "params must be an object")
+                if has_id
+                else None
+            )
+
+        if not has_id:
+            return None
+
+        try:
+            if method == "initialize":
+                version = self._negotiate_protocol(params_dict.get("protocolVersion"))
+                return _jsonrpc_result(
+                    req_id,
+                    {
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": {"listChanged": False},
+                            "resources": {"listChanged": False},
+                        },
+                        "serverInfo": {
+                            "name": self.server_name,
+                            "version": self.server_version,
+                        },
+                        "instructions": _BUILDER_SERVER_INSTRUCTIONS,
+                    },
+                )
+
+            if method == "ping":
+                return _jsonrpc_result(req_id, {})
+
+            if method == "tools/list":
+                return _jsonrpc_result(req_id, {"tools": self.list_tools()})
+
+            if method == "tools/call":
+                tname = params_dict.get("name")
+                if not isinstance(tname, str) or not tname:
+                    return _jsonrpc_error(
+                        req_id, _INVALID_PARAMS, "tools/call requires string 'name'"
+                    )
+                targs = params_dict.get("arguments")
+                if targs is not None and not isinstance(targs, dict):
+                    return _jsonrpc_error(
+                        req_id, _INVALID_PARAMS, "tools/call 'arguments' must be an object"
+                    )
+                res = self.call_tool(tname, targs or {}, headers=headers, base_url=base_url)
+                return _jsonrpc_result(req_id, res)
+
+            if method == "resources/list":
+                return _jsonrpc_result(req_id, {"resources": self.list_resources()})
+
+            if method == "resources/templates/list":
+                return _jsonrpc_result(req_id, {"resourceTemplates": []})
+
+            if method == "resources/read":
+                uri = params_dict.get("uri")
+                if not isinstance(uri, str) or not uri:
+                    return _jsonrpc_error(
+                        req_id, _INVALID_PARAMS, "resources/read requires string 'uri'"
+                    )
+                return _jsonrpc_result(req_id, self.read_resource(uri, headers=headers))
+
+            if method == "notifications/initialized":
+                return _jsonrpc_result(req_id, {})
+
+            return _jsonrpc_error(req_id, _METHOD_NOT_FOUND, f"method not found: {method!r}")
+        except PermissionDeniedError as exc:
+            return _jsonrpc_error(req_id, _INVALID_REQUEST, str(exc), {"code": exc.code})
+        except _JSONRPCException as exc:
+            return _jsonrpc_error(req_id, exc.code, exc.message, exc.data)
+        except Exception as exc:  # pragma: no cover - defensive transport boundary
+            return _jsonrpc_error(req_id, _INTERNAL_ERROR, str(exc))
+
+    def handle_jsonrpc_message(
+        self,
+        payload: Any,
+        *,
+        headers: Mapping[str, str] | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
+        if isinstance(payload, list):
+            if not payload:
+                return _jsonrpc_error(None, _INVALID_REQUEST, "empty JSON-RPC batch")
+            replies: list[dict[str, Any]] = []
+            for item in payload:
+                resp = self._handle_single_rpc(item, headers=headers, base_url=base_url)
+                if resp is not None:
+                    replies.append(resp)
+            return replies if replies else None
+        return self._handle_single_rpc(payload, headers=headers, base_url=base_url)
+
+    def serve_stdio(
+        self,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+    ) -> None:
+        serve_stdio(self, stdin=stdin, stdout=stdout)
+
+
+def serve_stdio(
+    server: BuilderMCPServer,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> None:
+    """Run strict NDJSON MCP JSON-RPC 2.0 loop over ``stdin`` / ``stdout``."""
+    in_stream = stdin if stdin is not None else sys.stdin
+    out_stream = stdout if stdout is not None else sys.stdout
+
+    for raw_line in in_stream:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err = _jsonrpc_error(None, _PARSE_ERROR, f"parse error: {exc}")
+            out_stream.write(json.dumps(err, ensure_ascii=False) + "\n")
+            out_stream.flush()
+            continue
+
+        reply = server.handle_jsonrpc_message(payload)
+        if reply is not None:
+            out_stream.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            out_stream.flush()
+
+
+def create_builder_mcp_router(service: ConsoleService) -> APIRouter:
+    """Create thin Streamable HTTP FastAPI router mounted at ``/mcp/builder``."""
+    router = APIRouter()
+    mcp_server = BuilderMCPServer(service)
+    session_ids: set[str] = set()
+    session_lock = threading.Lock()
+
+    def _ensure_session_id(incoming: str | None) -> str:
+        with session_lock:
+            sid = (incoming or "").strip() or f"bmcp-{uuid.uuid4().hex[:16]}"
+            session_ids.add(sid)
+            return sid
+
+    def _check_surface_enabled() -> JSONResponse | None:
+        if "builder" not in service.enabled_surfaces:
+            msg = _BUSINESS_HINT_MAP[SURFACE_DISABLED]
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "ok": False,
+                    "code": SURFACE_DISABLED,
+                    "error_code": SURFACE_DISABLED,
+                    "surface": "builder",
+                    "message": msg,
+                    "error": msg,
+                    "hint_zh": msg,
+                },
+            )
+        return None
+
+    def _check_bearer_token(req: Request) -> JSONResponse | None:
+        expected_token = (os.environ.get("BUILDER_MCP_TOKEN") or "").strip()
+        if not expected_token:
+            return None
+        auth_header = (req.headers.get("authorization") or "").strip()
+        parts = auth_header.split(None, 1)
+        if (
+            len(parts) != 2
+            or parts[0].lower() != "bearer"
+            or not hmac.compare_digest(parts[1].strip(), expected_token)
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "ok": False,
+                    "code": "AUTH_TOKEN_INVALID",
+                    "error_code": "AUTH_TOKEN_INVALID",
+                    "message": "Builder MCP Bearer token missing or invalid.",
+                },
+            )
+        return None
+
+    @router.post("/mcp/builder")
+    async def mcp_builder_post(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        raw_body = await req.body()
+        try:
+            decoded = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_jsonrpc_error(None, _PARSE_ERROR, f"parse error: {exc}"),
+            )
+
+        headers = {k: v for k, v in req.headers.items()}
+        base_url = f"{req.url.scheme}://{req.url.netloc}" if req.url.netloc else None
+        session_id = _ensure_session_id(req.headers.get("Mcp-Session-Id"))
+        reply = mcp_server.handle_jsonrpc_message(decoded, headers=headers, base_url=base_url)
+        if reply is None:
+            return Response(status_code=202, headers={"Mcp-Session-Id": session_id})
+        return JSONResponse(
+            status_code=200,
+            content=reply,
+            headers={"Mcp-Session-Id": session_id, "Cache-Control": "no-store"},
+        )
+
+    @router.get("/mcp/builder")
+    def mcp_builder_get() -> JSONResponse:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        return JSONResponse(
+            status_code=405,
+            content={"error": "GET /mcp/builder SSE stream is not offered; use POST /mcp/builder"},
+            headers={"Allow": "POST, DELETE"},
+        )
+
+    @router.delete("/mcp/builder")
+    def mcp_builder_delete(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        sid = (req.headers.get("Mcp-Session-Id") or "").strip()
+        if sid:
+            with session_lock:
+                session_ids.discard(sid)
+        return Response(status_code=204)
+
+    @router.get("/api/builder/blueprint-view")
+    def mcp_builder_blueprint_view(req: Request, focus: str | None = None) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        doc = mcp_server.render_blueprint_html_document(actor, focus_object_type=focus)
+        return HTMLResponse(
+            content=doc,
+            status_code=200,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/api/builder/live-meta")
+    def mcp_builder_live_meta(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        base_url = f"{req.url.scheme}://{req.url.netloc}" if req.url.netloc else None
+        payload = mcp_server.get_live_meta(actor, base_url=base_url)
+        return JSONResponse(
+            status_code=200,
+            content=payload,
+            headers={
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+
+    _STUDIO_CORS_HEADERS = {
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Actor-Id, Authorization",
+    }
+
+    @router.options("/api/builder/studio/{subpath:path}")
+    def mcp_builder_studio_options(subpath: str) -> Response:
+        del subpath
+        return Response(status_code=204, headers=_STUDIO_CORS_HEADERS)
+
+    @router.get("/api/builder/studio/state")
+    def mcp_builder_studio_state(req: Request, actor_id: str | None = None) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        base_url = f"{req.url.scheme}://{req.url.netloc}" if req.url.netloc else None
+        payload = mcp_server._build_studio_snapshot(
+            actor,
+            actor_id_override=actor_id,
+            base_url=base_url,
+        )
+        return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+
+    def _dispatch_studio_query(req: Request, raw_args: Mapping[str, Any]) -> Response:
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        q_args = dict(raw_args)
+        explicit_aid = str(q_args.get("actor_id") or "").strip()
+        if explicit_aid:
+            q_args["actor_id"] = explicit_aid
+        else:
+            q_args.pop("actor_id", None)
+            with service._lock:
+                demo_actors = mcp_server._serialize_demo_actors_unlocked()
+                if demo_actors:
+                    q_args["actor_id"] = str(demo_actors[0]["actor_id"])
+        try:
+            payload = mcp_server._tool_query_objects(actor, q_args)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except PermissionDeniedError as exc:
+            code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+            return JSONResponse(
+                status_code=403,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except ObjectNotFoundError as exc:
+            code = getattr(exc, "code", None) or "OBJECT_NOT_FOUND"
+            return JSONResponse(
+                status_code=404,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except OpenOntologyError as exc:
+            code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except (ValidationError, ValueError, TypeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.get("/api/builder/studio/query")
+    def mcp_builder_studio_query_get(
+        req: Request,
+        object_type: str = "",
+        actor_id: str | None = None,
+        object_id: str | None = None,
+        q: str | None = None,
+        query: str | None = None,
+        filters: str | None = None,
+        sort_by: str | None = None,
+        sort_desc: str | None = None,
+        limit: str | None = None,
+        offset: str | None = None,
+    ) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            eff_sort_desc = False
+            if sort_desc is not None and str(sort_desc).strip() != "":
+                sval = str(sort_desc).strip().lower()
+                if sval in ("true", "1", "yes", "on"):
+                    eff_sort_desc = True
+                elif sval in ("false", "0", "no", "off"):
+                    eff_sort_desc = False
+                else:
+                    raise ValueError(f"invalid sort_desc {sort_desc!r}")
+            eff_limit = int(limit) if (limit is not None and str(limit).strip() != "") else 20
+            eff_offset = int(offset) if (offset is not None and str(offset).strip() != "") else 0
+            parsed_filters: Any = None
+            if filters is not None and str(filters).strip() != "":
+                parsed_filters = json.loads(filters)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        eff_q = query if query is not None else q
+        q_args: dict[str, Any] = {
+            "object_type": object_type,
+            "actor_id": actor_id,
+            "object_id": object_id,
+            "query": eff_q,
+            "sort_by": sort_by,
+            "sort_desc": eff_sort_desc,
+            "limit": eff_limit,
+            "offset": eff_offset,
+        }
+        if parsed_filters is not None:
+            q_args["filters"] = parsed_filters
+        return _dispatch_studio_query(req, q_args)
+
+    @router.post("/api/builder/studio/query")
+    async def mcp_builder_studio_query_post(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        return _dispatch_studio_query(req, body)
+
+    @router.post("/api/builder/studio/roleplay")
+    async def mcp_builder_studio_roleplay(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        base_url = f"{req.url.scheme}://{req.url.netloc}" if req.url.netloc else None
+        try:
+            payload = mcp_server._tool_roleplay(actor, body, base_url=base_url)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except OpenOntologyError as exc:
+            code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/switch")
+    async def mcp_builder_studio_switch(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+            payload = mcp_server._tool_switch_ontology(body if isinstance(body, Mapping) else {})
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except OpenOntologyError as exc:
+            code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/instances")
+    async def mcp_builder_studio_instances(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        try:
+            payload = mcp_server._tool_manage_instances(body)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except PermissionDeniedError as exc:
+            code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+            return JSONResponse(
+                status_code=403,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except ObjectNotFoundError as exc:
+            code = getattr(exc, "code", None) or "OBJECT_NOT_FOUND"
+            return JSONResponse(
+                status_code=404,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except OpenOntologyError as exc:
+            code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+            status_code = 403 if code == BUILDER_LIVE_EDIT_DISABLED else 400
+            return JSONResponse(
+                status_code=status_code,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/undo")
+    def mcp_builder_studio_undo(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        payload = mcp_server._tool_undo(actor)
+        return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+
+    return router
+
+
+def _load_cli_service(spec_arg: str) -> ConsoleService:
+    # Delegate dynamic symbol resolution to design.py to keep dynamic imports isolated.
+    from .design import load_symbol_arg
+
+    symbol = load_symbol_arg(spec_arg)
+    produced = symbol() if callable(symbol) else symbol
+    if isinstance(produced, ConsoleService):
+        return produced
+    if isinstance(produced, OntologyRuntime):
+        return ConsoleService(
+            produced,
+            demo_actor_switch=True,
+            enabled_surfaces=("builder", "app"),
+            allow_live_builder_edit=True,
+        )
+    if isinstance(produced, OntologySpec):
+        rt = OntologyRuntime(produced, db_path=":memory:")
+        return ConsoleService(
+            rt,
+            demo_actor_switch=True,
+            enabled_surfaces=("builder", "app"),
+            allow_live_builder_edit=True,
+        )
+    raise TypeError(
+        "--spec must resolve to a ConsoleService, OntologyRuntime, or OntologySpec"
+    )
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m open_ontology.builder_mcp",
+        description="Run OpenOntology Builder MCP Server over stdio (with optional live /app preview server).",
+    )
+    parser.add_argument(
+        "--spec",
+        required=True,
+        help="Python target 'module.path:symbol' returning ConsoleService, OntologyRuntime, or OntologySpec.",
+    )
+    parser.add_argument(
+        "--preview-port",
+        type=int,
+        default=None,
+        help="Optional loopback HTTP port for same-process live /app preview server.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host when --preview-port is specified (default: 127.0.0.1).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    service = _load_cli_service(args.spec)
+    preview_handle = None
+    preview_base_url: str | None = None
+    try:
+        if args.preview_port is not None:
+            preview_handle = start_console_server(
+                service,
+                host=args.host,
+                port=int(args.preview_port),
+                enabled_surfaces=("builder", "app"),
+            )
+            preview_base_url = preview_handle.base_url
+            sys.stderr.write(f"Builder preview server listening on {preview_base_url}\n")
+            sys.stderr.flush()
+        server = BuilderMCPServer(service, preview_base_url=preview_base_url)
+        server.serve_stdio()
+        return 0
+    finally:
+        if preview_handle is not None:
+            preview_handle.stop()
+        else:
+            service.close()
+        try:
+            service.runtime.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
+
+
+__all__ = [
+    "BuilderMCPServer",
+    "DEFAULT_PROTOCOL_VERSION",
+    "SERVER_NAME",
+    "SERVER_VERSION",
+    "SUPPORTED_PROTOCOL_VERSIONS",
+    "create_builder_mcp_router",
+    "main",
+    "serve_stdio",
+]

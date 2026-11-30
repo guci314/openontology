@@ -1,0 +1,8 @@
+# Bundle patch for dsh-openontology-builder.
+# Disabled by default in global web profile; enabled on demand by `oo-builder`
+# via `docs/builder_dsh_patch.example.yml`.
+
+- insert:
+    - id: ui-openontology-builder
+      name: dsh-openontology-builder
+      disabled: true

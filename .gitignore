@@ -25,6 +25,8 @@ dist/
 
 # Local runtime databases and journals
 .instances/
+/ontologies/
+/.openontology/
 *.sqlite
 *.sqlite3
 *.sqlite-journal

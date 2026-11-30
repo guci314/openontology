@@ -6145,6 +6145,9 @@ def create_console_app(
     create_surface_guard_middleware(app, service)
     app.include_router(create_surfaces_router(service))
     app.include_router(create_simulation_test_router(service))
+    from .builder_mcp import create_builder_mcp_router
+
+    app.include_router(create_builder_mcp_router(service))
 
     def _actor_from_request(req: Request) -> Actor:
         return service.resolve_request_actor(

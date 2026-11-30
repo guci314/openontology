@@ -1,0 +1,58 @@
+#!/usr/bin/env zsh
+# oo-builder: 一键启动 OpenOntology (oo = OpenOntology) 对话式业务建模工作台 (DSH Web)
+set -euo pipefail
+
+REPO="/Users/guci/work/open-ontology"
+PY="/Users/guci/miniforge3/bin/python3"
+HOST="127.0.0.1"
+PORT="8765"
+LOG_FILE="/tmp/oo-builder-console.log"
+
+cd "$REPO"
+
+# 若仅查看帮助或导出配置，直接透传给 dsh web，无需拉起后台引擎
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help|--dump-config|--dump-default-config|--dump-config-schema)
+      exec dsh web --patch docs/builder_dsh_patch.example.yml "$@"
+      ;;
+  esac
+done
+
+oo_pid=""
+cleanup() {
+  if [[ -n "$oo_pid" ]]; then
+    kill "$oo_pid" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if curl -sf --noproxy "$HOST" "http://${HOST}:${PORT}/api/builder/blueprint-view" >/dev/null 2>&1; then
+  echo "[oo-builder] 复用已运行的 OpenOntology 持久世界模型引擎 (${HOST}:${PORT} · 所有图卡与柜面表单均在 DSH 内嵌交付)"
+else
+  echo "[oo-builder] 正在启动 OpenOntology 持久世界模型引擎 (${HOST}:${PORT} · 目录: ${REPO}/ontologies)..."
+  "$PY" -m examples.enterprise_console_app --mode builder --ontologies-dir "$REPO/ontologies" --host "$HOST" --port "$PORT" >"$LOG_FILE" 2>&1 &
+  oo_pid="$!"
+
+  ready=0
+  for _ in {1..40}; do
+    if ! kill -0 "$oo_pid" 2>/dev/null; then
+      echo "[oo-builder] OpenOntology 引擎启动失败，日志如下 ($LOG_FILE)：" >&2
+      tail -n 25 "$LOG_FILE" >&2 || true
+      exit 1
+    fi
+    if curl -sf --noproxy "$HOST" "http://${HOST}:${PORT}/api/builder/blueprint-view" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.25
+  done
+
+  if [[ "$ready" -ne 1 ]]; then
+    echo "[oo-builder] 等待 OpenOntology 引擎就绪超时，请检查 $LOG_FILE" >&2
+    exit 1
+  fi
+  echo "[oo-builder] 持久世界模型引擎已就绪 · 所有视图与柜面动作表单均在 DSH 对话流内嵌直出"
+fi
+
+dsh web --patch docs/builder_dsh_patch.example.yml "$@"

@@ -11,16 +11,24 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import json
 import keyword
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
+from .inbox import register_work_item_primitives
 from .overlay import OverlayBuilder, _validate_fsm_liveness
-from .spec import InvariantError, ObjectProperty, ObjectType, OntologySpec
+from .spec import (
+    InvariantError,
+    ObjectProperty,
+    ObjectType,
+    OntologySpec,
+    extract_object_property_meta,
+)
 
 __all__ = [
     "BUILDER_LIVE_EDIT_DISABLED",
@@ -31,6 +39,12 @@ __all__ = [
     "AddRoleOp",
     "SetFieldMaskingOp",
     "SetDisplayLabelOp",
+    "AddCreateActionOp",
+    "AddUpdateActionOp",
+    "AddTransitionActionOp",
+    "RemoveActionOp",
+    "TransitionGuardDecl",
+    "LinkedEffectDecl",
 ]
 
 BUILDER_LIVE_EDIT_DISABLED = "BUILDER_LIVE_EDIT_DISABLED"
@@ -94,6 +108,38 @@ def _normalize_x_field_name(
             idx += 1
         candidate = f"{base}_{idx}"
     return candidate
+
+
+def _normalize_clean_field_name(
+    raw_name: str,
+    label_zh: str,
+    existing_fields: Mapping[str, Any],
+) -> str:
+    slug = _normalize_ascii_snake(raw_name)
+    if not slug or not slug[0].isalpha():
+        hint = _normalize_ascii_snake(label_zh)
+        if hint and hint[0].isalpha():
+            slug = hint
+        else:
+            digest = hashlib.sha1(str(label_zh or "field").encode("utf-8")).hexdigest()[:6]
+            slug = f"field_{digest}"
+    if keyword.iskeyword(slug) or not _SNAKE_IDENT_RE.match(slug):
+        raise InvariantError(
+            f"invalid field name {slug!r}",
+            code="INVALID_FIELD_NAME",
+        )
+    if raw_name.strip() and slug in existing_fields:
+        raise InvariantError(
+            f"field {slug!r} already exists",
+            code="OVERLAY_FIELD_COLLISION",
+        )
+    if not raw_name.strip() and slug in existing_fields:
+        base = slug
+        idx = 2
+        while f"{base}_{idx}" in existing_fields:
+            idx += 1
+        slug = f"{base}_{idx}"
+    return slug
 
 
 def _coerce_primitive_default(field_type: str, raw_default: Any) -> Any:
@@ -170,7 +216,7 @@ class AddFieldOp(BaseModel):
     default: str | int | float | bool | None = None
     non_negative: bool = False
     masked_allowed_roles: list[str] | None = None
-    create_update_action: bool = True
+    create_update_action: bool = False
 
 
 class ObjectFieldDecl(BaseModel):
@@ -180,6 +226,7 @@ class ObjectFieldDecl(BaseModel):
     label_zh: str = ""
     field_type: Literal["str", "int", "float", "bool"] = "str"
     default: str | int | float | bool | None = None
+    non_negative: bool = False
 
 
 class AddObjectTypeOp(BaseModel):
@@ -187,12 +234,16 @@ class AddObjectTypeOp(BaseModel):
 
     op: Literal["add_object_type"] = "add_object_type"
     name: str
-    label_zh: str
+    label_zh: str = ""
+    description: str = ""
     primary_key: str = "id"
     extends: str | None = None
+    aggregate_root: bool = False
+    security_tag_fields: list[str] = Field(default_factory=list)
     fields: list[ObjectFieldDecl] = Field(default_factory=list)
     initial_statuses: list[str] | None = None
     transitions: dict[str, list[str]] | None = None
+    replace: bool = False
 
 
 class AddLinkOp(BaseModel):
@@ -216,6 +267,7 @@ class AddRoleOp(BaseModel):
     kind: Literal["internal", "external"] = "internal"
     accepts_external: bool = False
     allowed_target_roles: list[str] = Field(default_factory=list)
+    allowed_delegate_roles: list[str] = Field(default_factory=list)
 
 
 class SetFieldMaskingOp(BaseModel):
@@ -236,8 +288,689 @@ class SetDisplayLabelOp(BaseModel):
     label_zh: str
 
 
+class TransitionGuardDecl(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["field_threshold", "linked_status", "field_non_empty"]
+    field: str = ""
+    op: Literal["le", "lt", "ge", "gt", "eq", "ne"] = "le"
+    value: float | int = 0
+    bypass_roles: list[str] = Field(default_factory=list)
+    link_field: str = ""
+    required_statuses: list[str] = Field(default_factory=list)
+    error_code: str = ""
+    message: str = ""
+
+
+class LinkedEffectDecl(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["transition_linked", "adjust_linked_number"]
+    link_field: str
+    to_status: str = ""
+    allowed_from_statuses: list[str] = Field(default_factory=list)
+    target_field: str = ""
+    mode: Literal["decrement", "increment", "set"] = "decrement"
+    amount_field: str = ""
+    constant_value: float | int | None = None
+    error_code: str = ""
+    message: str = ""
+
+
+class AddCreateActionOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["add_create_action"] = "add_create_action"
+    object_type: str
+    action_name: str = ""
+    label_zh: str
+    description: str = ""
+    allowed_roles: list[str] = Field(default_factory=list)
+    initial_status: str | None = None
+    linked_effects: list[LinkedEffectDecl] = Field(default_factory=list)
+    replace: bool = False
+
+
+class AddUpdateActionOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["add_update_action"] = "add_update_action"
+    object_type: str
+    action_name: str = ""
+    label_zh: str
+    description: str = ""
+    write_fields: list[str]
+    allowed_statuses: list[str] = Field(default_factory=list)
+    allowed_roles: list[str] = Field(default_factory=list)
+    guards: list[TransitionGuardDecl] = Field(default_factory=list)
+    linked_effects: list[LinkedEffectDecl] = Field(default_factory=list)
+    replace: bool = False
+
+
+class AddTransitionActionOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["add_transition_action"] = "add_transition_action"
+    object_type: str
+    action_name: str = ""
+    label_zh: str
+    description: str = ""
+    from_statuses: list[str]
+    to_status: str
+    allowed_roles: list[str] = Field(default_factory=list)
+    write_fields: list[str] = Field(default_factory=list)
+    guards: list[TransitionGuardDecl] = Field(default_factory=list)
+    linked_effects: list[LinkedEffectDecl] = Field(default_factory=list)
+    replace: bool = False
+
+
+class RemoveActionOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["remove_action"] = "remove_action"
+    action_name: str
+
+
+_THRESHOLD_CMP_OPS: dict[str, Callable[[float, float], bool]] = {
+    "le": lambda a, b: a <= b,
+    "lt": lambda a, b: a < b,
+    "ge": lambda a, b: a >= b,
+    "gt": lambda a, b: a > b,
+    "eq": lambda a, b: a == b,
+    "ne": lambda a, b: a != b,
+}
+_THRESHOLD_PY_SYMBOL: dict[str, str] = {
+    "le": "<=",
+    "lt": "<",
+    "ge": ">=",
+    "gt": ">",
+    "eq": "==",
+    "ne": "!=",
+}
+_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _extract_ref_ids(raw_ref: Any) -> list[str]:
+    if isinstance(raw_ref, (list, tuple)):
+        return [str(x).strip() for x in raw_ref if str(x).strip()]
+    sref = str(raw_ref or "").strip()
+    return [sref] if sref else []
+
+
+def _apply_linked_effects_in_batch(
+    ctx: Any,
+    primary_obj: Any,
+    params: Any,
+    compiled_linked_effects: tuple[dict[str, Any], ...],
+) -> None:
+    if not compiled_linked_effects:
+        return
+    for le in compiled_linked_effects:
+        lf = le["link_field"]
+        tot = le["target_object_type"]
+        tgt_zh = str(le.get("target_object_label") or tot)
+        raw_ref = getattr(params, lf) if hasattr(params, lf) else getattr(primary_obj, lf, None)
+        ref_ids = _extract_ref_ids(raw_ref)
+        if not ref_ids:
+            raise InvariantError(
+                le.get("message") or f"执行联动前需指定关联的「{tgt_zh}」",
+                code=le.get("error_code") or "INVALID_PARAMETER",
+            )
+        tgt_cls = ctx.spec.get_object_type(tot)
+        lkind = le["kind"]
+        if lkind == "transition_linked":
+            tgt_sf = le["target_status_field"]
+            to_st = le["to_status"]
+            afrom = le.get("allowed_from_statuses") or ()
+            tgt_trans = getattr(tgt_cls, "__transitions__", None) or {}
+            for tid in ref_ids:
+                tgt_obj = ctx.require(tgt_cls, tid)
+                cur_tgt_st = str(getattr(tgt_obj, tgt_sf, "") or "")
+                if afrom:
+                    if cur_tgt_st not in afrom:
+                        raise InvariantError(
+                            le.get("message")
+                            or f"关联「{tgt_zh}」（{tid}）当前处于「{cur_tgt_st}」状态，不满足联动前置状态（需处于：{'/'.join(afrom)}）",
+                            code=le.get("error_code") or "INVALID_STATUS_TRANSITION",
+                        )
+                else:
+                    allowed_next = tgt_trans.get(cur_tgt_st, ())
+                    if cur_tgt_st != to_st and to_st not in allowed_next:
+                        raise InvariantError(
+                            le.get("message")
+                            or f"关联「{tgt_zh}」（{tid}）当前处于「{cur_tgt_st}」状态，无法联动切换至「{to_st}」",
+                            code=le.get("error_code") or "INVALID_STATUS_TRANSITION",
+                        )
+                if cur_tgt_st != to_st:
+                    ctx.modify(tgt_obj, **{tgt_sf: to_st})
+        elif lkind == "adjust_linked_number":
+            tf = le["target_field"]
+            tf_zh = str(le.get("target_field_label") or tf)
+            af = le.get("amount_field") or ""
+            if af:
+                raw_amt = getattr(params, af) if hasattr(params, af) else getattr(primary_obj, af, 0)
+                delta = float(raw_amt)
+            else:
+                delta = float(le["constant_value"])
+            mode = le.get("mode") or "decrement"
+            is_int = bool(le.get("target_is_int", False))
+            non_neg_fields = frozenset(getattr(tgt_cls, "__non_negative_fields__", ()) or ())
+            is_non_neg = bool(le.get("target_non_negative", False)) or (tf in non_neg_fields)
+            for tid in ref_ids:
+                tgt_obj = ctx.require(tgt_cls, tid)
+                cur_num = float(getattr(tgt_obj, tf, 0) or 0)
+                if mode == "decrement":
+                    raw_new = cur_num - delta
+                elif mode == "increment":
+                    raw_new = cur_num + delta
+                else:
+                    raw_new = delta
+                new_val: int | float = int(round(raw_new)) if is_int else float(raw_new)
+                if is_non_neg and new_val < 0:
+                    raise InvariantError(
+                        le.get("message")
+                        or f"关联「{tgt_zh}」（{tid}）的「{tf_zh}」不足以扣减（扣减后为 {new_val}，不允许为负数）",
+                        code=le.get("error_code") or "NON_NEGATIVE_VIOLATION",
+                    )
+                ctx.modify(tgt_obj, **{tf: new_val})
+
+
+def _compile_linked_effects(
+    ov: OverlayBuilder,
+    cur_cls: type[ObjectType],
+    ot_name: str,
+    raw_effects: Sequence[LinkedEffectDecl],
+) -> list[dict[str, Any]]:
+    compiled: list[dict[str, Any]] = []
+    disp_now = ov._spec.display
+    obj_lbls = disp_now.get("objects") or {}
+    fld_lbls = disp_now.get("fields") or {}
+    fld_ovs = disp_now.get("field_overrides") or {}
+    for le in raw_effects:
+        raw_code = le.error_code.strip().upper()
+        if raw_code and not _ERROR_CODE_RE.match(raw_code):
+            raise InvariantError(
+                f"invalid linked_effect error_code {le.error_code!r}",
+                code="INVALID_PARAMETER",
+            )
+        lf = le.link_field.strip()
+        if not lf or lf not in cur_cls.model_fields:
+            raise InvariantError(
+                f"unknown link_field {le.link_field!r} on {ot_name}",
+                code="UNKNOWN_FIELD",
+            )
+        op_meta = extract_object_property_meta(cur_cls.model_fields[lf])
+        if op_meta is None:
+            raise InvariantError(
+                f"{ot_name}.{lf} is not an ObjectProperty link",
+                code="INVALID_PARAMETER",
+            )
+        target_ot, _ = op_meta
+        tgt_cls = ov.get_object_type(target_ot)
+        tgt_zh = str(obj_lbls.get(target_ot) or target_ot)
+        if le.kind == "transition_linked":
+            to_st = le.to_status.strip()
+            if not to_st:
+                raise InvariantError(
+                    "transition_linked requires non-empty to_status",
+                    code="INVALID_PARAMETER",
+                )
+            tgt_trans = dict(getattr(tgt_cls, "__transitions__", None) or {})
+            if not tgt_trans or to_st not in tgt_trans:
+                raise InvariantError(
+                    f"status {to_st!r} is not declared on {target_ot}",
+                    code="INVALID_FSM_TRANSITION",
+                )
+            clean_afrom = list(
+                dict.fromkeys(str(s).strip() for s in le.allowed_from_statuses if str(s).strip())
+            )
+            if clean_afrom and any(s not in tgt_trans for s in clean_afrom):
+                raise InvariantError(
+                    f"allowed_from_statuses {clean_afrom!r} not declared on {target_ot}",
+                    code="INVALID_FSM_TRANSITION",
+                )
+            tgt_sf = str(getattr(tgt_cls, "__status_field__", None) or "status")
+            compiled.append(
+                {
+                    "kind": "transition_linked",
+                    "link_field": lf,
+                    "target_object_type": target_ot,
+                    "target_object_label": tgt_zh,
+                    "target_status_field": tgt_sf,
+                    "to_status": to_st,
+                    "allowed_from_statuses": clean_afrom,
+                    "error_code": raw_code or "INVALID_STATUS_TRANSITION",
+                    "message": le.message.strip(),
+                }
+            )
+        elif le.kind == "adjust_linked_number":
+            tf = le.target_field.strip()
+            if not tf or tf not in tgt_cls.model_fields:
+                raise InvariantError(
+                    f"unknown target_field {le.target_field!r} on {target_ot}",
+                    code="UNKNOWN_FIELD",
+                )
+            tf_ann = tgt_cls.model_fields[tf].annotation
+            if tf_ann not in (int, float):
+                raise InvariantError(
+                    f"{target_ot}.{tf} must be numeric (int or float)",
+                    code="INVALID_PARAMETER",
+                )
+            target_is_int = tf_ann is int
+            target_non_neg = tf in frozenset(getattr(tgt_cls, "__non_negative_fields__", ()) or ())
+            tf_zh = str(fld_ovs.get(f"{target_ot}.{tf}") or fld_lbls.get(f"{target_ot}.{tf}") or fld_lbls.get(tf) or tf)
+            af = le.amount_field.strip()
+            const_val: int | float | None = None
+            if af:
+                if af not in cur_cls.model_fields:
+                    raise InvariantError(
+                        f"unknown amount_field {le.amount_field!r} on {ot_name}",
+                        code="UNKNOWN_FIELD",
+                    )
+                if cur_cls.model_fields[af].annotation not in (int, float):
+                    raise InvariantError(
+                        f"{ot_name}.{af} must be numeric for amount_field",
+                        code="INVALID_PARAMETER",
+                    )
+            else:
+                if le.constant_value is None or isinstance(le.constant_value, bool):
+                    raise InvariantError(
+                        "adjust_linked_number requires amount_field or numeric constant_value",
+                        code="INVALID_PARAMETER",
+                    )
+                const_val = (
+                    int(le.constant_value)
+                    if target_is_int and float(le.constant_value).is_integer()
+                    else float(le.constant_value)
+                )
+            compiled.append(
+                {
+                    "kind": "adjust_linked_number",
+                    "link_field": lf,
+                    "target_object_type": target_ot,
+                    "target_object_label": tgt_zh,
+                    "target_field": tf,
+                    "target_field_label": tf_zh,
+                    "target_is_int": target_is_int,
+                    "target_non_negative": target_non_neg,
+                    "mode": le.mode,
+                    "amount_field": af,
+                    "constant_value": const_val,
+                    "error_code": raw_code or "NON_NEGATIVE_VIOLATION",
+                    "message": le.message.strip(),
+                }
+            )
+    return compiled
+
+
+def _emit_linked_effects_py_lines(
+    lines: list[str],
+    obj_var: str,
+    linked_effects: Sequence[Mapping[str, Any]],
+) -> None:
+    for le_i, le in enumerate(linked_effects, start=1):
+        lf = le["link_field"]
+        tot = le["target_object_type"]
+        tgt_zh = str(le.get("target_object_label") or tot)
+        err_c = le.get("error_code") or "INVALID_PARAMETER"
+        msg_c = le.get("message") or ""
+        rvar = f"_le_raw_{le_i}"
+        ids_var = f"_le_ids_{le_i}"
+        tcls_var = f"_le_cls_{le_i}"
+        lines.append(
+            f"        {rvar} = getattr(params, {lf!r}) if hasattr(params, {lf!r}) else getattr({obj_var}, {lf!r}, None)"
+        )
+        lines.append(
+            f"        {ids_var} = [str(x).strip() for x in {rvar} if str(x).strip()] if isinstance({rvar}, (list, tuple)) else ([str({rvar}).strip()] if str({rvar} or '').strip() else [])"
+        )
+        lines.append(f"        if not {ids_var}:")
+        lines.append(
+            f"            raise InvariantError({(msg_c or f'执行联动前需指定关联的「{tgt_zh}」')!r}, code={err_c!r})"
+        )
+        lines.append(f"        {tcls_var} = ctx.spec.get_object_type({tot!r})")
+        if le["kind"] == "transition_linked":
+            tsf = le["target_status_field"]
+            to_st = le["to_status"]
+            afrom = tuple(le.get("allowed_from_statuses") or ())
+            st_err = le.get("error_code") or "INVALID_STATUS_TRANSITION"
+            lines.append(f"        for _tid in {ids_var}:")
+            lines.append(f"            _tobj = ctx.require({tcls_var}, _tid)")
+            lines.append(f"            _tcur = str(getattr(_tobj, {tsf!r}, '') or '')")
+            if afrom:
+                afrom_txt = "/".join(afrom)
+                err_msg_afrom = msg_c or f"关联「{tgt_zh}」状态不满足联动要求（需处于：{afrom_txt}）"
+                lines.append(f"            if _tcur not in {afrom!r}:")
+                lines.append(
+                    f"                raise InvariantError({err_msg_afrom!r}, code={st_err!r})"
+                )
+            else:
+                lines.append(
+                    f"            _ttrans = getattr({tcls_var}, '__transitions__', None) or {{}}"
+                )
+                lines.append(
+                    f"            if _tcur != {to_st!r} and {to_st!r} not in _ttrans.get(_tcur, ()):"
+                )
+                lines.append(
+                    f"                raise InvariantError({(msg_c or f'关联「{tgt_zh}」当前状态无法联动切换至「{to_st}」')!r}, code={st_err!r})"
+                )
+            lines.append(f"            if _tcur != {to_st!r}:")
+            lines.append(f"                ctx.modify(_tobj, **{{{tsf!r}: {to_st!r}}})")
+        elif le["kind"] == "adjust_linked_number":
+            tf = le["target_field"]
+            tf_zh = str(le.get("target_field_label") or tf)
+            af = le.get("amount_field") or ""
+            mode = le.get("mode") or "decrement"
+            is_int = bool(le.get("target_is_int", False))
+            is_nn = bool(le.get("target_non_negative", False))
+            nn_err = le.get("error_code") or "NON_NEGATIVE_VIOLATION"
+            if af:
+                lines.append(
+                    f"        _delta_{le_i} = float(getattr(params, {af!r}) if hasattr(params, {af!r}) else getattr({obj_var}, {af!r}, 0))"
+                )
+            else:
+                lines.append(f"        _delta_{le_i} = {float(le['constant_value'])!r}")
+            lines.append(f"        for _tid in {ids_var}:")
+            lines.append(f"            _tobj = ctx.require({tcls_var}, _tid)")
+            lines.append(f"            _cnum = float(getattr(_tobj, {tf!r}, 0) or 0)")
+            if mode == "decrement":
+                lines.append(f"            _rnew = _cnum - _delta_{le_i}")
+            elif mode == "increment":
+                lines.append(f"            _rnew = _cnum + _delta_{le_i}")
+            else:
+                lines.append(f"            _rnew = _delta_{le_i}")
+            if is_int:
+                lines.append("            _nval: int | float = int(round(_rnew))")
+            else:
+                lines.append("            _nval = float(_rnew)")
+            lines.append(
+                f"            _nn_set = frozenset(getattr({tcls_var}, '__non_negative_fields__', ()) or ())"
+            )
+            lines.append(
+                f"            if ({is_nn!r} or {tf!r} in _nn_set) and _nval < 0:"
+            )
+            lines.append(
+                f"                raise InvariantError({(msg_c or f'关联「{tgt_zh}」的「{tf_zh}」不足以扣减，不允许为负数')!r}, code={nn_err!r})"
+            )
+            lines.append(f"            ctx.modify(_tobj, **{{{tf!r}: _nval}})")
+
+
+def _derive_genesis_prefix(ot_name: str) -> str:
+    caps = "".join(ch for ch in str(ot_name or "") if "A" <= ch <= "Z")
+    if len(caps) >= 2:
+        return caps[:4]
+    cleaned = "".join(ch for ch in str(ot_name or "") if ch.isalnum()).upper()
+    if len(cleaned) >= 2:
+        return cleaned[:3]
+    return cleaned or "OBJ"
+
+
+def _mint_genesis_id(ctx: Any, cls: Any, ot_name: str, prefix: str) -> str:
+    loaded_rows = ctx.loader.load_all(ot_name)
+    existing_ids = {str(r.object_id) for r in loaded_rows}
+    max_num = len(loaded_rows)
+    pat_prefix = f"{prefix}-"
+    for eid in existing_ids:
+        if eid.startswith(pat_prefix):
+            tail = eid[len(pat_prefix) :]
+            if tail.isdigit():
+                max_num = max(max_num, int(tail))
+    seq = max_num + 1
+    while True:
+        cand = f"{prefix}-{seq:04d}"
+        if (
+            cand not in existing_ids
+            and ctx.get(cls, cand) is None
+            and ctx.loader.load_object(ot_name, cand) is None
+        ):
+            return cand
+        seq += 1
+
+
+def _resolve_runtime_labels(
+    spec: Any,
+    ot_name: str,
+    action_label_zh: str = "",
+) -> tuple[str, str, Mapping[str, str], Mapping[str, str]]:
+    disp = getattr(spec, "display", None) or {}
+    obj_lbls = disp.get("objects") or {}
+    fld_lbls = disp.get("fields") or {}
+    fld_ovs = disp.get("field_overrides") or {}
+    ot_zh = str(obj_lbls.get(ot_name) or ot_name)
+    act_zh = action_label_zh or ot_zh
+    return ot_zh, act_zh, fld_lbls, fld_ovs
+
+
+def _resolve_field_zh(
+    ot_name: str,
+    fname: str,
+    fld_lbls: Mapping[str, str],
+    fld_ovs: Mapping[str, str],
+) -> str:
+    return str(
+        fld_ovs.get(f"{ot_name}.{fname}")
+        or fld_lbls.get(f"{ot_name}.{fname}")
+        or fld_lbls.get(fname)
+        or fname
+    )
+
+
+def _make_object_creator(
+    ot_name: str,
+    pk_name: str,
+    param_field_names: tuple[str, ...],
+    multi_link_fields: frozenset[str],
+    non_neg_fields: frozenset[str],
+    status_field: str | None,
+    initial_status: str | None,
+    compiled_linked_effects: tuple[dict[str, Any], ...] = (),
+    action_label_zh: str = "",
+) -> Callable[[Any, Any], None]:
+    id_prefix = _derive_genesis_prefix(ot_name)
+
+    def _creator(ctx: Any, params: Any) -> None:
+        cls = ctx.spec.get_object_type(ot_name)
+        ot_zh, _, fld_lbls, fld_ovs = _resolve_runtime_labels(ctx.spec, ot_name, action_label_zh)
+        raw_pk = str(getattr(params, pk_name, "") or "").strip()
+        if raw_pk:
+            pk_val = raw_pk
+            if ctx.get(cls, pk_val) is not None or ctx.loader.load_object(ot_name, pk_val) is not None:
+                raise InvariantError(
+                    f"「{ot_zh}」中已存在编号「{pk_val}」，请勿重复创建",
+                    code="DUPLICATE_OBJECT_ID",
+                )
+        else:
+            pk_val = _mint_genesis_id(ctx, cls, ot_name, id_prefix)
+        row_kwargs: dict[str, Any] = {pk_name: pk_val}
+        for fn in param_field_names:
+            val = getattr(params, fn)
+            if fn in multi_link_fields and isinstance(val, list):
+                val = tuple(str(x) for x in val if str(x))
+            if (
+                fn in non_neg_fields
+                and isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and val < 0
+            ):
+                fn_zh = _resolve_field_zh(ot_name, fn, fld_lbls, fld_ovs)
+                raise InvariantError(
+                    f"「{ot_zh}」的「{fn_zh}」数值不能为负数（当前输入：{val}）",
+                    code="NON_NEGATIVE_VIOLATION",
+                )
+            row_kwargs[fn] = val
+        if status_field and initial_status is not None:
+            row_kwargs[status_field] = initial_status
+        created_obj = ctx.create(cls(**row_kwargs))
+        _apply_linked_effects_in_batch(ctx, created_obj, params, compiled_linked_effects)
+
+    return _creator
+
+
+def _make_transition_handler(
+    ot_name: str,
+    pk_name: str,
+    status_field: str,
+    from_statuses: tuple[str, ...],
+    to_status: str,
+    write_fields: tuple[str, ...],
+    multi_link_fields: frozenset[str],
+    non_neg_fields: frozenset[str],
+    compiled_guards: tuple[dict[str, Any], ...],
+    compiled_linked_effects: tuple[dict[str, Any], ...] = (),
+    action_label_zh: str = "",
+) -> Callable[[Any, Any], None]:
+    allowed_from = frozenset(from_statuses)
+
+    def _transition(ctx: Any, params: Any) -> None:
+        cls = ctx.spec.get_object_type(ot_name)
+        ot_zh, act_zh, fld_lbls, fld_ovs = _resolve_runtime_labels(ctx.spec, ot_name, action_label_zh)
+        obj = ctx.require(cls, getattr(params, pk_name))
+        cur_st = str(getattr(obj, status_field, "") or "")
+        if cur_st not in allowed_from:
+            raise InvariantError(
+                f"「{ot_zh}」当前处于「{cur_st}」状态，无法执行「{act_zh}」（仅允许在 {'/'.join(from_statuses)} 状态下执行）",
+                code="INVALID_STATUS_TRANSITION",
+            )
+        updates: dict[str, Any] = {status_field: to_status}
+        for wf in write_fields:
+            wval = getattr(params, wf)
+            if wf in multi_link_fields and isinstance(wval, list):
+                wval = tuple(str(x) for x in wval if str(x))
+            if (
+                wf in non_neg_fields
+                and isinstance(wval, (int, float))
+                and not isinstance(wval, bool)
+                and wval < 0
+            ):
+                wf_zh = _resolve_field_zh(ot_name, wf, fld_lbls, fld_ovs)
+                raise InvariantError(
+                    f"「{ot_zh}」的「{wf_zh}」数值不能为负数（当前输入：{wval}）",
+                    code="NON_NEGATIVE_VIOLATION",
+                )
+            updates[wf] = wval
+
+        for g in compiled_guards:
+            gkind = g["kind"]
+            if gkind == "field_non_empty":
+                fname = g["field"]
+                val = updates[fname] if fname in updates else getattr(obj, fname, None)
+                ok = val is not None and (str(val).strip() != "" if isinstance(val, str) else bool(val))
+                if not ok:
+                    raise InvariantError(g["message"], code=g["error_code"])
+            elif gkind == "linked_status":
+                lfield = g["link_field"]
+                raw_ref = updates[lfield] if lfield in updates else getattr(obj, lfield, None)
+                if isinstance(raw_ref, (list, tuple)):
+                    ref_ids = [str(x).strip() for x in raw_ref if str(x).strip()]
+                else:
+                    sref = str(raw_ref or "").strip()
+                    ref_ids = [sref] if sref else []
+                if not ref_ids:
+                    raise InvariantError(g["message"], code=g["error_code"])
+                tgt_cls = ctx.spec.get_object_type(g["target_object_type"])
+                tgt_sf = g["target_status_field"]
+                req_set = frozenset(g["required_statuses"])
+                for tid in ref_ids:
+                    tgt_obj = ctx.get(tgt_cls, tid)
+                    if tgt_obj is None or str(getattr(tgt_obj, tgt_sf, "") or "") not in req_set:
+                        raise InvariantError(g["message"], code=g["error_code"])
+            elif gkind == "field_threshold":
+                if ctx.actor.role not in g["bypass_roles"]:
+                    fname = g["field"]
+                    raw_num = updates[fname] if fname in updates else getattr(obj, fname, 0)
+                    cmp_fn = _THRESHOLD_CMP_OPS[g["op"]]
+                    if not cmp_fn(float(raw_num), float(g["value"])):
+                        raise InvariantError(g["message"], code=g["error_code"])
+
+        updated_obj = ctx.modify(obj, **updates)
+        _apply_linked_effects_in_batch(ctx, updated_obj, params, compiled_linked_effects)
+
+    return _transition
+
+
+def _make_update_handler(
+    ot_name: str,
+    pk_name: str,
+    status_field: str | None,
+    allowed_statuses: tuple[str, ...],
+    write_fields: tuple[str, ...],
+    multi_link_fields: frozenset[str],
+    non_neg_fields: frozenset[str],
+    compiled_guards: tuple[dict[str, Any], ...],
+    compiled_linked_effects: tuple[dict[str, Any], ...] = (),
+    action_label_zh: str = "",
+) -> Callable[[Any, Any], None]:
+    allowed_set = frozenset(allowed_statuses)
+
+    def _updater(ctx: Any, params: Any) -> None:
+        cls = ctx.spec.get_object_type(ot_name)
+        ot_zh, act_zh, fld_lbls, fld_ovs = _resolve_runtime_labels(ctx.spec, ot_name, action_label_zh)
+        obj = ctx.require(cls, getattr(params, pk_name))
+        if allowed_set and status_field:
+            cur_st = str(getattr(obj, status_field, "") or "")
+            if cur_st not in allowed_set:
+                raise InvariantError(
+                    f"「{ot_zh}」当前处于「{cur_st}」状态，无法执行「{act_zh}」（仅限状态：{'/'.join(allowed_statuses)}）",
+                    code="INVALID_STATUS_TRANSITION",
+                )
+        updates: dict[str, Any] = {}
+        for wf in write_fields:
+            wval = getattr(params, wf)
+            if wf in multi_link_fields and isinstance(wval, list):
+                wval = tuple(str(x) for x in wval if str(x))
+            if (
+                wf in non_neg_fields
+                and isinstance(wval, (int, float))
+                and not isinstance(wval, bool)
+                and wval < 0
+            ):
+                wf_zh = _resolve_field_zh(ot_name, wf, fld_lbls, fld_ovs)
+                raise InvariantError(
+                    f"「{ot_zh}」的「{wf_zh}」数值不能为负数（当前输入：{wval}）",
+                    code="NON_NEGATIVE_VIOLATION",
+                )
+            updates[wf] = wval
+
+        for g in compiled_guards:
+            gkind = g["kind"]
+            if gkind == "field_non_empty":
+                fname = g["field"]
+                val = updates[fname] if fname in updates else getattr(obj, fname, None)
+                ok = val is not None and (str(val).strip() != "" if isinstance(val, str) else bool(val))
+                if not ok:
+                    raise InvariantError(g["message"], code=g["error_code"])
+            elif gkind == "linked_status":
+                lfield = g["link_field"]
+                raw_ref = updates[lfield] if lfield in updates else getattr(obj, lfield, None)
+                if isinstance(raw_ref, (list, tuple)):
+                    ref_ids = [str(x).strip() for x in raw_ref if str(x).strip()]
+                else:
+                    sref = str(raw_ref or "").strip()
+                    ref_ids = [sref] if sref else []
+                if not ref_ids:
+                    raise InvariantError(g["message"], code=g["error_code"])
+                tgt_cls = ctx.spec.get_object_type(g["target_object_type"])
+                tgt_sf = g["target_status_field"]
+                req_set = frozenset(g["required_statuses"])
+                for tid in ref_ids:
+                    tgt_obj = ctx.get(tgt_cls, tid)
+                    if tgt_obj is None or str(getattr(tgt_obj, tgt_sf, "") or "") not in req_set:
+                        raise InvariantError(g["message"], code=g["error_code"])
+            elif gkind == "field_threshold":
+                if ctx.actor.role not in g["bypass_roles"]:
+                    fname = g["field"]
+                    raw_num = updates[fname] if fname in updates else getattr(obj, fname, 0)
+                    cmp_fn = _THRESHOLD_CMP_OPS[g["op"]]
+                    if not cmp_fn(float(raw_num), float(g["value"])):
+                        raise InvariantError(g["message"], code=g["error_code"])
+
+        updated_obj = ctx.modify(obj, **updates)
+        _apply_linked_effects_in_batch(ctx, updated_obj, params, compiled_linked_effects)
+
+    return _updater
+
+
 class BuilderWorkspace:
-    """Thread-safe declarative live extension workspace layered over a frozen base spec."""
+    """Thread-safe declarative live extension or greenfield workspace layered over a base spec."""
 
     def __init__(
         self,
@@ -246,15 +979,73 @@ class BuilderWorkspace:
         runtime: Any | None = None,
         on_spec_activated: Callable[[OntologySpec], None] | None = None,
         static_checker: Callable[[OntologySpec], Mapping[str, Any]] | None = None,
+        mode: Literal["overlay", "greenfield"] = "overlay",
+        require_x_prefix: bool | None = None,
+        include_work_item_primitives: bool = False,
+        model_id: str = "",
+        title_zh: str = "",
     ) -> None:
         self.base_spec = base_spec
         self._base_display = copy.deepcopy(base_spec.display or {})
         self._runtime = runtime
         self._on_spec_activated = on_spec_activated
         self._static_checker = static_checker
+        self.mode: Literal["overlay", "greenfield"] = (
+            "greenfield" if mode == "greenfield" else "overlay"
+        )
+        self.require_x_prefix: bool = (
+            (self.mode != "greenfield") if require_x_prefix is None else bool(require_x_prefix)
+        )
+        self.include_work_item_primitives: bool = bool(include_work_item_primitives)
+        self.model_id: str = _normalize_ascii_snake(model_id) or (
+            "greenfield_model" if self.mode == "greenfield" else ""
+        )
+        self.title_zh: str = str(title_zh or "").strip()
         self._lock = threading.RLock()
         self._raw_ops: list[dict[str, Any]] = []
         self._ops: list[dict[str, Any]] = []
+        if self.mode == "greenfield" and self.include_work_item_primitives:
+            init_spec, _, _ = self._build_candidate_spec([])
+            self._activate_candidate(init_spec, [], [])
+
+    def reconfigure_base(
+        self,
+        base_spec: OntologySpec,
+        *,
+        runtime: Any | None = None,
+        mode: Literal["overlay", "greenfield"] = "greenfield",
+        require_x_prefix: bool | None = None,
+        include_work_item_primitives: bool = True,
+        model_id: str = "",
+        title_zh: str = "",
+        initial_raw_ops: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        with self._lock:
+            self.base_spec = base_spec
+            self._base_display = copy.deepcopy(base_spec.display or {})
+            if runtime is not None:
+                self._runtime = runtime
+            self.mode = "greenfield" if mode == "greenfield" else "overlay"
+            self.require_x_prefix = (
+                (self.mode != "greenfield") if require_x_prefix is None else bool(require_x_prefix)
+            )
+            self.include_work_item_primitives = bool(include_work_item_primitives)
+            self.model_id = _normalize_ascii_snake(model_id) or (
+                "greenfield_model" if self.mode == "greenfield" else ""
+            )
+            self.title_zh = str(title_zh or "").strip()
+            raw_list = [
+                self._validate_raw_op(op).model_dump(mode="python")
+                for op in initial_raw_ops
+            ]
+            self._raw_ops = []
+            self._ops = []
+            init_spec, init_norm, _ = self._build_candidate_spec(raw_list)
+            self._activate_candidate(init_spec, init_norm, raw_list)
+
+    def list_raw_ops(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [copy.deepcopy(op) for op in self._raw_ops]
 
     def list_ops(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -263,8 +1054,13 @@ class BuilderWorkspace:
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             return {
+                "mode": self.mode,
+                "require_x_prefix": self.require_x_prefix,
+                "include_work_item_primitives": self.include_work_item_primitives,
+                "model_id": self.model_id,
+                "title_zh": self.title_zh,
                 "op_count": len(self._ops),
-                "can_undo": len(self._ops) > 0,
+                "can_undo": len(self._raw_ops) > 0,
                 "ops": self.list_ops(),
             }
 
@@ -285,7 +1081,39 @@ class BuilderWorkspace:
             return SetFieldMaskingOp.model_validate(raw_op)
         if op_kind == "set_display_label":
             return SetDisplayLabelOp.model_validate(raw_op)
+        if op_kind == "add_create_action":
+            return AddCreateActionOp.model_validate(raw_op)
+        if op_kind == "add_update_action":
+            return AddUpdateActionOp.model_validate(raw_op)
+        if op_kind == "add_transition_action":
+            return AddTransitionActionOp.model_validate(raw_op)
+        if op_kind == "remove_action":
+            return RemoveActionOp.model_validate(raw_op)
         raise InvariantError(f"unsupported builder operation {op_kind!r}", code="INVALID_PARAMETER")
+
+    def _op_resolved_action_name(self, parsed: BaseModel) -> str | None:
+        if isinstance(parsed, AddTransitionActionOp):
+            return _normalize_ascii_snake(parsed.action_name)
+        if isinstance(parsed, AddUpdateActionOp):
+            return (
+                _normalize_ascii_snake(parsed.action_name)
+                if parsed.action_name.strip()
+                else f"update_{_pascal_to_snake(parsed.object_type)}"
+            )
+        if isinstance(parsed, AddCreateActionOp):
+            return (
+                _normalize_ascii_snake(parsed.action_name)
+                if parsed.action_name.strip()
+                else f"create_{_pascal_to_snake(parsed.object_type)}"
+            )
+        if isinstance(parsed, AddFieldOp) and parsed.create_update_action:
+            fname = (
+                _normalize_x_field_name(parsed.field_name, parsed.label_zh, {})
+                if self.require_x_prefix
+                else _normalize_clean_field_name(parsed.field_name, parsed.label_zh, {})
+            )
+            return f"set_{_pascal_to_snake(parsed.object_type)}_{fname}"
+        return None
 
     def _apply_one_to_builder(
         self,
@@ -302,7 +1130,11 @@ class BuilderWorkspace:
             if not label_zh:
                 raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
             cur_cls = ov.get_object_type(parsed.object_type)
-            fname = _normalize_x_field_name(parsed.field_name, label_zh, cur_cls.model_fields)
+            fname = (
+                _normalize_x_field_name(parsed.field_name, label_zh, cur_cls.model_fields)
+                if self.require_x_prefix
+                else _normalize_clean_field_name(parsed.field_name, label_zh, cur_cls.model_fields)
+            )
             py_type = _PRIMITIVE_TYPES[parsed.field_type]
             coerced_default = _coerce_primitive_default(parsed.field_type, parsed.default)
             if (
@@ -443,6 +1275,7 @@ class BuilderWorkspace:
                 model_fields_spec[pk_name] = (str, ...)
 
             normalized_fields: list[dict[str, Any]] = []
+            non_neg_fields: list[str] = []
             field_disp: dict[str, str] = {}
             field_overrides: dict[str, str] = {}
             for fld in parsed.fields:
@@ -457,6 +1290,18 @@ class BuilderWorkspace:
                 if clean_fname in model_fields_spec:
                     raise InvariantError(f"duplicate field {clean_fname!r}", code="OVERLAY_FIELD_COLLISION")
                 fdefault = _coerce_primitive_default(fld.field_type, fld.default)
+                if (
+                    fld.non_negative
+                    and isinstance(fdefault, (int, float))
+                    and not isinstance(fdefault, bool)
+                    and fdefault < 0
+                ):
+                    raise InvariantError(
+                        f"{ot_name}.{clean_fname} default={fdefault} cannot be negative",
+                        code="NEGATIVE_DEFAULT_FORBIDDEN",
+                    )
+                if fld.non_negative:
+                    non_neg_fields.append(clean_fname)
                 model_fields_spec[clean_fname] = (_PRIMITIVE_TYPES[fld.field_type], fdefault)
                 normalized_fields.append(
                     {
@@ -464,16 +1309,26 @@ class BuilderWorkspace:
                         "label_zh": flabel,
                         "field_type": fld.field_type,
                         "default": fdefault,
+                        "non_negative": bool(fld.non_negative),
                     }
                 )
                 field_disp[clean_fname] = flabel
                 field_overrides[f"{ot_name}.{clean_fname}"] = flabel
 
+            norm_transitions: dict[str, list[str]] | None = None
             if parsed.transitions is not None:
-                inits = list(parsed.initial_statuses or [])
-                if not inits and parsed.transitions:
-                    inits = [next(iter(parsed.transitions))]
-                _validate_fsm_liveness(ot_name, inits, parsed.transitions)
+                norm_transitions = {
+                    str(k).strip(): [str(dst).strip() for dst in (v or ()) if str(dst).strip()]
+                    for k, v in parsed.transitions.items()
+                    if str(k).strip()
+                }
+                for dst_list in list(norm_transitions.values()):
+                    for dst in dst_list:
+                        norm_transitions.setdefault(dst, [])
+                inits = [str(s).strip() for s in (parsed.initial_statuses or []) if str(s).strip()]
+                if not inits and norm_transitions:
+                    inits = [next(iter(norm_transitions))]
+                _validate_fsm_liveness(ot_name, inits, norm_transitions)
                 if "status" not in base_cls.model_fields and "status" not in model_fields_spec:
                     model_fields_spec["status"] = (str, inits[0] if inits else "active")
                     normalized_fields.append(
@@ -482,6 +1337,7 @@ class BuilderWorkspace:
                             "label_zh": "状态",
                             "field_type": "str",
                             "default": inits[0] if inits else "active",
+                            "non_negative": False,
                         }
                     )
                     field_disp.setdefault("status", "状态")
@@ -489,19 +1345,45 @@ class BuilderWorkspace:
             else:
                 inits = list(parsed.initial_statuses or [])
 
+            clean_sec_fields = list(
+                dict.fromkeys(str(sf).strip() for sf in parsed.security_tag_fields if str(sf).strip())
+            )
+            all_known_fields = set(base_cls.model_fields.keys()) | set(model_fields_spec.keys())
+            unknown_sec = sorted(set(clean_sec_fields) - all_known_fields)
+            if unknown_sec:
+                raise InvariantError(
+                    f"{ot_name} security_tag_fields {unknown_sec} do not exist",
+                    code="UNKNOWN_FIELD",
+                )
+
             new_cls: type[ObjectType] = create_model(
                 ot_name,
                 __base__=base_cls,
                 __module__="builder_workspace_overlay",
                 **model_fields_spec,
             )
+            if parsed.description.strip():
+                new_cls.__doc__ = parsed.description.strip()
             new_cls.__primary_key__ = pk_name
             new_cls.__owned__ = True
+            new_cls.__aggregate_root__ = bool(parsed.aggregate_root)
+            if non_neg_fields:
+                base_nn = tuple(getattr(base_cls, "__non_negative_fields__", ()) or ())
+                new_cls.__non_negative_fields__ = tuple(dict.fromkeys([*base_nn, *non_neg_fields]))
+            if clean_sec_fields:
+                base_st = tuple(getattr(base_cls, "__security_tag_fields__", ()) or ())
+                new_cls.__security_tag_fields__ = tuple(dict.fromkeys([*base_st, *clean_sec_fields]))
             if inits:
                 new_cls.__initial_statuses__ = tuple(inits)
-            if parsed.transitions is not None:
+            if norm_transitions is not None:
                 new_cls.__status_field__ = "status"
-                new_cls.__transitions__ = {str(k): tuple(v) for k, v in parsed.transitions.items()}
+                new_cls.__transitions__ = {str(k): tuple(v) for k, v in norm_transitions.items()}
+
+            pk_default_lbl = f"{label_zh}编号"
+            field_overrides.setdefault(f"{ot_name}.{pk_name}", pk_default_lbl)
+            field_disp.setdefault(f"{ot_name}.{pk_name}", pk_default_lbl)
+            if pk_name not in (spec_now.display.get("fields") or {}):
+                field_disp.setdefault(pk_name, pk_default_lbl)
 
             ov.add_object_type(new_cls)
             ov.update_display(
@@ -511,6 +1393,7 @@ class BuilderWorkspace:
                     "field_overrides": field_overrides,
                 }
             )
+            verb_ot = "更新" if parsed.replace else "新增"
             return {
                 "op_id": f"OP-{prior_ops_count + 1:03d}",
                 "op": "add_object_type",
@@ -518,10 +1401,12 @@ class BuilderWorkspace:
                 "label_zh": label_zh,
                 "primary_key": pk_name,
                 "extends": parsed.extends,
+                "aggregate_root": bool(parsed.aggregate_root),
+                "security_tag_fields": clean_sec_fields,
                 "fields": normalized_fields,
-                "initial_statuses": inits if parsed.initial_statuses is not None or parsed.transitions is not None else None,
-                "transitions": dict(parsed.transitions) if parsed.transitions is not None else None,
-                "summary": f"新增业务对象「{label_zh}」（{ot_name}）",
+                "initial_statuses": inits if parsed.initial_statuses is not None or norm_transitions is not None else None,
+                "transitions": dict(norm_transitions) if norm_transitions is not None else None,
+                "summary": f"{verb_ot}领域对象「{label_zh}」（{ot_name}）",
             }
 
         if isinstance(parsed, AddLinkOp):
@@ -530,7 +1415,11 @@ class BuilderWorkspace:
                 raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
             cur_cls = ov.get_object_type(parsed.object_type)
             ov.get_object_type(parsed.target_object_type)
-            fname = _normalize_x_field_name(parsed.field_name, label_zh, cur_cls.model_fields)
+            fname = (
+                _normalize_x_field_name(parsed.field_name, label_zh, cur_cls.model_fields)
+                if self.require_x_prefix
+                else _normalize_clean_field_name(parsed.field_name, label_zh, cur_cls.model_fields)
+            )
             ann = (
                 ObjectProperty[tuple[parsed.target_object_type, ...]]  # type: ignore[valid-type]
                 if parsed.multiple
@@ -542,9 +1431,14 @@ class BuilderWorkspace:
                 fields={fname: (ann, link_default)},
                 owned_fields=(fname,),
             )
+            existing_global_fields = spec_now.display.get("fields") or {}
+            all_pks = {c.primary_key_name() for c in spec_now.object_types.values()}
+            link_fields_disp: dict[str, str] = {f"{parsed.object_type}.{fname}": label_zh}
+            if fname not in existing_global_fields and fname not in all_pks:
+                link_fields_disp[fname] = label_zh
             ov.update_display(
                 {
-                    "fields": {f"{parsed.object_type}.{fname}": label_zh, fname: label_zh},
+                    "fields": link_fields_disp,
                     "field_overrides": {f"{parsed.object_type}.{fname}": label_zh},
                     "object_properties": {f"{parsed.object_type}.{fname}": label_zh},
                 }
@@ -577,7 +1471,15 @@ class BuilderWorkspace:
             clean_targets = list(
                 dict.fromkeys(str(t).strip() for t in parsed.allowed_target_roles if str(t).strip())
             )
+            clean_delegates = list(
+                dict.fromkeys(str(d).strip() for d in parsed.allowed_delegate_roles if str(d).strip())
+            )
             if parsed.kind == "external":
+                if clean_delegates:
+                    raise InvariantError(
+                        "external role cannot set allowed_delegate_roles",
+                        code="INVALID_PARAMETER",
+                    )
                 for tgt in clean_targets:
                     tdef = spec_now.roles.get(tgt)
                     if tdef is None or tdef.kind != "internal" or not tdef.accepts_external:
@@ -587,6 +1489,23 @@ class BuilderWorkspace:
                         )
             else:
                 clean_targets = []
+                for dlg in clean_delegates:
+                    if dlg == rname:
+                        raise InvariantError(
+                            f"role {rname!r} cannot delegate to itself",
+                            code="INVALID_PARAMETER",
+                        )
+                    ddef = spec_now.roles.get(dlg)
+                    if ddef is None:
+                        raise InvariantError(
+                            f"unknown delegate role {dlg!r}",
+                            code="UNKNOWN_ROLE",
+                        )
+                    if ddef.kind != "internal":
+                        raise InvariantError(
+                            f"delegate role {dlg!r} must be an internal role",
+                            code="INVALID_PARAMETER",
+                        )
             desc = parsed.description.strip() or label_zh
             ov.add_role(
                 rname,
@@ -594,6 +1513,7 @@ class BuilderWorkspace:
                 kind=parsed.kind,
                 accepts_external=bool(parsed.accepts_external),
                 allowed_target_roles=tuple(clean_targets),
+                allowed_delegate_roles=tuple(clean_delegates),
             )
             ov.update_display({"roles": {rname: label_zh}})
             suffix = "（外部角色）" if parsed.kind == "external" else ("（对外窗口）" if parsed.accepts_external else "")
@@ -606,6 +1526,7 @@ class BuilderWorkspace:
                 "kind": parsed.kind,
                 "accepts_external": bool(parsed.accepts_external),
                 "allowed_target_roles": clean_targets,
+                "allowed_delegate_roles": clean_delegates,
                 "summary": f"新增岗位角色「{label_zh}」{suffix}（{rname}）",
             }
 
@@ -656,13 +1577,757 @@ class BuilderWorkspace:
                 "summary": f"更新展示名 {parsed.key} -> 「{label_zh}」",
             }
 
+        if isinstance(parsed, AddCreateActionOp):
+            label_zh = parsed.label_zh.strip()
+            if not label_zh:
+                raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
+            cur_cls = ov.get_object_type(parsed.object_type)
+            pk_name = cur_cls.primary_key_name()
+            act_name = (
+                _normalize_ascii_snake(parsed.action_name)
+                if parsed.action_name.strip()
+                else f"create_{_pascal_to_snake(parsed.object_type)}"
+            )
+            if not _SNAKE_IDENT_RE.match(act_name) or keyword.iskeyword(act_name):
+                raise InvariantError(f"invalid action_name {parsed.action_name!r}", code="INVALID_PARAMETER")
+            if act_name in spec_now.actions or act_name in spec_now.edit_functions:
+                raise InvariantError(f"action {act_name!r} already exists", code="OVERLAY_ACTION_COLLISION")
+
+            clean_roles = list(dict.fromkeys(str(r).strip() for r in parsed.allowed_roles if str(r).strip()))
+            if clean_roles:
+                if spec_now.roles:
+                    unknown = sorted(set(clean_roles) - set(spec_now.roles))
+                    if unknown:
+                        raise InvariantError(f"unknown allowed_roles {unknown}", code="UNKNOWN_ROLE")
+                eff_roles = tuple(clean_roles)
+            else:
+                eff_roles = (
+                    tuple(r for r, rd in spec_now.roles.items() if rd.kind != "external")
+                    if spec_now.roles
+                    else ()
+                )
+
+            inits = tuple(getattr(cur_cls, "__initial_statuses__", ()) or ())
+            status_field = getattr(cur_cls, "__status_field__", None) or ("status" if inits else None)
+            if parsed.initial_status is not None and parsed.initial_status.strip():
+                req_init = parsed.initial_status.strip()
+                if inits and req_init not in inits:
+                    raise InvariantError(
+                        f"{parsed.object_type} initial_status {req_init!r} not in {list(inits)!r}",
+                        code="INVALID_FSM_TRANSITION",
+                    )
+                eff_init: str | None = req_init
+            elif inits:
+                eff_init = inits[0]
+            else:
+                eff_init = None
+
+            param_defs: dict[str, tuple[Any, Any]] = {pk_name: (str, "")}
+            param_field_specs: list[dict[str, Any]] = []
+            multi_links: set[str] = set()
+            non_neg_set = frozenset(getattr(cur_cls, "__non_negative_fields__", ()) or ())
+            for fn, finfo in cur_cls.model_fields.items():
+                if fn == pk_name:
+                    continue
+                if fn == status_field and eff_init is not None:
+                    continue
+                op_meta = extract_object_property_meta(finfo)
+                if op_meta is not None:
+                    _, is_multiple = op_meta
+                    if is_multiple:
+                        param_defs[fn] = (list[str], [])
+                        multi_links.add(fn)
+                        param_field_specs.append({"name": fn, "py_type": "list[str]", "default": []})
+                    else:
+                        fdef = ... if finfo.is_required() else ("" if finfo.default is None else str(finfo.default))
+                        param_defs[fn] = (str, fdef)
+                        param_field_specs.append({"name": fn, "py_type": "str", "default": None if fdef is ... else fdef})
+                else:
+                    ann = finfo.annotation
+                    tname = "str"
+                    for k, pt in _PRIMITIVE_TYPES.items():
+                        if ann is pt:
+                            tname = k
+                            break
+                    py_t = _PRIMITIVE_TYPES[tname]
+                    fdef = ... if finfo.is_required() else finfo.default
+                    param_defs[fn] = (py_t, fdef)
+                    param_field_specs.append({"name": fn, "py_type": tname, "default": None if fdef is ... else fdef})
+
+            compiled_linked_effects = _compile_linked_effects(
+                ov, cur_cls, parsed.object_type, parsed.linked_effects
+            )
+            touched_ots = tuple(
+                dict.fromkeys(
+                    [parsed.object_type, *(le["target_object_type"] for le in compiled_linked_effects)]
+                )
+            )
+            params_cls = create_model(
+                f"Create_{parsed.object_type}_{prior_ops_count + 1}_Params",
+                __module__="builder_workspace_overlay",
+                **param_defs,
+            )
+            creator = _make_object_creator(
+                parsed.object_type,
+                pk_name,
+                tuple(p["name"] for p in param_field_specs),
+                frozenset(multi_links),
+                non_neg_set,
+                status_field,
+                eff_init,
+                tuple(compiled_linked_effects),
+                action_label_zh=label_zh,
+            )
+            ov.add_edit_function(
+                act_name,
+                params=params_cls,
+                description=label_zh,
+                touched_object_types=touched_ots,
+            )(creator)
+            ov.add_action(
+                act_name,
+                edit_function=act_name,
+                allowed_roles=eff_roles,
+                affects_source=False,
+                description=label_zh,
+                touched_object_types=touched_ots,
+            )
+            ov.update_display({"actions": {act_name: label_zh}, "edit_functions": {act_name: label_zh}})
+            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
+            verb = "更新" if parsed.replace else "新增"
+            return {
+                "op_id": f"OP-{prior_ops_count + 1:03d}",
+                "op": "add_create_action",
+                "object_type": parsed.object_type,
+                "primary_key": pk_name,
+                "action_name": act_name,
+                "label_zh": label_zh,
+                "allowed_roles": list(eff_roles),
+                "status_field": status_field,
+                "initial_status": eff_init,
+                "param_fields": param_field_specs,
+                "multi_link_fields": sorted(multi_links),
+                "non_negative_fields": sorted(non_neg_set),
+                "linked_effects": compiled_linked_effects,
+                "touched_object_types": list(touched_ots),
+                "summary": f"{ot_zh} · {verb}创建动作「{label_zh}」（{act_name}）",
+            }
+
+        if isinstance(parsed, AddTransitionActionOp):
+            label_zh = parsed.label_zh.strip()
+            if not label_zh:
+                raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
+            cur_cls = ov.get_object_type(parsed.object_type)
+            pk_name = cur_cls.primary_key_name()
+            act_name = (
+                _normalize_ascii_snake(parsed.action_name)
+                if parsed.action_name.strip()
+                else f"transition_{_pascal_to_snake(parsed.object_type)}_{prior_ops_count + 1}"
+            )
+            if not _SNAKE_IDENT_RE.match(act_name) or keyword.iskeyword(act_name):
+                raise InvariantError(f"invalid action_name {parsed.action_name!r}", code="INVALID_PARAMETER")
+            if act_name in spec_now.actions or act_name in spec_now.edit_functions:
+                raise InvariantError(f"action {act_name!r} already exists", code="OVERLAY_ACTION_COLLISION")
+
+            trans_map: dict[str, tuple[str, ...]] = dict(getattr(cur_cls, "__transitions__", None) or {})
+            if not trans_map:
+                raise InvariantError(
+                    f"{parsed.object_type} has no declared status transitions",
+                    code="INVALID_FSM_TRANSITION",
+                )
+            status_field = str(getattr(cur_cls, "__status_field__", None) or "status")
+            clean_from = list(dict.fromkeys(str(s).strip() for s in parsed.from_statuses if str(s).strip()))
+            to_st = str(parsed.to_status or "").strip()
+            if not clean_from or not to_st:
+                raise InvariantError("from_statuses and to_status must be non-empty", code="INVALID_PARAMETER")
+            for fst in clean_from:
+                if fst not in trans_map or to_st not in trans_map[fst]:
+                    raise InvariantError(
+                        f"illegal FSM edge {fst!r} -> {to_st!r} on {parsed.object_type}",
+                        code="INVALID_FSM_TRANSITION",
+                    )
+
+            clean_roles = list(dict.fromkeys(str(r).strip() for r in parsed.allowed_roles if str(r).strip()))
+            if clean_roles:
+                if spec_now.roles:
+                    unknown = sorted(set(clean_roles) - set(spec_now.roles))
+                    if unknown:
+                        raise InvariantError(f"unknown allowed_roles {unknown}", code="UNKNOWN_ROLE")
+                eff_roles = tuple(clean_roles)
+            else:
+                eff_roles = (
+                    tuple(r for r, rd in spec_now.roles.items() if rd.kind != "external")
+                    if spec_now.roles
+                    else ()
+                )
+
+            clean_wfields = list(dict.fromkeys(str(w).strip() for w in parsed.write_fields if str(w).strip()))
+            param_defs = {pk_name: (str, ...)}
+            write_field_specs: list[dict[str, Any]] = []
+            multi_links = set()
+            non_neg_set = frozenset(getattr(cur_cls, "__non_negative_fields__", ()) or ())
+            for wf in clean_wfields:
+                if wf in (pk_name, status_field) or wf not in cur_cls.model_fields:
+                    raise InvariantError(
+                        f"invalid write_field {wf!r} on {parsed.object_type}",
+                        code="UNKNOWN_FIELD" if wf not in cur_cls.model_fields else "INVALID_PARAMETER",
+                    )
+                finfo = cur_cls.model_fields[wf]
+                op_meta = extract_object_property_meta(finfo)
+                if op_meta is not None:
+                    _, is_multiple = op_meta
+                    if is_multiple:
+                        param_defs[wf] = (list[str], ...)
+                        multi_links.add(wf)
+                        write_field_specs.append({"name": wf, "py_type": "list[str]"})
+                    else:
+                        param_defs[wf] = (str, ...)
+                        write_field_specs.append({"name": wf, "py_type": "str"})
+                else:
+                    tname = "str"
+                    for k, pt in _PRIMITIVE_TYPES.items():
+                        if finfo.annotation is pt:
+                            tname = k
+                            break
+                    param_defs[wf] = (_PRIMITIVE_TYPES[tname], ...)
+                    write_field_specs.append({"name": wf, "py_type": tname})
+
+            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
+            fld_lbls_now = spec_now.display.get("fields") or {}
+            fld_ovs_now = spec_now.display.get("field_overrides") or {}
+            compiled_guards: list[dict[str, Any]] = []
+            for gd in parsed.guards:
+                raw_code = gd.error_code.strip().upper()
+                if raw_code and not _ERROR_CODE_RE.match(raw_code):
+                    raise InvariantError(f"invalid guard error_code {gd.error_code!r}", code="INVALID_PARAMETER")
+                if gd.kind == "field_non_empty":
+                    gf = gd.field.strip()
+                    if not gf or gf not in cur_cls.model_fields:
+                        raise InvariantError(f"unknown guard field {gd.field!r}", code="UNKNOWN_FIELD")
+                    gf_zh = _resolve_field_zh(parsed.object_type, gf, fld_lbls_now, fld_ovs_now)
+                    compiled_guards.append(
+                        {
+                            "kind": "field_non_empty",
+                            "field": gf,
+                            "error_code": raw_code or "REQUIRED_FIELD_EMPTY",
+                            "message": gd.message.strip() or f"「{ot_zh}」的「{gf_zh}」不能为空",
+                        }
+                    )
+                elif gd.kind == "linked_status":
+                    lf = gd.link_field.strip()
+                    if not lf or lf not in cur_cls.model_fields:
+                        raise InvariantError(f"unknown link_field {gd.link_field!r}", code="UNKNOWN_FIELD")
+                    op_meta = extract_object_property_meta(cur_cls.model_fields[lf])
+                    if op_meta is None:
+                        raise InvariantError(f"{lf!r} is not an ObjectProperty link", code="INVALID_PARAMETER")
+                    op_target, _ = op_meta
+                    tgt_cls = ov.get_object_type(op_target)
+                    tgt_zh = str(obj_labels.get(op_target) or op_target)
+                    tgt_trans = dict(getattr(tgt_cls, "__transitions__", None) or {})
+                    req_st = list(dict.fromkeys(str(s).strip() for s in gd.required_statuses if str(s).strip()))
+                    if not req_st:
+                        raise InvariantError("linked_status guard requires non-empty required_statuses", code="INVALID_PARAMETER")
+                    if tgt_trans and any(s not in tgt_trans for s in req_st):
+                        raise InvariantError(
+                            f"required_statuses {req_st!r} not declared on {op_target}",
+                            code="INVALID_FSM_TRANSITION",
+                        )
+                    compiled_guards.append(
+                        {
+                            "kind": "linked_status",
+                            "link_field": lf,
+                            "target_object_type": op_target,
+                            "target_status_field": str(getattr(tgt_cls, "__status_field__", None) or "status"),
+                            "required_statuses": req_st,
+                            "error_code": raw_code or "PRECONDITION_LINKED_STATUS_UNMET",
+                            "message": gd.message.strip()
+                            or f"关联「{tgt_zh}」当前状态不满足要求（需处于：{'/'.join(req_st)}）",
+                        }
+                    )
+                elif gd.kind == "field_threshold":
+                    gf = gd.field.strip()
+                    if not gf or gf not in cur_cls.model_fields:
+                        raise InvariantError(f"unknown threshold field {gd.field!r}", code="UNKNOWN_FIELD")
+                    fann = cur_cls.model_fields[gf].annotation
+                    if fann not in (int, float):
+                        raise InvariantError(f"threshold field {gf!r} must be numeric", code="INVALID_PARAMETER")
+                    byp = list(dict.fromkeys(str(r).strip() for r in gd.bypass_roles if str(r).strip()))
+                    if byp and spec_now.roles:
+                        unk_b = sorted(set(byp) - set(spec_now.roles))
+                        if unk_b:
+                            raise InvariantError(f"unknown bypass_roles {unk_b}", code="UNKNOWN_ROLE")
+                    gf_zh = _resolve_field_zh(parsed.object_type, gf, fld_lbls_now, fld_ovs_now)
+                    sym = _THRESHOLD_PY_SYMBOL[gd.op]
+                    compiled_guards.append(
+                        {
+                            "kind": "field_threshold",
+                            "field": gf,
+                            "op": gd.op,
+                            "value": gd.value,
+                            "bypass_roles": byp,
+                            "error_code": raw_code or "APPROVAL_REQUIRED_THRESHOLD",
+                            "message": gd.message.strip()
+                            or f"「{ot_zh}」的「{gf_zh}」超出当前岗位放行权限（需满足 {sym} {gd.value}）",
+                        }
+                    )
+
+            compiled_linked_effects = _compile_linked_effects(
+                ov, cur_cls, parsed.object_type, parsed.linked_effects
+            )
+            touched_ots = tuple(
+                dict.fromkeys(
+                    [parsed.object_type, *(le["target_object_type"] for le in compiled_linked_effects)]
+                )
+            )
+            params_cls = create_model(
+                f"Transition_{parsed.object_type}_{act_name}_{prior_ops_count + 1}_Params",
+                __module__="builder_workspace_overlay",
+                **param_defs,
+            )
+            handler = _make_transition_handler(
+                parsed.object_type,
+                pk_name,
+                status_field,
+                tuple(clean_from),
+                to_st,
+                tuple(clean_wfields),
+                frozenset(multi_links),
+                non_neg_set,
+                tuple(compiled_guards),
+                tuple(compiled_linked_effects),
+                action_label_zh=label_zh,
+            )
+            ov.add_edit_function(
+                act_name,
+                params=params_cls,
+                description=label_zh,
+                touched_object_types=touched_ots,
+            )(handler)
+            ov.add_action(
+                act_name,
+                edit_function=act_name,
+                allowed_roles=eff_roles,
+                affects_source=False,
+                description=label_zh,
+                touched_object_types=touched_ots,
+            )
+            ov.update_display({"actions": {act_name: label_zh}, "edit_functions": {act_name: label_zh}})
+            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
+            verb = "更新" if parsed.replace else "新增"
+            return {
+                "op_id": f"OP-{prior_ops_count + 1:03d}",
+                "op": "add_transition_action",
+                "object_type": parsed.object_type,
+                "primary_key": pk_name,
+                "status_field": status_field,
+                "action_name": act_name,
+                "label_zh": label_zh,
+                "from_statuses": clean_from,
+                "to_status": to_st,
+                "allowed_roles": list(eff_roles),
+                "write_fields": write_field_specs,
+                "multi_link_fields": sorted(multi_links),
+                "non_negative_fields": sorted(non_neg_set),
+                "guards": compiled_guards,
+                "linked_effects": compiled_linked_effects,
+                "touched_object_types": list(touched_ots),
+                "summary": f"{ot_zh} · {verb}流转动作「{label_zh}」（{'/'.join(clean_from)} → {to_st}）",
+            }
+
+        if isinstance(parsed, AddUpdateActionOp):
+            label_zh = parsed.label_zh.strip()
+            if not label_zh:
+                raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
+            cur_cls = ov.get_object_type(parsed.object_type)
+            pk_name = cur_cls.primary_key_name()
+            act_name = (
+                _normalize_ascii_snake(parsed.action_name)
+                if parsed.action_name.strip()
+                else f"update_{_pascal_to_snake(parsed.object_type)}"
+            )
+            if not _SNAKE_IDENT_RE.match(act_name) or keyword.iskeyword(act_name):
+                raise InvariantError(f"invalid action_name {parsed.action_name!r}", code="INVALID_PARAMETER")
+            if act_name in spec_now.actions or act_name in spec_now.edit_functions:
+                raise InvariantError(f"action {act_name!r} already exists", code="OVERLAY_ACTION_COLLISION")
+
+            trans_map: dict[str, tuple[str, ...]] = dict(getattr(cur_cls, "__transitions__", None) or {})
+            status_field: str | None = (
+                str(getattr(cur_cls, "__status_field__", None) or "status") if trans_map else None
+            )
+            clean_allowed_sts = list(
+                dict.fromkeys(str(s).strip() for s in parsed.allowed_statuses if str(s).strip())
+            )
+            if clean_allowed_sts:
+                if not trans_map:
+                    raise InvariantError(
+                        f"{parsed.object_type} has no declared status transitions for allowed_statuses",
+                        code="INVALID_FSM_TRANSITION",
+                    )
+                for ast_s in clean_allowed_sts:
+                    if ast_s not in trans_map:
+                        raise InvariantError(
+                            f"unknown allowed_status {ast_s!r} on {parsed.object_type}",
+                            code="INVALID_FSM_TRANSITION",
+                        )
+
+            clean_roles = list(dict.fromkeys(str(r).strip() for r in parsed.allowed_roles if str(r).strip()))
+            if clean_roles:
+                if spec_now.roles:
+                    unknown = sorted(set(clean_roles) - set(spec_now.roles))
+                    if unknown:
+                        raise InvariantError(f"unknown allowed_roles {unknown}", code="UNKNOWN_ROLE")
+                eff_roles = tuple(clean_roles)
+            else:
+                eff_roles = (
+                    tuple(r for r, rd in spec_now.roles.items() if rd.kind != "external")
+                    if spec_now.roles
+                    else ()
+                )
+
+            clean_wfields = list(dict.fromkeys(str(w).strip() for w in parsed.write_fields if str(w).strip()))
+            if not clean_wfields:
+                raise InvariantError(
+                    "add_update_action requires non-empty write_fields",
+                    code="INVALID_PARAMETER",
+                )
+            param_defs = {pk_name: (str, ...)}
+            write_field_specs: list[dict[str, Any]] = []
+            multi_links = set()
+            non_neg_set = frozenset(getattr(cur_cls, "__non_negative_fields__", ()) or ())
+            for wf in clean_wfields:
+                if wf == pk_name or (status_field and wf == status_field) or wf not in cur_cls.model_fields:
+                    raise InvariantError(
+                        f"invalid write_field {wf!r} on {parsed.object_type}",
+                        code="UNKNOWN_FIELD" if wf not in cur_cls.model_fields else "INVALID_PARAMETER",
+                    )
+                finfo = cur_cls.model_fields[wf]
+                op_meta = extract_object_property_meta(finfo)
+                if op_meta is not None:
+                    _, is_multiple = op_meta
+                    if is_multiple:
+                        param_defs[wf] = (list[str], ...)
+                        multi_links.add(wf)
+                        write_field_specs.append({"name": wf, "py_type": "list[str]"})
+                    else:
+                        param_defs[wf] = (str, ...)
+                        write_field_specs.append({"name": wf, "py_type": "str"})
+                else:
+                    tname = "str"
+                    for k, pt in _PRIMITIVE_TYPES.items():
+                        if finfo.annotation is pt:
+                            tname = k
+                            break
+                    param_defs[wf] = (_PRIMITIVE_TYPES[tname], ...)
+                    write_field_specs.append({"name": wf, "py_type": tname})
+
+            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
+            fld_lbls_now = spec_now.display.get("fields") or {}
+            fld_ovs_now = spec_now.display.get("field_overrides") or {}
+            compiled_guards: list[dict[str, Any]] = []
+            for gd in parsed.guards:
+                raw_code = gd.error_code.strip().upper()
+                if raw_code and not _ERROR_CODE_RE.match(raw_code):
+                    raise InvariantError(f"invalid guard error_code {gd.error_code!r}", code="INVALID_PARAMETER")
+                if gd.kind == "field_non_empty":
+                    gf = gd.field.strip()
+                    if not gf or gf not in cur_cls.model_fields:
+                        raise InvariantError(f"unknown guard field {gd.field!r}", code="UNKNOWN_FIELD")
+                    gf_zh = _resolve_field_zh(parsed.object_type, gf, fld_lbls_now, fld_ovs_now)
+                    compiled_guards.append(
+                        {
+                            "kind": "field_non_empty",
+                            "field": gf,
+                            "error_code": raw_code or "REQUIRED_FIELD_EMPTY",
+                            "message": gd.message.strip() or f"「{ot_zh}」的「{gf_zh}」不能为空",
+                        }
+                    )
+                elif gd.kind == "linked_status":
+                    lf = gd.link_field.strip()
+                    if not lf or lf not in cur_cls.model_fields:
+                        raise InvariantError(f"unknown link_field {gd.link_field!r}", code="UNKNOWN_FIELD")
+                    op_meta = extract_object_property_meta(cur_cls.model_fields[lf])
+                    if op_meta is None:
+                        raise InvariantError(f"{lf!r} is not an ObjectProperty link", code="INVALID_PARAMETER")
+                    op_target, _ = op_meta
+                    tgt_cls = ov.get_object_type(op_target)
+                    tgt_zh = str(obj_labels.get(op_target) or op_target)
+                    tgt_trans = dict(getattr(tgt_cls, "__transitions__", None) or {})
+                    req_st = list(dict.fromkeys(str(s).strip() for s in gd.required_statuses if str(s).strip()))
+                    if not req_st:
+                        raise InvariantError(
+                            "linked_status guard requires non-empty required_statuses",
+                            code="INVALID_PARAMETER",
+                        )
+                    if tgt_trans and any(s not in tgt_trans for s in req_st):
+                        raise InvariantError(
+                            f"required_statuses {req_st!r} not declared on {op_target}",
+                            code="INVALID_FSM_TRANSITION",
+                        )
+                    compiled_guards.append(
+                        {
+                            "kind": "linked_status",
+                            "link_field": lf,
+                            "target_object_type": op_target,
+                            "target_status_field": str(getattr(tgt_cls, "__status_field__", None) or "status"),
+                            "required_statuses": req_st,
+                            "error_code": raw_code or "PRECONDITION_LINKED_STATUS_UNMET",
+                            "message": gd.message.strip()
+                            or f"关联「{tgt_zh}」当前状态不满足要求（需处于：{'/'.join(req_st)}）",
+                        }
+                    )
+                elif gd.kind == "field_threshold":
+                    gf = gd.field.strip()
+                    if not gf or gf not in cur_cls.model_fields:
+                        raise InvariantError(f"unknown threshold field {gd.field!r}", code="UNKNOWN_FIELD")
+                    fann = cur_cls.model_fields[gf].annotation
+                    if fann not in (int, float):
+                        raise InvariantError(f"threshold field {gf!r} must be numeric", code="INVALID_PARAMETER")
+                    byp = list(dict.fromkeys(str(r).strip() for r in gd.bypass_roles if str(r).strip()))
+                    if byp and spec_now.roles:
+                        unk_b = sorted(set(byp) - set(spec_now.roles))
+                        if unk_b:
+                            raise InvariantError(f"unknown bypass_roles {unk_b}", code="UNKNOWN_ROLE")
+                    gf_zh = _resolve_field_zh(parsed.object_type, gf, fld_lbls_now, fld_ovs_now)
+                    sym = _THRESHOLD_PY_SYMBOL[gd.op]
+                    compiled_guards.append(
+                        {
+                            "kind": "field_threshold",
+                            "field": gf,
+                            "op": gd.op,
+                            "value": gd.value,
+                            "bypass_roles": byp,
+                            "error_code": raw_code or "APPROVAL_REQUIRED_THRESHOLD",
+                            "message": gd.message.strip()
+                            or f"「{ot_zh}」的「{gf_zh}」超出当前岗位放行权限（需满足 {sym} {gd.value}）",
+                        }
+                    )
+
+            compiled_linked_effects = _compile_linked_effects(
+                ov, cur_cls, parsed.object_type, parsed.linked_effects
+            )
+            touched_ots = tuple(
+                dict.fromkeys(
+                    [parsed.object_type, *(le["target_object_type"] for le in compiled_linked_effects)]
+                )
+            )
+            params_cls = create_model(
+                f"Update_{parsed.object_type}_{act_name}_{prior_ops_count + 1}_Params",
+                __module__="builder_workspace_overlay",
+                **param_defs,
+            )
+            handler = _make_update_handler(
+                parsed.object_type,
+                pk_name,
+                status_field,
+                tuple(clean_allowed_sts),
+                tuple(clean_wfields),
+                frozenset(multi_links),
+                non_neg_set,
+                tuple(compiled_guards),
+                tuple(compiled_linked_effects),
+                action_label_zh=label_zh,
+            )
+            desc_txt = parsed.description.strip() or label_zh
+            ov.add_edit_function(
+                act_name,
+                params=params_cls,
+                description=desc_txt,
+                touched_object_types=touched_ots,
+            )(handler)
+            ov.add_action(
+                act_name,
+                edit_function=act_name,
+                allowed_roles=eff_roles,
+                affects_source=False,
+                description=desc_txt,
+                touched_object_types=touched_ots,
+            )
+            ov.update_display({"actions": {act_name: label_zh}, "edit_functions": {act_name: label_zh}})
+            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
+            st_hint = f" · 限状态 {'/'.join(clean_allowed_sts)}" if clean_allowed_sts else ""
+            verb = "更新" if parsed.replace else "新增"
+            return {
+                "op_id": f"OP-{prior_ops_count + 1:03d}",
+                "op": "add_update_action",
+                "object_type": parsed.object_type,
+                "primary_key": pk_name,
+                "status_field": status_field,
+                "action_name": act_name,
+                "label_zh": label_zh,
+                "allowed_statuses": clean_allowed_sts,
+                "allowed_roles": list(eff_roles),
+                "write_fields": write_field_specs,
+                "multi_link_fields": sorted(multi_links),
+                "non_negative_fields": sorted(non_neg_set),
+                "guards": compiled_guards,
+                "linked_effects": compiled_linked_effects,
+                "touched_object_types": list(touched_ots),
+                "summary": f"{ot_zh} · {verb}修订动作「{label_zh}」（共 {len(write_field_specs)} 项字段{st_hint}）",
+            }
+
         raise InvariantError("unsupported builder operation", code="INVALID_PARAMETER")
 
     def _build_candidate_spec(
         self,
         ops: Sequence[Mapping[str, Any]],
-    ) -> tuple[OntologySpec, list[dict[str, Any]]]:
-        if not ops:
+    ) -> tuple[OntologySpec, list[dict[str, Any]], dict[int, dict[str, Any]]]:
+        parsed_list = [self._validate_raw_op(raw_op) for raw_op in ops]
+        effective_entries: list[tuple[int, BaseModel]] = []
+        removed_step_results: dict[int, dict[str, Any]] = {}
+
+        for raw_idx, parsed in enumerate(parsed_list):
+            if isinstance(parsed, RemoveActionOp):
+                target_act = _normalize_ascii_snake(parsed.action_name)
+                if not target_act:
+                    raise InvariantError(
+                        "remove_action requires non-empty action_name",
+                        code="INVALID_PARAMETER",
+                    )
+                found_idx = next(
+                    (
+                        i
+                        for i, (_, ep) in enumerate(effective_entries)
+                        if self._op_resolved_action_name(ep) == target_act
+                    ),
+                    None,
+                )
+                if found_idx is None:
+                    raise InvariantError(
+                        f"action {target_act!r} not found in workspace",
+                        code="UNKNOWN_ACTION",
+                    )
+                orig_ridx, matched_ep = effective_entries[found_idx]
+                if isinstance(matched_ep, AddFieldOp):
+                    effective_entries[found_idx] = (
+                        orig_ridx,
+                        matched_ep.model_copy(update={"create_update_action": False}),
+                    )
+                    rem_lbl = f"设置{matched_ep.object_type}的{matched_ep.label_zh}"
+                    rem_ot = matched_ep.object_type
+                else:
+                    effective_entries.pop(found_idx)
+                    rem_lbl = str(getattr(matched_ep, "label_zh", "") or target_act)
+                    rem_ot = str(getattr(matched_ep, "object_type", "") or "")
+                removed_step_results[raw_idx] = {
+                    "op_id": f"OP-{raw_idx + 1:03d}",
+                    "op": "remove_action",
+                    "action_name": target_act,
+                    "object_type": rem_ot,
+                    "removed_label_zh": rem_lbl,
+                    "summary": f"移除冗余业务动作「{rem_lbl}」（{target_act}）",
+                }
+            elif isinstance(parsed, AddObjectTypeOp) and parsed.replace:
+                target_ot = parsed.name.strip()
+                found_idx = next(
+                    (
+                        i
+                        for i, (_, ep) in enumerate(effective_entries)
+                        if isinstance(ep, AddObjectTypeOp) and ep.name.strip() == target_ot
+                    ),
+                    None,
+                )
+                if found_idx is not None:
+                    _, prev_ot_ep = effective_entries[found_idx]
+                    raw_keys = set(ops[raw_idx].keys()) if isinstance(ops[raw_idx], Mapping) else set()
+                    inherit_updates: dict[str, Any] = {}
+                    if not parsed.label_zh.strip() and prev_ot_ep.label_zh.strip():
+                        inherit_updates["label_zh"] = prev_ot_ep.label_zh
+                    for inh_attr in (
+                        "description",
+                        "primary_key",
+                        "extends",
+                        "aggregate_root",
+                        "security_tag_fields",
+                        "fields",
+                        "initial_statuses",
+                        "transitions",
+                    ):
+                        if inh_attr not in raw_keys:
+                            inherit_updates[inh_attr] = copy.deepcopy(getattr(prev_ot_ep, inh_attr))
+                    merged_ot = (
+                        parsed.model_copy(update=inherit_updates) if inherit_updates else parsed
+                    )
+                    effective_entries[found_idx] = (raw_idx, merged_ot)
+                else:
+                    effective_entries.append((raw_idx, parsed))
+            elif (
+                isinstance(parsed, (AddCreateActionOp, AddUpdateActionOp, AddTransitionActionOp))
+                and parsed.replace
+            ):
+                if isinstance(parsed, AddTransitionActionOp) and not parsed.action_name.strip():
+                    p_lbl = parsed.label_zh.strip()
+                    p_from = [str(s).strip() for s in parsed.from_statuses if str(s).strip()]
+                    p_to = parsed.to_status.strip()
+                    cand_matches = [
+                        (i, ep)
+                        for i, (_, ep) in enumerate(effective_entries)
+                        if isinstance(ep, AddTransitionActionOp)
+                        and ep.object_type.strip() == parsed.object_type.strip()
+                    ]
+                    by_lbl = [m for m in cand_matches if p_lbl and m[1].label_zh.strip() == p_lbl]
+                    by_edge = [
+                        m
+                        for m in cand_matches
+                        if [str(s).strip() for s in m[1].from_statuses if str(s).strip()] == p_from
+                        and m[1].to_status.strip() == p_to
+                    ]
+                    chosen = by_lbl[0] if len(by_lbl) == 1 else (by_edge[0] if len(by_edge) == 1 else None)
+                    if chosen is not None:
+                        inh_aname = self._op_resolved_action_name(chosen[1]) or f"transition_{_pascal_to_snake(parsed.object_type)}_{chosen[0] + 1}"
+                        parsed = parsed.model_copy(
+                            update={
+                                "action_name": inh_aname,
+                                **({"label_zh": chosen[1].label_zh} if not p_lbl else {}),
+                            }
+                        )
+                        found_idx: int | None = chosen[0]
+                    else:
+                        found_idx = None
+                elif isinstance(parsed, AddUpdateActionOp) and not parsed.action_name.strip():
+                    p_lbl = parsed.label_zh.strip()
+                    cand_upd = [
+                        (i, ep)
+                        for i, (_, ep) in enumerate(effective_entries)
+                        if isinstance(ep, AddUpdateActionOp)
+                        and ep.object_type.strip() == parsed.object_type.strip()
+                    ]
+                    by_lbl_u = [m for m in cand_upd if p_lbl and m[1].label_zh.strip() == p_lbl]
+                    chosen_u = by_lbl_u[0] if len(by_lbl_u) == 1 else (cand_upd[0] if len(cand_upd) == 1 else None)
+                    if chosen_u is not None:
+                        inh_uname = self._op_resolved_action_name(chosen_u[1])
+                        parsed = parsed.model_copy(
+                            update={
+                                "action_name": inh_uname,
+                                **({"label_zh": chosen_u[1].label_zh} if not p_lbl else {}),
+                            }
+                        )
+                        found_idx = chosen_u[0]
+                    else:
+                        found_idx = None
+                else:
+                    target_act = self._op_resolved_action_name(parsed)
+                    found_idx = next(
+                        (
+                            i
+                            for i, (_, ep) in enumerate(effective_entries)
+                            if target_act and self._op_resolved_action_name(ep) == target_act
+                        ),
+                        None,
+                    )
+                if found_idx is not None:
+                    orig_ridx, matched_ep = effective_entries[found_idx]
+                    if isinstance(matched_ep, AddFieldOp):
+                        effective_entries[found_idx] = (
+                            orig_ridx,
+                            matched_ep.model_copy(update={"create_update_action": False}),
+                        )
+                    else:
+                        effective_entries.pop(found_idx)
+                effective_entries.append((raw_idx, parsed))
+            else:
+                effective_entries.append((raw_idx, parsed))
+
+        if not effective_entries:
             restored = OntologySpec(
                 read_only_source=self.base_spec.read_only_source,
                 extends=(self.base_spec,),
@@ -671,20 +2336,27 @@ class BuilderWorkspace:
             existing_disjoint = tuple(getattr(self.base_spec, "__disjoint_types__", ()) or ())
             if existing_disjoint:
                 setattr(restored, "__disjoint_types__", existing_disjoint)
-            return restored, []
+            if self.mode == "greenfield" and self.include_work_item_primitives:
+                register_work_item_primitives(restored)
+            return restored, [], dict(removed_step_results)
 
         ov = OverlayBuilder(
             self.base_spec,
-            overlay_id="builder_live_overlay",
-            require_x_prefix=True,
+            overlay_id=self.model_id or "builder_live_overlay",
+            require_x_prefix=self.require_x_prefix,
         )
         normalized_ops: list[dict[str, Any]] = []
-        for idx, raw_op in enumerate(ops):
-            parsed = self._validate_raw_op(raw_op)
+        step_by_raw_idx: dict[int, dict[str, Any]] = dict(removed_step_results)
+        for idx, (orig_raw_idx, parsed) in enumerate(effective_entries):
             norm = self._apply_one_to_builder(ov, parsed, idx)
+            if getattr(parsed, "replace", False):
+                norm["replaced"] = True
             normalized_ops.append(norm)
+            step_by_raw_idx[orig_raw_idx] = norm
         candidate = ov.build()
-        return candidate, normalized_ops
+        if self.mode == "greenfield" and self.include_work_item_primitives:
+            register_work_item_primitives(candidate)
+        return candidate, normalized_ops, step_by_raw_idx
 
     @staticmethod
     def prune_dropped_fields(
@@ -707,8 +2379,30 @@ class BuilderWorkspace:
                     cleaned_data = {
                         k: v for k, v in loaded.data.items() if k in new_cls.model_fields
                     }
-                    cleaned_obj = new_cls.model_validate(cleaned_data)
-                    rt.put_object(cleaned_obj)
+                    try:
+                        cleaned_obj = new_cls.model_validate(cleaned_data)
+                        rt.put_object(cleaned_obj)
+                    except ValidationError:
+                        chash = hashlib.sha256(
+                            json.dumps(
+                                cleaned_data,
+                                ensure_ascii=False,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                        ).hexdigest()
+                        with rt._write_gate() as conn:
+                            rt._store.update_object_occ(
+                                conn,
+                                object_type=ot_name,
+                                object_id=loaded.object_id,
+                                expected_version=loaded.version,
+                                title=loaded.title,
+                                properties=cleaned_data,
+                                security_tags=loaded.security_tags,
+                                content_hash=chash,
+                                updated_at=rt._utcnow(),
+                            )
 
     def _activate_candidate(
         self,
@@ -719,8 +2413,17 @@ class BuilderWorkspace:
         if self._static_checker is not None:
             report = self._static_checker(candidate_spec)
             if isinstance(report, Mapping) and str(report.get("verdict") or "") not in ("", "HEALTHY"):
+                issue_msgs: list[str] = []
+                for chk in report.get("checks") or ():
+                    if isinstance(chk, Mapping) and chk.get("status") != "PASS":
+                        for iss in chk.get("issues") or ():
+                            if isinstance(iss, Mapping):
+                                issue_msgs.append(
+                                    f"{iss.get('target')}:{iss.get('code')} ({iss.get('detail')})"
+                                )
+                suffix = f": {'; '.join(issue_msgs[:5])}" if issue_msgs else ""
                 raise InvariantError(
-                    "candidate extension failed deterministic model health check",
+                    f"candidate extension failed deterministic model health check{suffix}",
                     code="BUILDER_STATIC_CHECK_FAILED",
                 )
         prev_spec = self._runtime.spec if self._runtime is not None else self.base_spec
@@ -737,49 +2440,136 @@ class BuilderWorkspace:
     def apply_op(self, raw_op: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             parsed = self._validate_raw_op(raw_op)
-            candidate_raw = [*self._raw_ops, parsed.model_dump(mode="python")]
-            candidate_spec, normalized = self._build_candidate_spec(candidate_raw)
+            dumped = {"op": parsed.op, **parsed.model_dump(mode="python", exclude_unset=True)}
+            candidate_raw = [*self._raw_ops, dumped]
+            candidate_spec, normalized, step_by_raw_idx = self._build_candidate_spec(candidate_raw)
             self._activate_candidate(candidate_spec, normalized, candidate_raw)
-            return copy.deepcopy(normalized[-1])
+            last_idx = len(candidate_raw) - 1
+            return copy.deepcopy(step_by_raw_idx[last_idx])
+
+    def apply_batch(self, raw_ops: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(raw_ops, Sequence) or isinstance(raw_ops, (str, bytes)):
+            raise InvariantError("ops must be a non-empty list of operations", code="INVALID_PARAMETER")
+        if len(raw_ops) == 0 or len(raw_ops) > 200:
+            raise InvariantError(
+                "ops must contain between 1 and 200 operations per batch",
+                code="INVALID_PARAMETER",
+            )
+        with self._lock:
+            parsed_batch = [
+                {"op": p.op, **p.model_dump(mode="python", exclude_unset=True)}
+                for p in (self._validate_raw_op(item) for item in raw_ops)
+            ]
+            start_idx = len(self._raw_ops)
+            candidate_raw = [*self._raw_ops, *parsed_batch]
+            candidate_spec, normalized, step_by_raw_idx = self._build_candidate_spec(candidate_raw)
+            self._activate_candidate(candidate_spec, normalized, candidate_raw)
+            return [
+                copy.deepcopy(
+                    step_by_raw_idx.get(
+                        r_i,
+                        {
+                            "op": candidate_raw[r_i].get("op", ""),
+                            "summary": f"已合并步骤 {candidate_raw[r_i].get('op', '')}",
+                        },
+                    )
+                )
+                for r_i in range(start_idx, len(candidate_raw))
+            ]
 
     def undo(self) -> dict[str, Any] | None:
         with self._lock:
-            if not self._ops:
+            if not self._raw_ops:
                 return None
-            removed = copy.deepcopy(self._ops[-1])
+            removed = (
+                copy.deepcopy(self._ops[-1])
+                if self._ops and len(self._ops) == len(self._raw_ops)
+                else copy.deepcopy(self._raw_ops[-1])
+            )
             candidate_raw = list(self._raw_ops[:-1])
-            candidate_spec, normalized = self._build_candidate_spec(candidate_raw)
+            candidate_spec, normalized, _ = self._build_candidate_spec(candidate_raw)
             self._activate_candidate(candidate_spec, normalized, candidate_raw)
             return removed
 
     def reset(self) -> list[dict[str, Any]]:
         with self._lock:
             removed = self.list_ops()
-            candidate_spec, normalized = self._build_candidate_spec([])
+            candidate_spec, normalized, _ = self._build_candidate_spec([])
             self._activate_candidate(candidate_spec, normalized, [])
             return removed
 
     def export_python_code(self) -> str:
         with self._lock:
             ops_snapshot = self.list_ops()
+            is_greenfield = self.mode == "greenfield"
+            req_x = self.require_x_prefix
+            inc_wi = self.include_work_item_primitives
+            mid = self.model_id or "greenfield_model"
+            title = _safe_comment(self.title_zh or mid)
+            base_roles = [
+                (r, rd.description)
+                for r, rd in self.base_spec.roles.items()
+            ]
 
-        lines: list[str] = [
-            '"""Deterministic OpenOntology Overlay Extension (generated cleanly by Builder)."""',
-            "",
-            "from typing import Any",
-            "",
-            "from pydantic import BaseModel",
-            "",
-            "from open_ontology import InvariantError, ObjectProperty, ObjectType, OntologySpec",
-            "from open_ontology.overlay import OverlayBuilder",
-            "",
-            "",
-            "def apply_builder_overlay(base_spec: OntologySpec) -> OntologySpec:",
-            '    """Apply monotonically validated workspace extensions to a frozen base spec."""',
-            '    ov = OverlayBuilder(base_spec, overlay_id="builder_live_overlay", require_x_prefix=True)',
-        ]
+        if is_greenfield:
+            lines: list[str] = [
+                f'"""Standalone OpenOntology Model: {title} (generated cleanly by Builder)."""',
+                "",
+                "from typing import Any",
+                "",
+                "from pydantic import BaseModel",
+                "",
+                "from open_ontology import InvariantError, ObjectProperty, ObjectType, OntologySpec",
+            ]
+            if inc_wi:
+                lines.append("from open_ontology.inbox import register_work_item_primitives")
+            lines.extend(
+                [
+                    "from open_ontology.overlay import OverlayBuilder",
+                    "",
+                    "",
+                    f"def build_{mid}_ontology() -> OntologySpec:",
+                    f'    """Build standalone domain ontology {title!r}."""',
+                    "    base_spec = OntologySpec()",
+                ]
+            )
+            if base_roles:
+                for rname, rdesc in base_roles:
+                    lines.append(f"    base_spec.role({rname!r}, {rdesc!r})")
+                lines.append(
+                    f"    base_spec.update_display({{'roles': {{{', '.join(f'{r!r}: {(d or r)!r}' for r, d in base_roles)}}}}})"
+                )
+            else:
+                lines.append("    base_spec.role('admin', '系统管理员')")
+                lines.append("    base_spec.update_display({'roles': {'admin': '系统管理员'}})")
+            lines.append(
+                f"    ov = OverlayBuilder(base_spec, overlay_id={mid!r}, require_x_prefix={req_x!r})"
+            )
+        else:
+            lines = [
+                '"""Deterministic OpenOntology Overlay Extension (generated cleanly by Builder)."""',
+                "",
+                "from typing import Any",
+                "",
+                "from pydantic import BaseModel",
+                "",
+                "from open_ontology import InvariantError, ObjectProperty, ObjectType, OntologySpec",
+                "from open_ontology.overlay import OverlayBuilder",
+                "",
+                "",
+                "def apply_builder_overlay(base_spec: OntologySpec) -> OntologySpec:",
+                '    """Apply monotonically validated workspace extensions to a frozen base spec."""',
+                f"    ov = OverlayBuilder(base_spec, overlay_id='builder_live_overlay', require_x_prefix={req_x!r})",
+            ]
         if not ops_snapshot:
-            lines.append("    return ov.build()")
+            if is_greenfield and inc_wi:
+                lines.append("    built = ov.build()")
+                lines.append("    register_work_item_primitives(built)")
+                lines.append("    return built")
+            else:
+                lines.append("    return ov.build()")
+            if is_greenfield:
+                lines.extend(["", "", f"spec = build_{mid}_ontology()"])
             code = "\n".join(lines) + "\n"
             ast.parse(code)
             return code
@@ -867,6 +2657,13 @@ class BuilderWorkspace:
                 lines.append(f"    class {ot_name}({base_expr}):")
                 lines.append(f"        __primary_key__ = {pk_name!r}")
                 lines.append("        __owned__ = True")
+                if op.get("aggregate_root"):
+                    lines.append("        __aggregate_root__ = True")
+                nn_flds = tuple(fld["name"] for fld in (op.get("fields") or ()) if fld.get("non_negative"))
+                if nn_flds:
+                    lines.append(f"        __non_negative_fields__ = {nn_flds!r}")
+                if op.get("security_tag_fields"):
+                    lines.append(f"        __security_tag_fields__ = {tuple(op['security_tag_fields'])!r}")
                 if op.get("initial_statuses"):
                     lines.append(f"        __initial_statuses__ = {tuple(op['initial_statuses'])!r}")
                 if op.get("transitions") is not None:
@@ -879,10 +2676,17 @@ class BuilderWorkspace:
                     lines.append(f"        {fld['name']}: {fld['field_type']} = {fld['default']!r}")
                 lines.append(f"    ov.add_object_type({ot_name})")
                 fdisp = {fld["name"]: fld["label_zh"] for fld in op.get("fields") or ()}
+                pk_lbl = f"{op['label_zh']}编号"
+                fdisp.setdefault(f"{ot_name}.{pk_name}", pk_lbl)
+                fov = {
+                    f"{ot_name}.{pk_name}": pk_lbl,
+                    **{f"{ot_name}.{fld['name']}": fld["label_zh"] for fld in op.get("fields") or ()},
+                }
                 lines.append(
                     "    ov.update_display({"
                     f"'objects': {{{ot_name!r}: {op['label_zh']!r}}}, "
-                    f"'fields': {fdisp!r}"
+                    f"'fields': {fdisp!r}, "
+                    f"'field_overrides': {fov!r}"
                     "})"
                 )
             elif kind == "add_link":
@@ -902,7 +2706,7 @@ class BuilderWorkspace:
                 )
                 lines.append(
                     "    ov.update_display({"
-                    f"'fields': {{{f'{ot_name}.{fname}'!r}: {label_zh!r}, {fname!r}: {label_zh!r}}}, "
+                    f"'fields': {{{f'{ot_name}.{fname}'!r}: {label_zh!r}}}, "
                     f"'field_overrides': {{{f'{ot_name}.{fname}'!r}: {label_zh!r}}}, "
                     f"'object_properties': {{{f'{ot_name}.{fname}'!r}: {label_zh!r}}}"
                     "})"
@@ -911,13 +2715,14 @@ class BuilderWorkspace:
                 r_kind = str(op.get("kind") or "internal")
                 r_accepts = bool(op.get("accepts_external", False))
                 r_targets = tuple(op.get("allowed_target_roles") or ())
-                if r_kind == "internal" and not r_accepts and not r_targets:
+                r_delegates = tuple(op.get("allowed_delegate_roles") or ())
+                if r_kind == "internal" and not r_accepts and not r_targets and not r_delegates:
                     lines.append(f"    ov.add_role({op['name']!r}, {op['description']!r})")
                 else:
                     lines.append(
                         f"    ov.add_role({op['name']!r}, {op['description']!r}, "
                         f"kind={r_kind!r}, accepts_external={r_accepts!r}, "
-                        f"allowed_target_roles={r_targets!r})"
+                        f"allowed_target_roles={r_targets!r}, allowed_delegate_roles={r_delegates!r})"
                     )
                 lines.append(f"    ov.update_display({{'roles': {{{op['name']!r}: {op['label_zh']!r}}}}})")
             elif kind == "set_field_masking":
@@ -934,9 +2739,270 @@ class BuilderWorkspace:
                 if cat == "fields" and "." in k:
                     patch["field_overrides"] = {k: lbl}
                 lines.append(f"    ov.update_display({patch!r})")
+            elif kind == "add_create_action":
+                ot_name = op["object_type"]
+                pk_name = op["primary_key"]
+                act_name = op["action_name"]
+                act_label = op["label_zh"]
+                le_list = list(op.get("linked_effects") or ())
+                touched_ots = tuple(
+                    dict.fromkeys([ot_name, *(le["target_object_type"] for le in le_list)])
+                )
+                id_prefix = _derive_genesis_prefix(ot_name)
+                param_cls_name = f"_Create{idx}Params"
+                fn_name = f"_create_handler_{idx}"
+                lines.append(f"    class {param_cls_name}(BaseModel):")
+                lines.append(f"        {pk_name}: str = ''")
+                for pf in op.get("param_fields") or ():
+                    if pf["default"] is None:
+                        lines.append(f"        {pf['name']}: {pf['py_type']}")
+                    else:
+                        lines.append(f"        {pf['name']}: {pf['py_type']} = {pf['default']!r}")
+                lines.append("")
+                lines.append("    @ov.add_edit_function(")
+                lines.append(f"        {act_name!r},")
+                lines.append(f"        params={param_cls_name},")
+                lines.append(f"        description={act_label!r},")
+                lines.append(f"        touched_object_types={touched_ots!r},")
+                lines.append("    )")
+                lines.append(f"    def {fn_name}(ctx: Any, params: {param_cls_name}) -> None:")
+                lines.append(f"        cls = ctx.spec.get_object_type({ot_name!r})")
+                lines.append(f"        pk_val = str(getattr(params, {pk_name!r}, '') or '').strip()")
+                lines.append("        if pk_val:")
+                lines.append(f"            if ctx.get(cls, pk_val) is not None or ctx.loader.load_object({ot_name!r}, pk_val) is not None:")
+                lines.append(f"                raise InvariantError(f'{ot_name}:{{pk_val}} already exists', code='DUPLICATE_OBJECT_ID')")
+                lines.append("        else:")
+                lines.append(f"            _loaded_rows = ctx.loader.load_all({ot_name!r})")
+                lines.append("            _existing_ids = {str(r.object_id) for r in _loaded_rows}")
+                lines.append("            _seq = len(_loaded_rows) + 1")
+                lines.append("            for _eid in _existing_ids:")
+                lines.append(f"                if _eid.startswith({f'{id_prefix}-'!r}) and _eid[{len(id_prefix) + 1}:].isdigit():")
+                lines.append(f"                    _seq = max(_seq, int(_eid[{len(id_prefix) + 1}:]) + 1)")
+                lines.append("            while True:")
+                lines.append(f"                _cand = f'{id_prefix}-{{_seq:04d}}'")
+                lines.append(f"                if _cand not in _existing_ids and ctx.get(cls, _cand) is None and ctx.loader.load_object({ot_name!r}, _cand) is None:")
+                lines.append("                    pk_val = _cand")
+                lines.append("                    break")
+                lines.append("                _seq += 1")
+                lines.append(f"        row_kwargs: dict[str, Any] = {{{pk_name!r}: pk_val}}")
+                ml_set = set(op.get("multi_link_fields") or ())
+                nn_set = set(op.get("non_negative_fields") or ())
+                for pf in op.get("param_fields") or ():
+                    fn = pf["name"]
+                    lines.append(f"        val_{fn} = getattr(params, {fn!r})")
+                    if fn in ml_set:
+                        lines.append(f"        if isinstance(val_{fn}, list):")
+                        lines.append(f"            val_{fn} = tuple(str(x) for x in val_{fn} if str(x))")
+                    if fn in nn_set:
+                        lines.append(f"        if isinstance(val_{fn}, (int, float)) and not isinstance(val_{fn}, bool) and val_{fn} < 0:")
+                        lines.append(f"            raise InvariantError({f'{ot_name}.{fn} cannot be negative'!r}, code='NON_NEGATIVE_VIOLATION')")
+                    lines.append(f"        row_kwargs[{fn!r}] = val_{fn}")
+                if op.get("status_field") and op.get("initial_status") is not None:
+                    lines.append(f"        row_kwargs[{op['status_field']!r}] = {op['initial_status']!r}")
+                lines.append("        created_obj = ctx.create(cls(**row_kwargs))")
+                _emit_linked_effects_py_lines(lines, "created_obj", le_list)
+                lines.append("")
+                lines.append("    ov.add_action(")
+                lines.append(f"        {act_name!r},")
+                lines.append(f"        edit_function={act_name!r},")
+                lines.append(f"        allowed_roles={tuple(op.get('allowed_roles') or ())!r},")
+                lines.append("        affects_source=False,")
+                lines.append(f"        description={act_label!r},")
+                lines.append(f"        touched_object_types={touched_ots!r},")
+                lines.append("    )")
+                lines.append(
+                    f"    ov.update_display({{'actions': {{{act_name!r}: {act_label!r}}}, 'edit_functions': {{{act_name!r}: {act_label!r}}}}})"
+                )
+            elif kind == "add_transition_action":
+                ot_name = op["object_type"]
+                pk_name = op["primary_key"]
+                sf = op["status_field"]
+                act_name = op["action_name"]
+                act_label = op["label_zh"]
+                from_sts = tuple(op["from_statuses"])
+                to_st = op["to_status"]
+                le_list = list(op.get("linked_effects") or ())
+                touched_ots = tuple(
+                    dict.fromkeys([ot_name, *(le["target_object_type"] for le in le_list)])
+                )
+                param_cls_name = f"_Trans{idx}Params"
+                fn_name = f"_trans_handler_{idx}"
+                lines.append(f"    class {param_cls_name}(BaseModel):")
+                lines.append(f"        {pk_name}: str")
+                for wf in op.get("write_fields") or ():
+                    lines.append(f"        {wf['name']}: {wf['py_type']}")
+                lines.append("")
+                lines.append("    @ov.add_edit_function(")
+                lines.append(f"        {act_name!r},")
+                lines.append(f"        params={param_cls_name},")
+                lines.append(f"        description={act_label!r},")
+                lines.append(f"        touched_object_types={touched_ots!r},")
+                lines.append("    )")
+                lines.append(f"    def {fn_name}(ctx: Any, params: {param_cls_name}) -> None:")
+                lines.append(f"        cls = ctx.spec.get_object_type({ot_name!r})")
+                lines.append(f"        obj = ctx.require(cls, getattr(params, {pk_name!r}))")
+                from_txt = "/".join(from_sts)
+                lines.append(f"        cur_st = str(getattr(obj, {sf!r}, '') or '')")
+                lines.append(f"        if cur_st not in {from_sts!r}:")
+                lines.append(
+                    f"            raise InvariantError(f'当前处于「{{cur_st}}」状态，无法执行「{act_label}」（仅允许在 {from_txt} 状态下执行）', code='INVALID_STATUS_TRANSITION')"
+                )
+                lines.append(f"        updates: dict[str, Any] = {{{sf!r}: {to_st!r}}}")
+                ml_set = set(op.get("multi_link_fields") or ())
+                nn_set = set(op.get("non_negative_fields") or ())
+                for wf in op.get("write_fields") or ():
+                    wfn = wf["name"]
+                    lines.append(f"        w_{wfn} = getattr(params, {wfn!r})")
+                    if wfn in ml_set:
+                        lines.append(f"        if isinstance(w_{wfn}, list):")
+                        lines.append(f"            w_{wfn} = tuple(str(x) for x in w_{wfn} if str(x))")
+                    if wfn in nn_set:
+                        lines.append(f"        if isinstance(w_{wfn}, (int, float)) and not isinstance(w_{wfn}, bool) and w_{wfn} < 0:")
+                        lines.append(f"            raise InvariantError({f'{ot_name}.{wfn} cannot be negative'!r}, code='NON_NEGATIVE_VIOLATION')")
+                    lines.append(f"        updates[{wfn!r}] = w_{wfn}")
+                for gd in op.get("guards") or ():
+                    gk = gd["kind"]
+                    if gk == "field_non_empty":
+                        gf = gd["field"]
+                        lines.append(f"        gv = updates[{gf!r}] if {gf!r} in updates else getattr(obj, {gf!r}, None)")
+                        lines.append("        if not (gv is not None and (str(gv).strip() != '' if isinstance(gv, str) else bool(gv))):")
+                        lines.append(f"            raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                    elif gk == "linked_status":
+                        lf = gd["link_field"]
+                        tot = gd["target_object_type"]
+                        tsf = gd["target_status_field"]
+                        rst = tuple(gd["required_statuses"])
+                        lines.append(f"        raw_ref = updates[{lf!r}] if {lf!r} in updates else getattr(obj, {lf!r}, None)")
+                        lines.append("        ref_ids = [str(x).strip() for x in raw_ref if str(x).strip()] if isinstance(raw_ref, (list, tuple)) else ([str(raw_ref).strip()] if str(raw_ref or '').strip() else [])")
+                        lines.append("        if not ref_ids:")
+                        lines.append(f"            raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                        lines.append(f"        tgt_cls = ctx.spec.get_object_type({tot!r})")
+                        lines.append("        for tid in ref_ids:")
+                        lines.append("            tgt_obj = ctx.get(tgt_cls, tid)")
+                        lines.append(f"            if tgt_obj is None or str(getattr(tgt_obj, {tsf!r}, '') or '') not in {rst!r}:")
+                        lines.append(f"                raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                    elif gk == "field_threshold":
+                        gf = gd["field"]
+                        sym = _THRESHOLD_PY_SYMBOL[gd["op"]]
+                        byp = tuple(gd["bypass_roles"])
+                        lines.append(f"        if ctx.actor.role not in {byp!r}:")
+                        lines.append(f"            num_v = float(updates[{gf!r}] if {gf!r} in updates else getattr(obj, {gf!r}, 0))")
+                        lines.append(f"            if not (num_v {sym} {float(gd['value'])!r}):")
+                        lines.append(f"                raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                lines.append("        updated_obj = ctx.modify(obj, **updates)")
+                _emit_linked_effects_py_lines(lines, "updated_obj", le_list)
+                lines.append("")
+                lines.append("    ov.add_action(")
+                lines.append(f"        {act_name!r},")
+                lines.append(f"        edit_function={act_name!r},")
+                lines.append(f"        allowed_roles={tuple(op.get('allowed_roles') or ())!r},")
+                lines.append("        affects_source=False,")
+                lines.append(f"        description={act_label!r},")
+                lines.append(f"        touched_object_types={touched_ots!r},")
+                lines.append("    )")
+                lines.append(
+                    f"    ov.update_display({{'actions': {{{act_name!r}: {act_label!r}}}, 'edit_functions': {{{act_name!r}: {act_label!r}}}}})"
+                )
+            elif kind == "add_update_action":
+                ot_name = op["object_type"]
+                pk_name = op["primary_key"]
+                sf = op.get("status_field")
+                act_name = op["action_name"]
+                act_label = op["label_zh"]
+                allowed_sts = tuple(op.get("allowed_statuses") or ())
+                le_list = list(op.get("linked_effects") or ())
+                touched_ots = tuple(
+                    dict.fromkeys([ot_name, *(le["target_object_type"] for le in le_list)])
+                )
+                param_cls_name = f"_Update{idx}Params"
+                fn_name = f"_update_handler_{idx}"
+                lines.append(f"    class {param_cls_name}(BaseModel):")
+                lines.append(f"        {pk_name}: str")
+                for wf in op.get("write_fields") or ():
+                    lines.append(f"        {wf['name']}: {wf['py_type']}")
+                lines.append("")
+                lines.append("    @ov.add_edit_function(")
+                lines.append(f"        {act_name!r},")
+                lines.append(f"        params={param_cls_name},")
+                lines.append(f"        description={act_label!r},")
+                lines.append(f"        touched_object_types={touched_ots!r},")
+                lines.append("    )")
+                lines.append(f"    def {fn_name}(ctx: Any, params: {param_cls_name}) -> None:")
+                lines.append(f"        cls = ctx.spec.get_object_type({ot_name!r})")
+                lines.append(f"        obj = ctx.require(cls, getattr(params, {pk_name!r}))")
+                if allowed_sts and sf:
+                    allowed_txt = "/".join(allowed_sts)
+                    lines.append(f"        cur_st = str(getattr(obj, {sf!r}, '') or '')")
+                    lines.append(f"        if cur_st not in {allowed_sts!r}:")
+                    lines.append(
+                        f"            raise InvariantError(f'当前处于「{{cur_st}}」状态，无法执行「{act_label}」（仅限状态：{allowed_txt}）', code='INVALID_STATUS_TRANSITION')"
+                    )
+                lines.append("        updates: dict[str, Any] = {}")
+                ml_set = set(op.get("multi_link_fields") or ())
+                nn_set = set(op.get("non_negative_fields") or ())
+                for wf in op.get("write_fields") or ():
+                    wfn = wf["name"]
+                    lines.append(f"        w_{wfn} = getattr(params, {wfn!r})")
+                    if wfn in ml_set:
+                        lines.append(f"        if isinstance(w_{wfn}, list):")
+                        lines.append(f"            w_{wfn} = tuple(str(x) for x in w_{wfn} if str(x))")
+                    if wfn in nn_set:
+                        lines.append(f"        if isinstance(w_{wfn}, (int, float)) and not isinstance(w_{wfn}, bool) and w_{wfn} < 0:")
+                        lines.append(f"            raise InvariantError({f'{ot_name}.{wfn} cannot be negative'!r}, code='NON_NEGATIVE_VIOLATION')")
+                    lines.append(f"        updates[{wfn!r}] = w_{wfn}")
+                for gd in op.get("guards") or ():
+                    gk = gd["kind"]
+                    if gk == "field_non_empty":
+                        gf = gd["field"]
+                        lines.append(f"        gv = updates[{gf!r}] if {gf!r} in updates else getattr(obj, {gf!r}, None)")
+                        lines.append("        if not (gv is not None and (str(gv).strip() != '' if isinstance(gv, str) else bool(gv))):")
+                        lines.append(f"            raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                    elif gk == "linked_status":
+                        lf = gd["link_field"]
+                        tot = gd["target_object_type"]
+                        tsf = gd["target_status_field"]
+                        rst = tuple(gd["required_statuses"])
+                        lines.append(f"        raw_ref = updates[{lf!r}] if {lf!r} in updates else getattr(obj, {lf!r}, None)")
+                        lines.append("        ref_ids = [str(x).strip() for x in raw_ref if str(x).strip()] if isinstance(raw_ref, (list, tuple)) else ([str(raw_ref).strip()] if str(raw_ref or '').strip() else [])")
+                        lines.append("        if not ref_ids:")
+                        lines.append(f"            raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                        lines.append(f"        tgt_cls = ctx.spec.get_object_type({tot!r})")
+                        lines.append("        for tid in ref_ids:")
+                        lines.append("            tgt_obj = ctx.get(tgt_cls, tid)")
+                        lines.append(f"            if tgt_obj is None or str(getattr(tgt_obj, {tsf!r}, '') or '') not in {rst!r}:")
+                        lines.append(f"                raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                    elif gk == "field_threshold":
+                        gf = gd["field"]
+                        sym = _THRESHOLD_PY_SYMBOL[gd["op"]]
+                        byp = tuple(gd["bypass_roles"])
+                        lines.append(f"        if ctx.actor.role not in {byp!r}:")
+                        lines.append(f"            num_v = float(updates[{gf!r}] if {gf!r} in updates else getattr(obj, {gf!r}, 0))")
+                        lines.append(f"            if not (num_v {sym} {float(gd['value'])!r}):")
+                        lines.append(f"                raise InvariantError({gd['message']!r}, code={gd['error_code']!r})")
+                lines.append("        updated_obj = ctx.modify(obj, **updates)")
+                _emit_linked_effects_py_lines(lines, "updated_obj", le_list)
+                lines.append("")
+                lines.append("    ov.add_action(")
+                lines.append(f"        {act_name!r},")
+                lines.append(f"        edit_function={act_name!r},")
+                lines.append(f"        allowed_roles={tuple(op.get('allowed_roles') or ())!r},")
+                lines.append("        affects_source=False,")
+                lines.append(f"        description={act_label!r},")
+                lines.append(f"        touched_object_types={touched_ots!r},")
+                lines.append("    )")
+                lines.append(
+                    f"    ov.update_display({{'actions': {{{act_name!r}: {act_label!r}}}, 'edit_functions': {{{act_name!r}: {act_label!r}}}}})"
+                )
 
         lines.append("")
-        lines.append("    return ov.build()")
+        if is_greenfield and inc_wi:
+            lines.append("    built = ov.build()")
+            lines.append("    register_work_item_primitives(built)")
+            lines.append("    return built")
+        else:
+            lines.append("    return ov.build()")
+        if is_greenfield:
+            lines.extend(["", "", f"spec = build_{mid}_ontology()"])
         code = "\n".join(lines) + "\n"
         ast.parse(code)
         return code
