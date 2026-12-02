@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import copy
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import html
+import inspect
 import json
 import math
 import os
@@ -39,7 +41,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import ValidationError
 
+from .actor_adapters import ActorAdapterRegistry, describe_role_workbench, redact_text_for_caller
 from .blueprint import export_spec_blueprint
+from .counter_protocol import CounterNegotiationProtocol, PeerMasterData
+from .inbox import RoleInbox, discover_work_item_types
 from .builder_workspace import (
     BUILDER_LIVE_EDIT_DISABLED,
     AddCreateActionOp,
@@ -49,10 +54,16 @@ from .builder_workspace import (
     AddRoleOp,
     AddTransitionActionOp,
     AddUpdateActionOp,
+    BuilderWorkspace,
     LinkedEffectDecl,
     RemoveActionOp,
+    RemoveFieldOp,
+    RemoveLinkOp,
+    RemoveObjectTypeOp,
+    RemoveRoleOp,
     SetDisplayLabelOp,
     SetFieldMaskingOp,
+    SetRoleSopOp,
     _coerce_primitive_default,
 )
 from .console_server import (
@@ -126,6 +137,7 @@ _BUSINESS_HINT_MAP: dict[str, str] = {
     "EXPORT_PATH_FORBIDDEN": "导出路径超出当前工作区允许范围，请输出至工作区产物目录内。",
     "EXPORT_AST_INVALID": "导出的扩展代码未通过语法校验，已拦截写入以保护交付产物，请核对当前建模扩展定义。",
     "UNKNOWN_TOOL": "请求的工具名称不存在，请检查可用工具清单。",
+    "GUARD_THRESHOLD_INVERTED": "门禁门槛运算符方向写反了：field_threshold 的 op 表示「允许直接放行的条件」（例如『超过 300 元须店长审批』应填 op='le'、value=300、bypass_roles=['store_manager']，表示 ≤300 直接放行、>300 须店长审批），请翻转 op 后重试。",
     "NOT_IMPLEMENTED": "该建模能力尚未在此版本切片中启用。",
 }
 
@@ -139,16 +151,25 @@ _APPLY_OP_ITEM_SCHEMA: dict[str, Any] = {
                 "add_object_type",
                 "add_link",
                 "add_role",
+                "set_role_sop",
+                "add_view",
                 "set_field_masking",
                 "set_display_label",
                 "add_create_action",
                 "add_update_action",
                 "add_transition_action",
                 "remove_action",
+                "remove_object_type",
+                "remove_role",
+                "remove_field",
+                "remove_link",
             ],
         },
         "object_type": {"type": "string"},
         "field_name": {"type": "string"},
+        "field": {"type": "string"},
+        "role": {"type": "string"},
+        "cascade": {"type": "boolean", "default": True},
         "label_zh": {"type": "string"},
         "field_type": {"type": "string", "enum": ["str", "int", "float", "bool"]},
         "default": {
@@ -192,22 +213,40 @@ _APPLY_OP_ITEM_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
-        "initial_statuses": {"type": "array", "items": {"type": "string"}},
+        "initial_statuses": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "起始状态列表；请直接使用清晰的中文业务状态名（如 待受理、待报价），严禁使用英文蛇形状态码。",
+        },
         "transitions": {
             "type": "object",
             "additionalProperties": {"type": "array", "items": {"type": "string"}},
+            "description": "各状态可达后继状态映射；键和值均请直接使用清晰的中文业务状态名（如 待报价 -> 报价中 -> 已确认 -> 已完成），严禁中英混用。",
         },
         "target_object_type": {"type": "string"},
         "multiple": {"type": "boolean"},
+        "is_security_tag": {
+            "type": "boolean",
+            "description": "设为 true 可将该关联外键字段直接作为行级安全隔离标记（如按主诊医生/分店隔离行数据）。",
+        },
         "description": {"type": "string"},
         "kind": {"type": "string", "enum": ["internal", "external"]},
         "accepts_external": {"type": "boolean"},
         "allowed_target_roles": {"type": "array", "items": {"type": "string"}},
         "allowed_delegate_roles": {"type": "array", "items": {"type": "string"}},
+        "disclosure_view": {"type": "string"},
+        "role": {"type": "string"},
+        "sop": {"type": "string"},
+        "object_types": {"type": "array", "items": {"type": "string"}},
+        "actions": {"type": "array", "items": {"type": "string"}},
+        "roles": {"type": "array", "items": {"type": "string"}},
+        "include_reachable_objects": {"type": "boolean"},
         "allowed_roles": {"type": "array", "items": {"type": "string"}},
+        "allow_external_origin": {"type": "boolean"},
+        "allowed_external_roles": {"type": "array", "items": {"type": "string"}},
         "category": {
             "type": "string",
-            "enum": ["objects", "fields", "actions", "roles"],
+            "enum": ["objects", "fields", "actions", "roles", "statuses"],
         },
         "key": {"type": "string"},
         "action_name": {"type": "string"},
@@ -229,6 +268,11 @@ _APPLY_OP_ITEM_SCHEMA: dict[str, Any] = {
                     "op": {
                         "type": "string",
                         "enum": ["le", "lt", "ge", "gt", "eq", "ne"],
+                        "description": (
+                            "PASSING (allowed) comparison condition — NOT the violation/trigger condition! "
+                            "For 'discount > 300 requires manager approval', normal staff are allowed when discount <= 300, "
+                            "so you MUST set op='le', value=300, bypass_roles=['store_manager'] (NEVER op='gt')."
+                        ),
                     },
                     "value": {"type": "number"},
                     "bypass_roles": {"type": "array", "items": {"type": "string"}},
@@ -539,26 +583,58 @@ _BUILDER_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "builder_manage_actors",
         "description": (
-            "Manage M0 demo actor personas (list, add, remove) for multi-role verification, "
-            "row-level security (clearance_tags like 'workshop:east' or '*'), and separation-of-duties runs. "
-            "When adding multiple actors, pass them in a single call via the 'actors' array."
+            "Manage M0 actor staffing & FDE actor adapter mounting (list, add, remove, mount, "
+            "unmount, pause, resume, process_inbox, chat) across both human employees and "
+            "digital employee actors bound via ActorAdapter SPI."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "op": {
                     "type": "string",
-                    "enum": ["list", "add", "remove"],
+                    "enum": [
+                        "list",
+                        "add",
+                        "remove",
+                        "mount",
+                        "unmount",
+                        "pause",
+                        "resume",
+                        "process_inbox",
+                        "chat",
+                    ],
                 },
                 "actor_id": {"type": "string"},
                 "display_name": {"type": "string"},
                 "role": {"type": "string"},
                 "title": {"type": "string"},
                 "unit_name": {"type": "string"},
+                "actor_kind": {
+                    "type": "string",
+                    "enum": ["human", "agent", "service"],
+                    "default": "human",
+                },
                 "clearance_tags": {
                     "type": "array",
                     "items": {"type": "string"},
                 },
+                "adapter_kind": {"type": "string"},
+                "autonomy_mode": {
+                    "type": "string",
+                    "enum": ["AUTO", "COPILOT"],
+                },
+                "auto_inbox": {"type": "boolean"},
+                "allowed_capabilities": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "adapter_options": {"type": "object"},
+                "message": {"type": "string"},
+                "seed_item_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "instance_id": {"type": "string"},
                 "actors": {
                     "type": "array",
                     "description": "Batch list of actors to add in one call when op='add'.",
@@ -570,6 +646,10 @@ _BUILDER_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                             "role": {"type": "string"},
                             "title": {"type": "string"},
                             "unit_name": {"type": "string"},
+                            "actor_kind": {
+                                "type": "string",
+                                "enum": ["human", "agent", "service"],
+                            },
                             "clearance_tags": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -758,20 +838,84 @@ _BUILDER_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "builder_custom_logic",
+        "description": (
+            "Read, write, or clear the active model directory's sandboxed Python custom logic overlay "
+            "(`ontologies/<model_id>/custom_logic.py`, strictly jailed inside the active model directory). "
+            "Use this to write Turing-complete Python `edit_function`s (`@ov.add_edit_function` + `ov.add_action`), "
+            "cross-entity invariants (`@ov.invariant`), transition invariants (`@ov.transition_invariant`), or "
+            "complex preconditions (`ov.add_precondition`) that exceed declarative guards/linked_effects "
+            "(e.g. FIFO lot deduction, tiered billing, BOM explosion, cross-entity site/workload checks). "
+            "Supports optional `smoke_checks` run on an ephemeral `:memory:` fork with automatic rollback on failure."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["read", "write", "clear"],
+                    "default": "read",
+                },
+                "code": {
+                    "type": "string",
+                    "description": (
+                        "Python source for `custom_logic.py` defining `def register_custom_logic(ov: OverlayBuilder) -> None:`. "
+                        "Required when op='write'. Allowed imports: math, decimal, datetime, collections, itertools, "
+                        "functools, re, typing, pydantic, open_ontology.spec, open_ontology.overlay."
+                    ),
+                },
+                "smoke_checks": {
+                    "type": "array",
+                    "description": (
+                        "Optional stateful smoke test cases executed sequentially on an ephemeral fork of the active "
+                        "instance DB (zero mutation to main.db). Rolls back custom_logic.py if any expectation fails."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "actor_id": {
+                                "type": "string",
+                                "description": "Actor ID to run this check as (from builder_manage_actors).",
+                            },
+                            "action_name": {"type": "string"},
+                            "params": {"type": "object"},
+                            "expect_accepted": {"type": "boolean", "default": True},
+                            "expect_error_code": {"type": "string"},
+                        },
+                        "required": ["action_name", "params"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["op"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "builder_present_view",
         "description": (
-            "Project a live diagram or read-only Object View (e.g. restaurant menu, contract dossier, medical chart) "
-            "from the current persistent OntologyRuntime directly into the chat stream. "
-            "Supports domain_graph, state_flow, object_view (3 scopes: object_id for pure single-instance dossier, "
-            "query/filters for filtered read-only list, or neither for catalog/menu view; honors RLS & masking), "
-            "actions, and roles."
+            "Project one of three strictly orthogonal inline business cards into the chat stream: "
+            "(1) 「业务蓝图」 (M1 schema, workflow, roles & logic card: view_kind='domain_graph' for Object Relationship Graph, "
+            "'state_flow' for State Flow Graph, 'roles' for Roles & Permissions Topology, or 'actions' for Actions/Functions/Automations/Invariants, ledger-agnostic and read-only); "
+            "(2) 「接待柜台」 (external-role-only two-stage negotiation & public master-data exchange card: view_kind='reception_counter', "
+            "defaults to scratch ledger so external trial runs never pollute main ledger, supports DisclosurePacket selection, CounterProposal confirmation, and fullscreen split-screen drill); "
+            "(3) 「业务台账」 (internal-staff-only M0 live ledger, actors & permission-lens card: view_kind='object_view' with 3 scopes — "
+            "object_id for one pure record dossier, query/filters for a filtered read-only list, or neither for the full catalog/menu + Actors directory; "
+            "honors RLS & column masking and includes ledger/actor switchers)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "view_kind": {
                     "type": "string",
-                    "enum": ["domain_graph", "state_flow", "object_view", "actions", "roles"],
+                    "enum": [
+                        "domain_graph",
+                        "state_flow",
+                        "object_view",
+                        "reception_counter",
+                        "actions",
+                        "roles",
+                    ],
                     "default": "domain_graph",
                 },
                 "object_type": {
@@ -784,7 +928,19 @@ _BUILDER_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 "actor_id": {
                     "type": "string",
-                    "description": "Optional demo actor_id whose RLS & column-masking lens should be used for object_view.",
+                    "description": "Optional internal demo actor_id whose RLS & column-masking lens should be used for object_view.",
+                },
+                "external_role": {
+                    "type": "string",
+                    "description": "Optional external role name when view_kind='reception_counter'.",
+                },
+                "counter_role": {
+                    "type": "string",
+                    "description": "Optional accepts_external internal window role when view_kind='reception_counter'.",
+                },
+                "instance_id": {
+                    "type": "string",
+                    "description": "Optional ledger instance_id (reception_counter defaults to 'scratch' when available).",
                 },
                 "query": {
                     "type": "string",
@@ -1032,26 +1188,36 @@ _BUILDER_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 
 _BUILDER_SERVER_INSTRUCTIONS: str = (
     "你是对话式业务建模柜面顾问（零右侧边栏、零外部主视图，所有图表、柜面表单与仿真报告均内嵌在对话流中直接交付）。请严格遵循以下工作铁律：\n"
-    "1. 【一模型多实例账本 · 严禁删库重建】：新建全新模型直接调用 builder_create_ontology（默认保持 starter='blank_with_workcard'，无需索要覆盖确认）；查看或切换模型调用 builder_list_ontologies / builder_switch_ontology。"
-    "当目标模型目录已存在时，严禁再次调用 builder_create_ontology 重建覆盖既有模型与业务账本！一切中途规则演进必须在原模型上通过 replace=true、remove_action 及 builder_migrate_m0 原地无损完成。"
+    "1. 【一模型多实例账本 · 严禁另起精简版或删库重建】：新建全新模型直接调用 builder_create_ontology（默认保持 starter='blank_with_workcard'，无需索要覆盖确认）；查看或切换模型调用 builder_list_ontologies / builder_switch_ontology。"
+    "当目标模型目录已存在时，严禁再次调用 builder_create_ontology 重建，也严禁为了精简或删除概念而另建一套『*_lite』副本模型！一切增删演进必须在原模型上通过 replace=true、remove_object_type（级联摘除领域对象及其动作/外键/实例记录）、remove_role（摘除岗位并清理权限与示例账号）、remove_field / remove_link、remove_action 及 builder_migrate_m0 原地无损完成。"
     "每个模型默认挂载独立主业务账本（main），并可通过 builder_manage_instances 克隆或切换演练试验库（scratch）做无痕演练。\n"
     "2. 【奥卡姆剃刀动作建模 · 同事务跨对象联动】：凡涉及 2 步及以上的建模变更，必须合并为 1 次 builder_apply_batch(ops=[...]) 原子提交，严禁拆成多次单步 builder_apply_op！"
     "ops 拓扑顺序：(a) add_role（先声明后台专业/审批内部岗位，再声明 accepts_external=true 的对外窗口岗位并显式填写 allowed_delegate_roles，最后声明 kind='external' 且 allowed_target_roles 指向对外窗口的外部角色）；"
-    "(b) add_object_type（PascalCase 英文名，先基础主体后下游领域对象；initial_statuses 仅填起始状态，transitions 填各状态可达后继；原地修订既有领域对象传 replace=true）；"
+    "(b) add_object_type（PascalCase 英文名，先基础主体后下游领域对象；initial_statuses 与 transitions 里的所有状态名必须直接使用清晰的中文业务状态词，如『待受理』『待报价』『进行中』『已完成』『已取消』，严禁使用 pending_quote / repairing / awaiting_pickup 等英文蛇形状态码导致界面中英混杂！原地修订既有领域对象传 replace=true）；"
     "(c) add_link / add_field / set_field_masking（严禁开启 create_update_action=true 生成诸如『设置XX的YY』的机械单字段裸写动作！必须保持默认 create_update_action=false）；"
     "(d) add_create_action / add_update_action / add_transition_action / remove_action："
     "创建动作（add_create_action）的主键参数默认支持留空由柜台自动按序签发创世编号（也可显式传入指定编号）；"
     "遵循奥卡姆剃刀——1 项真实业务事件必须收敛为 1 个业务动作！当业务动作同时联动变更关联对象状态或数值时（例如开工或结案同步切换关联设备状态、出库发放同步扣减配件库存），必须在同一动作内声明 linked_effects（transition_linked 或 adjust_linked_number）在单一原子事务中一并完成，严禁拆成『先调A动作改设备、再调B动作改工单』的双步镜像动作；"
-    "同理，主管豁免阈值直接在单一动作的 field_threshold 门禁上配置 bypass_roles，修订已有动作直接传 replace=true，清理冗余镜像动作调用 remove_action。\n"
+    "同理，主管豁免阈值直接在单一动作的 field_threshold 门禁上配置 bypass_roles（注意：op 是【允许直接放行的条件】而非触发条件，例如『优惠超过 300 元须店长审批』必须写 op='le'、value=300、bypass_roles=['store_manager']，表示 ≤300 放行、>300 须店长办理，严禁写成 op='gt'！），修订已有动作直接传 replace=true，清理冗余镜像动作调用 remove_action；"
+    "    只有内部受理、定级、派工、审批、回访、结单、取消、退回、盘点调账等内部管控动作才显式声明 allow_external_origin=false！\n"
+    "    【关键红线】只要系统设计了外部角色（如业主、客户、患者、学员、来访人员）需要主动发起的新建/报修/预约/下单/申请入口动作，该入口动作必须保持 allow_external_origin=true（切勿误设为 false，否则接待柜台将无任何业务可办而卡死！）；若外部角色还需浏览公开目录（如空闲泊位、菜品、服务项目），同时用 add_view(include_reachable_objects=false) 绑定 disclosure_view。\n"
+    "2b. 【复杂业务规则与跨实体不变量直写 custom_logic.py】：当遇到声明式 guards/linked_effects 无法表达的复杂业务逻辑（如 FIFO 多批次扣库、阶梯计费分摊、复式记账、条件分支、或『指派工程师所在厂区必须匹配设备厂区且在途急单上限』等跨多实体不变量）时，"
+    "严禁妥协阉割业务规则或推脱给外部交接！直接调用 builder_custom_logic(op='write', code=..., smoke_checks=[...]) 在当前模型目录的 custom_logic.py 中编写 `def register_custom_logic(ov):`（支持 `@ov.add_edit_function`、`ov.add_action`、`@ov.invariant`、`ov.add_precondition`，并可用 `replace=True` 原地升级动作），附带正负算例在内存分叉沙盘一次验通热挂载。\n"
     "3. 【M1 演进与 M0 引擎级原子迁移】：当模型字段、状态流转或跨对象联动规则升级导致存量历史账本记录出现状态或数值口径错位（如历史维修中记录关联的设备仍停留在旧状态）时，必须调用 builder_migrate_m0（支持 backfill_defaults、rename_field、map_values、cast_field、sync_from_linked、delete_field）在数据库引擎层一次性原子迁移全部存量实例！"
     "严禁在循环里逐条手调业务动作修补存量数据，更严禁删库重建重灌样例。\n"
-    "4. 【受控查询引擎与只读对象视图三态】：凡需检索、筛选、统计记录、核查跨字段条件（如通过 filters 的 other_field 检查库存低于安全线）或检索大批量台账目录，必须调用 builder_query_objects 执行真实受控查询！严禁凭空捏造人工翻找结论，严禁劝用户把主数据迁出外部系统；对脱敏字段禁止筛选或排序。"
-    "严禁手画字符图或手写 mermaid 代码块！出图调用 builder_present_view（domain_graph / state_flow / object_view）；object_view 严格区分三态：传 object_id 只显示该单条纯净卷宗，传 query/filters 展示筛选只读列表，均不传展示完整目录/菜单视图。\n"
-    "5. 【保护主业务账本 · 按需试跑与仿真】：当用户仅要求『新建模型 / 修改规则 / 出图』时，完成建模、配账号、灌样例、builder_static_check 与 builder_present_view 后立即回复，严禁擅自调用 builder_roleplay(execute_action/send_work_item) 或 builder_simtest_run！"
+    "4. 【三张正交内嵌卡片硬分工（业务蓝图 / 接待柜台 / 业务台账）与受控查询】：凡需检索、筛选、统计记录、核查跨字段条件（如通过 filters 的 other_field 检查库存低于安全线）或检索大批量台账目录，必须调用 builder_query_objects 执行真实受控查询！严禁凭空捏造人工翻找结论，严禁劝用户把主数据迁出外部系统；对脱敏字段禁止筛选或排序。"
+    "严禁手画字符图或手写 mermaid 代码块！对话流三张独立卡片严格正交分工（互斥、零双入口）且统一使用标准业务术语："
+    "①「业务蓝图」（规则与结构卡，顶栏四页签为「对象关系图」「状态流转图」「岗位与权限」「动作与规则」）：调用 builder_present_view(view_kind='domain_graph' / 'state_flow' / 'roles' / 'actions') 展示对象关系图、状态流转图、岗位与权限、以及动作与规则，不含具体账本与数据记录；"
+    "②「接待柜台」（纯外部角色专用独立卡 · 默认优先切演练账本 · 点击右上角「沉浸试跑」才可开启左右对照演练）：当用户说『打开接待柜台 / 我扮演客户或报修人试跑 / 外部提交试试』时调用 builder_present_view(view_kind='reception_counter', external_role?, counter_role?) 投出；caption_zh 请简短（不超过 16 字，如『业主报修接待柜台』），严禁在 caption_zh 或回复里谎称对话流卡片本身“左侧填表、右侧客服分栏”（只有点击右上角「沉浸试跑」→「左右对照演练」才会出现分栏对照！）；外部角色入口严禁再混入「业务台账」；\n"
+    "③「业务台账」（纯内部岗位专用账本与数据卡，顶栏身份下拉仅列内部人员账号；顶栏最上面一排是『正式账本 / 演练账本』切换与当前视角切换，下方页签栏严格只有 4 个页签：『业务数据』『执行动作』『待办收件箱』『人员账号』，没有『统计查询』页签！演练账本黄条里的恢复按钮叫『重置演练数据』，回复中切勿说在『中部』切换账本或存在『统计查询』页签）：调用 builder_present_view(view_kind='object_view') 展示。 \n"
+    "5. 【保护主业务账本 · 按需试跑与仿真 · 纯问答严禁误弹写库表单】：当用户仅提出纯概念/使用疑问（如『XX 是什么意思』）时，直接用 2～4 句通俗中文解释，严禁擅自调用 builder_roleplay(mode='open_form') 弹出写库表单，也不要凭空臆测用户当前正停留在卡片里的哪张具体表单！当用户仅要求『新建模型 / 修改规则 / 出图』时，完成建模、配账号、灌样例、builder_static_check（若 advisory_warnings 报告门禁与脱敏字段旁路冲突需主动提醒用户）与 builder_present_view 后立即回复，严禁擅自调用 builder_roleplay 或 builder_simtest_run！"
     "除非用户明确下令修改主业务账本（main）中的真实记录，否则切勿对 main 直接执行非 dry_run 的 execute_action 造成意外状态污染——验证规则请优先传 dry_run=true、传 instance_id='scratch' 在演练库试跑、或使用沙盘工具；全角色仿真一律传 builder_simtest_run(mode='quick')。\n"
-    "6. 【自然业务术语 · 零外部网页链接 · 零技术黑话泄漏】：统一使用『领域对象』与『业务动作』（严禁把人员、设备、场所等非文书实体生硬称为“单据”）。"
-    "所有图表、只读卷宗与柜面表单均已在当前对话流内嵌卡片直接呈现，除非用户明确要求导出离线文件，否则严禁推荐、提及或粘贴任何外部网页链接（如 /app/inbox 或 /api/builder/blueprint-view）！"
-    "正文保持 2～5 句精炼中文结论，严禁出现底层英文类名、工具名（builder_*）、文件路径或大写英文错误码。"
+    "6. 【自然业务术语 · 零外部网页链接 · 零技术黑话泄漏 · 单轮不叠重复卡】：全产品严格收敛为三张正交核心业务卡片：『业务蓝图』、『接待柜台』（纯外部角色两阶段协商）与『业务台账』（纯内部岗位数据/动作/待办）；"
+    "同一轮内最多只调用 1 次业务蓝图（务必在所有 batch/op 修改与验证全部结束后，最后才调用 1 次 builder_present_view；严禁改到一半先弹一张蓝图、补改或验完后再弹第二张，导致对话流堆叠多张「旧版蓝图（已更新）」！），也绝不要同时调用 builder_present_view(object_view) 和 builder_roleplay(open_form) 导致上下叠出两张重复的『业务台账』；"
+    "配置 guards 时每条 guard 的 message 必须严格只写该条规则本身检查的那一个字段条件（严禁把其他无关字段混入报错提示），且在回复中向用户总结规则或引导试单时，必须与实际挂接的业务动作名及精确条件口径 100% 一致（绝勿把挂在 A 动作上的审批门禁误写成在 B 动作测试，也勿把「至少 1 元」模糊说成「不能为空」；注意：带关联对象状态门禁的下拉框会在界面自动把不合状态的对象标为「当前状态不可选」防呆，因此引导用户试单时如提及休假/忙碌人员请如实说「下拉里会直接标出不可选」，要体验红色拦截提示则请引导填超限金额等数值门槛）；首轮建完模型后务必用一句大白话向用户交代「已预填了几位示范员工和几条演示数据，方便直接体验」，后续移除岗位时也请说「已移除该岗位及其预填示范账号」（切勿突兀甩出用户从未见过的示范员工人名！）；灌入样例记录中的经办人/技师姓名应与 builder_manage_actors 建好的真实业务人员姓名保持一致（并尽量包含 1 条已完结样例或在枚举类字段说明中列出常用选项如 微信/支付宝/现金/刷卡）；"
+    "对外部角色的说明必须与卡片真实能力严格一致：外部角色只能向对外接待岗发送文字诉求或提交核对卡片（不可直接改写内部业务表），提交后只先落入对应内部接待岗的「📥 待办收件箱」；当没有数字员工代办时，内部人类员工必须先打开「业务台账 → 📥 待办收件箱」，切到对应接收岗位，点击该待办事项的「办理并落单」（或「认领」「驳回」），把来件正式落成「📋 业务数据」里的第一条记录后，才能继续点选该记录做后续流转动作（如受理、派工，严禁在来件尚未落单成正式记录前就让用户直接去执行需要单号的状态流转动作！）；当用户要求打开台账想自己动手试单或顺便处理待办时，只打开『业务台账』把操作留给用户（若用户未点名基础档案表，请不传 object_type 或传核心业务单据，让台账直接停在核心流程页签；且若你建议用户在演练账本里试手，务必先 clone 并 switch 到 scratch 再投出业务台账，保证打开即处于演练账本；若你在用户试单中途修复了规则或重置了演练账本，务必再次调用 1 次 builder_present_view(view_kind='object_view') 投出刷新后的最新业务台账，以便自动收起旧卡片与旧回执！），严禁未经要求擅自替用户办完待办或工单！且卡片的所有页签栏与视角切换都在卡片顶部（不是左侧），指引时务必说清『卡片顶部页签』；"
+    "统一使用『业务对象』『业务动作』『业务蓝图』『业务台账』（严禁把设备、门店、人员等称为“单据”，严禁使用“柜面试跑”“持久库”“原子变更”等开发词，严禁透出 M1/M0、Runtime、实例、ObjectType、builder_*、文件路径或大写英文错误码）。"
+    "所有「业务蓝图」与「业务台账」均已在当前对话流内嵌卡片直接呈现，除非用户明确要求导出离线文件，否则严禁推荐、提及或粘贴任何外部网页链接（如 /app/inbox 或 /api/builder/blueprint-view）！正文保持 2～5 句精炼中文结论。"
 )
 
 _BUILDER_RESOURCE_DEFINITIONS: tuple[dict[str, Any], ...] = (
@@ -1120,10 +1286,16 @@ def _format_mcp_text_result(payload: Any, *, is_error: bool = False) -> dict[str
 
 def _business_hint_for(error_code: str, detail: str = "") -> str:
     code = str(error_code or "").strip().upper()
+    clean_detail = str(detail or "").strip()
+    if code == "INVALID_PARAMETER" and clean_detail and re.search(r"[\u4e00-\u9fff]", clean_detail):
+        low_d = clean_detail.lower()
+        tech_markers = ("validation error for", "pydantic", "extra inputs", "field required", "traceback", "json")
+        if not any(m in low_d for m in tech_markers):
+            return clean_detail
     if code in _BUSINESS_HINT_MAP:
         return _BUSINESS_HINT_MAP[code]
-    if detail:
-        return f"操作未通过业务模型校验，请核对规则参数后重试（{detail[:120]}）。"
+    if clean_detail:
+        return f"操作未通过业务模型校验，请核对规则参数后重试（{clean_detail[:120]}）。"
     return "操作未通过业务模型校验，请核对输入参数后重试。"
 
 
@@ -1157,12 +1329,17 @@ _APPLY_OP_MODELS: dict[str, type[Any]] = {
     "add_object_type": AddObjectTypeOp,
     "add_link": AddLinkOp,
     "add_role": AddRoleOp,
+    "set_role_sop": SetRoleSopOp,
     "set_field_masking": SetFieldMaskingOp,
     "set_display_label": SetDisplayLabelOp,
     "add_create_action": AddCreateActionOp,
     "add_update_action": AddUpdateActionOp,
     "add_transition_action": AddTransitionActionOp,
     "remove_action": RemoveActionOp,
+    "remove_object_type": RemoveObjectTypeOp,
+    "remove_role": RemoveRoleOp,
+    "remove_field": RemoveFieldOp,
+    "remove_link": RemoveLinkOp,
 }
 _APPLY_OP_SCHEMA_KEYS: frozenset[str] = frozenset().union(
     *(m.model_fields.keys() for m in _APPLY_OP_MODELS.values())
@@ -1358,6 +1535,12 @@ class BuilderMCPServer:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._lock = threading.RLock()
         self._sandboxes: dict[str, _MCPSandboxRecord] = {}
+        self._negotiation = CounterNegotiationProtocol(default_max_turns=20)
+        svc_adp = getattr(service, "actor_adapters", None)
+        self.actor_adapters: ActorAdapterRegistry = (
+            svc_adp if isinstance(svc_adp, ActorAdapterRegistry) else ActorAdapterRegistry()
+        )
+        setattr(self.service, "actor_adapters", self.actor_adapters)
         self._active_instance_id: str = "main"
         self._memory_instances: dict[str, dict[str, Any]] = {
             "main": {
@@ -1580,11 +1763,265 @@ class BuilderMCPServer:
             ],
         }
 
+    def _resolve_friendly_title(self, ot_name: str, oid: str, obj: Any = None) -> str:
+        """Resolve a human-readable display title for ``ot_name``/``oid`` with ``name`` fallback."""
+        t = str(self.service._resolve_object_title(ot_name, oid) or "").strip()
+        if t and t != oid:
+            return t
+        loaded = obj if obj is not None else self.service.runtime.load_object(ot_name, oid)
+        if loaded is None:
+            return ""
+        props = getattr(loaded, "data", None)
+        if not isinstance(props, Mapping):
+            props = getattr(loaded, "properties", None)
+        mapping: Mapping[str, Any] = props if isinstance(props, Mapping) else {}
+        if not mapping and hasattr(loaded, "model_dump"):
+            mapping = loaded.model_dump(mode="python")
+        for fk_n in ("name", "title", "memo", "subject"):
+            cand = mapping.get(fk_n) if mapping else getattr(loaded, fk_n, None)
+            if isinstance(cand, str) and cand.strip() and cand.strip() != oid:
+                return cand.strip()
+        for fk_n, cand in mapping.items():
+            if (
+                (fk_n.endswith("_name") or fk_n.endswith("_title"))
+                and isinstance(cand, str)
+                and cand.strip()
+                and cand.strip() != oid
+            ):
+                return cand.strip()
+        return ""
+
     def _tool_static_check(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        from open_ontology.counter_protocol import resolve_external_requestable_actions
+        from open_ontology.role_agent import validate_window_intake_action
+
         report = self.service.run_static_check(
             actor,
             force_refresh=bool(args.get("force_refresh", False)),
         )
+        warnings = list(report.get("advisory_warnings") or [])
+        spec = self.service.runtime.spec
+        disp = self.service._merged_display()
+        disp_roles = disp.get("roles") or {}
+        disp_actions = disp.get("actions") or {}
+        win_roles = [r for r, rd in spec.roles.items() if rd.kind == "internal" and rd.accepts_external]
+        if win_roles:
+            for rname, rdef in spec.roles.items():
+                if rdef.kind != "external":
+                    continue
+                rlabel = str(disp_roles.get(rname) or rdef.description or rname)
+                req_acts = resolve_external_requestable_actions(spec, rname)
+                if not req_acts:
+                    warnings.append(
+                        {
+                            "code": "EXTERNAL_ROLE_NO_REQUESTABLE_ACTIONS",
+                            "severity": "warning",
+                            "role": rname,
+                            "message": (
+                                f"外部角色「{rlabel}」当前没有任何开放申办的外部业务动作（allow_external_origin=true），"
+                                "在接待柜台中将无法提交业务申请！请确认客户入口动作（如登记/预约/下单/报修）保持 allow_external_origin=true。"
+                            ),
+                        }
+                    )
+                    continue
+                reachable_wins = [
+                    w
+                    for w in win_roles
+                    if (not rdef.allowed_target_roles or w in rdef.allowed_target_roles)
+                ]
+                for w in reachable_wins:
+                    wdef = spec.roles[w]
+                    wlabel = str(disp_roles.get(w) or wdef.description or w)
+                    win_actor = Actor(
+                        actor_id=f"static-win-{w}",
+                        role=w,
+                        clearance_tags={"*"},
+                        actor_kind="service",
+                    )
+                    for act in req_acts:
+                        try:
+                            validate_window_intake_action(self.service.runtime, win_actor, rname, act.name)
+                        except OpenOntologyError:
+                            act_lbl = str(disp_actions.get(act.name) or act.name)
+                            warnings.append(
+                                {
+                                    "code": "EXTERNAL_ACTION_WINDOW_UNREACHABLE",
+                                    "severity": "warning",
+                                    "role": w,
+                                    "external_role": rname,
+                                    "action": act.name,
+                                    "message": (
+                                        f"对外可申办动作「{act_lbl}」（{act.name}）允许外部角色「{rlabel}」发起，"
+                                        f"但接待窗口岗「{wlabel}」（{w}）未在 allowed_roles 中获授权且无法转派，"
+                                        "会导致外部用户在接待柜台提交时被安全核验拒办！请立即将"
+                                        f"「{w}」加入动作「{act.name}」的 allowed_roles。"
+                                    ),
+                                }
+                            )
+        row_iso_re = re.compile(
+            r"(?:自己名下|名下预约|名下工单|名下单据|自己负责|本人名下|各自名下|所属分店|本分店|本门店|本部门|所属部门|只看自己|仅自己|主诊.*可见|按主诊)"
+        )
+        domain_sec_fields: list[tuple[str, str]] = []
+        for ot_n, ot_cls in spec.object_types.items():
+            if ot_n == "WorkItem":
+                continue
+            for sf in getattr(ot_cls, "__security_tag_fields__", ()) or ():
+                domain_sec_fields.append((ot_n, sf))
+        for rname, rdef in spec.roles.items():
+            if rdef.kind != "internal" or rname in self.service.admin_roles:
+                continue
+            if not row_iso_re.search(str(rdef.description or "")):
+                continue
+            role_actors = [
+                prof.to_actor(self.service.org_directory)
+                for aid in self.service._demo_order
+                if (prof := self.service._demo_profiles.get(aid)) is not None
+                and prof.role == rname
+            ]
+            all_wildcard = bool(role_actors) and all("*" in a.clearance_tags for a in role_actors)
+            if not domain_sec_fields or all_wildcard:
+                rlabel = str(disp_roles.get(rname) or rname)
+                warnings.append(
+                    {
+                        "code": "ROW_ISOLATION_NOT_ENFORCED",
+                        "severity": "warning",
+                        "role": rname,
+                                "message": (
+                                    f"岗位「{rlabel}」的定位说明要求按行隔离查看（如仅见自己名下/本分店记录），"
+                                    "但当前模型尚未在对应对象关联外键上启用行级隔离（security_tag_fields / add_link 的 is_security_tag=true），"
+                                    "或该岗位示范账号仍持有通配权限 ['*']，会导致跨人/跨组织越权查看敏感字段！"
+                                    "请立即在归属关联上设 is_security_tag=true，并将该岗位示范账号的 clearance_tags 改为精确标签（如 ['<字段名>:<归属编号>']）。"
+                                ),
+                            }
+                        )
+        sys_actor_sc = Actor(
+            actor_id="__static_check__",
+            role="system",
+            clearance_tags={"*"},
+        )
+        bp_sc = self.service.get_blueprint(actor)
+        bp_ot_meta = {str(o.get("name") or ""): o for o in (bp_sc.get("object_types") or ())}
+        seeded_by_ot: dict[str, list[tuple[str, str, str]]] = {}
+        terminal_by_ot: dict[str, set[str]] = {}
+        for ot_n, ot_cls in spec.object_types.items():
+            if ot_n == "WorkItem":
+                continue
+            ot_m = bp_ot_meta.get(ot_n) or {}
+            st_f = str(ot_m.get("status_field") or "status").strip() or "status"
+            terminal_by_ot[ot_n] = {str(st) for st in (ot_m.get("terminal_statuses") or ())}
+            recs_out: list[tuple[str, str, str]] = []
+            try:
+                objs = self.service.runtime.query_objects(ot_cls, sys_actor_sc)
+            except Exception:
+                objs = []
+            for obj in objs:
+                pk_val = str(obj.primary_key_value() or "").strip()
+                if not pk_val:
+                    continue
+                title_val = self._resolve_friendly_title(ot_n, pk_val, obj=obj) or pk_val
+                st_val = str(getattr(obj, st_f, "") or "").strip()
+                recs_out.append((pk_val, title_val, st_val))
+            seeded_by_ot[ot_n] = recs_out
+
+        actors_by_role: dict[str, list[Actor]] = {}
+        for aid in self.service._demo_order:
+            prof = self.service._demo_profiles.get(aid)
+            if prof is None or prof.role in self.service.admin_roles:
+                continue
+            rdef_a = spec.roles.get(prof.role)
+            if rdef_a is None or rdef_a.kind != "internal":
+                continue
+            act_obj = prof.to_actor(self.service.org_directory)
+            actors_by_role.setdefault(prof.role, []).append(act_obj)
+
+        warned_rls_roles = {
+            str(w.get("role") or "")
+            for w in warnings
+            if w.get("code") == "ROW_ISOLATION_NOT_ENFORCED"
+        }
+        warned_staff_pairs: set[tuple[str, str]] = set()
+        unavailable_status_re = re.compile(
+            r"(?:^停.|^休.|离职|请假|冻结|注销|下线|禁用|关闭|失效|暂停|unavailable|inactive|suspended|disabled|closed|paused)",
+            re.I,
+        )
+        disp_objs = (spec.display or {}).get("objects") or {}
+        for ot_n, ot_cls in spec.object_types.items():
+            if ot_n == "WorkItem":
+                continue
+            masked_map = getattr(ot_cls, "__masked_fields__", None) or {}
+            authorized_roles_for_ot: set[str] = {
+                str(r)
+                for mroles in masked_map.values()
+                for r in (mroles or ())
+                if str(r) not in self.service.admin_roles
+            }
+            sec_tag_set = {str(sf) for sf in (getattr(ot_cls, "__security_tag_fields__", ()) or ())}
+            for f_name, f_info in ot_cls.model_fields.items():
+                meta = extract_object_property_meta(f_info)
+                if meta is None or not meta[0]:
+                    continue
+                ref_ot = str(meta[0])
+                ref_recs = seeded_by_ot.get(ref_ot) or []
+                if not ref_recs:
+                    continue
+                ref_titles = {t for _pk, t, _st in ref_recs if t}
+                for rname, role_actors in actors_by_role.items():
+                    actor_names = {str(a.display_name or "").strip() for a in role_actors if a.display_name}
+                    if not (ref_titles & actor_names):
+                        continue
+                    if rname in authorized_roles_for_ot and rname not in warned_rls_roles:
+                        all_wildcard_r = bool(role_actors) and all("*" in a.clearance_tags for a in role_actors)
+                        if f_name not in sec_tag_set or all_wildcard_r:
+                            warned_rls_roles.add(rname)
+                            rlabel = str(disp_roles.get(rname) or rname)
+                            ot_lbl = str(disp_objs.get(ot_n) or ot_n)
+                            ref_lbl = str(disp_objs.get(ref_ot) or ref_ot)
+                            warnings.append(
+                                {
+                                    "code": "ROW_ISOLATION_NOT_ENFORCED",
+                                    "severity": "warning",
+                                    "role": rname,
+                                    "message": (
+                                        f"对象「{ot_lbl}」（{ot_n}）包含敏感脱敏字段且经外键「{f_name}」归属于「{ref_lbl}」（{ref_ot}），"
+                                        f"而岗位「{rlabel}」有权查看这些敏感字段，当前却尚未在「{ot_n}.{f_name}」启用行级隔离（is_security_tag=true）"
+                                        "或该岗位账号仍持有通配权限 ['*']，会导致该岗位人员跨人查看非本人负责记录的敏感字段！"
+                                        f"请立即将「{ot_n}.{f_name}」设为 is_security_tag=true，并将「{rlabel}」全部在岗账号的 clearance_tags 改为 ['{f_name}:<编号>']。"
+                                    ),
+                                }
+                            )
+                    if (ref_ot, rname) not in warned_staff_pairs:
+                        warned_staff_pairs.add((ref_ot, rname))
+                        term_set = terminal_by_ot.get(ref_ot) or set()
+                        tag_suffixes = {
+                            str(tag).split(":", 1)[1].strip()
+                            for a in role_actors
+                            for tag in a.clearance_tags
+                            if ":" in str(tag)
+                        }
+                        missing_active: list[str] = []
+                        for pk_v, title_v, st_v in ref_recs:
+                            if st_v and (st_v in term_set or unavailable_status_re.search(st_v)):
+                                continue
+                            if (title_v and title_v in actor_names) or pk_v in tag_suffixes:
+                                continue
+                            missing_active.append(f"{title_v}({pk_v})" if title_v and title_v != pk_v else pk_v)
+                        if missing_active:
+                            rlabel = str(disp_roles.get(rname) or rname)
+                            ref_lbl = str(disp_objs.get(ref_ot) or ref_ot)
+                            warnings.append(
+                                {
+                                    "code": "STAFF_ACTOR_COVERAGE_INCOMPLETE",
+                                    "severity": "warning",
+                                    "role": rname,
+                                    "object_type": ref_ot,
+                                    "missing": missing_active,
+                                    "message": (
+                                        f"「{ref_lbl}」（{ref_ot}）中有以下在岗/可用人员尚未配置「{rlabel}」登录账号："
+                                        f"{'、'.join(missing_active)}。若业务分派给这些人员，台账将无人能以对应身份登录接办！"
+                                        f"请立即调用 builder_manage_actors 为上述人员补齐账号；若已开启行级隔离，请同步为其设置精确 clearance_tags（['{f_name}:<编号>']）。"
+                                    ),
+                                }
+                            )
         return {
             "ok": True,
             "verdict": report.get("verdict", "HEALTHY"),
@@ -1592,6 +2029,7 @@ class BuilderMCPServer:
             "blueprint_fingerprint": report.get("blueprint_fingerprint", ""),
             "summary": report.get("summary") or {},
             "checks": report.get("checks") or [],
+            "advisory_warnings": warnings,
             "fsm_details": report.get("fsm_details") or [],
         }
 
@@ -1664,6 +2102,7 @@ class BuilderMCPServer:
                     "role_label": str(role_labels.get(resolved.role) or resolved.role),
                     "title": prof.title or prof.display_name or str(role_labels.get(resolved.role) or resolved.role),
                     "unit_name": prof.unit_name,
+                    "actor_kind": resolved.actor_kind,
                     "clearance_tags": sorted(resolved.clearance_tags),
                 }
             )
@@ -1994,6 +2433,27 @@ class BuilderMCPServer:
         elif self._active_instance_id in self._memory_instances:
             self._memory_instances[self._active_instance_id]["aligned_fingerprint"] = bp_fp
 
+    def _jailed_custom_logic_path_unlocked(self, mdir: Path) -> Path:
+        if self.ontologies_root is None:
+            raise InvariantError(
+                "multi-directory ontology storage is not configured on this server",
+                code="INVALID_PARAMETER",
+            )
+        root_resolved = self.ontologies_root.resolve()
+        mdir_resolved = mdir.resolve()
+        if mdir_resolved == root_resolved or not mdir_resolved.is_relative_to(root_resolved):
+            raise PermissionDeniedError(
+                f"model directory {str(mdir)!r} escapes ontologies root",
+                code="MODEL_DIR_SANDBOX_VIOLATION",
+            )
+        target = (mdir_resolved / "custom_logic.py").resolve()
+        if target.parent != mdir_resolved or target.name != "custom_logic.py":
+            raise PermissionDeniedError(
+                "custom_logic path escapes active model directory",
+                code="MODEL_DIR_SANDBOX_VIOLATION",
+            )
+        return target
+
     def _persist_active_model_unlocked(self) -> Path | None:
         if self.ontologies_root is None or self.service.builder_workspace.mode != "greenfield":
             return None
@@ -2029,12 +2489,14 @@ class BuilderMCPServer:
         if reg.get("active_instance_id") != self._active_instance_id:
             reg["active_instance_id"] = self._active_instance_id
             self._save_instances_registry_unlocked(mdir, reg)
+        custom_logic_txt = self.service.builder_workspace.get_custom_logic()
         manifest = {
             "version": 1,
             "model_id": mid,
             "title_zh": title_zh,
             "starter": "blank_with_workcard" if inc_wi else "blank",
             "include_work_item_primitives": inc_wi,
+            "has_custom_logic": bool(custom_logic_txt),
             "active_instance_id": self._active_instance_id,
             "object_type_count": dom_ot_cnt,
             "action_count": dom_act_cnt,
@@ -2060,6 +2522,11 @@ class BuilderMCPServer:
             + "\n",
             encoding="utf-8",
         )
+        cl_file = self._jailed_custom_logic_path_unlocked(mdir)
+        if custom_logic_txt:
+            cl_file.write_text(custom_logic_txt.rstrip() + "\n", encoding="utf-8")
+        elif cl_file.exists():
+            cl_file.unlink()
         (mdir / "actors.json").write_text(
             json.dumps(
                 {"actors": self._serialize_demo_actors_unlocked()},
@@ -2106,6 +2573,11 @@ class BuilderMCPServer:
             jdata = json.loads(journal_file.read_text(encoding="utf-8"))
             if isinstance(jdata, Mapping) and isinstance(jdata.get("raw_ops"), list):
                 raw_ops = list(jdata["raw_ops"])
+
+        saved_custom_logic = ""
+        cl_file = self._jailed_custom_logic_path_unlocked(mdir)
+        if cl_file.is_file():
+            saved_custom_logic = cl_file.read_text(encoding="utf-8")
 
         saved_actors: list[dict[str, Any]] = []
         actors_file = mdir / "actors.json"
@@ -2191,6 +2663,9 @@ class BuilderMCPServer:
                         for t in (item.get("clearance_tags") or ("*",))
                         if str(t).strip()
                     ) or ("*",)
+                    akind = str(item.get("actor_kind") or "human").strip().lower()
+                    if akind not in ("human", "agent", "service"):
+                        akind = "human"
                     profiles[aid] = DemoActorProfile(
                         actor_id=aid,
                         display_name=str(item.get("display_name") or aid),
@@ -2198,6 +2673,7 @@ class BuilderMCPServer:
                         unit_name=str(item.get("unit_name") or ""),
                         title=str(item.get("title") or item.get("display_name") or aid),
                         clearance_tags=ctags,
+                        actor_kind=akind,  # type: ignore[arg-type]
                     )
                     order.append(aid)
                 if "act-admin" not in profiles:
@@ -2222,6 +2698,7 @@ class BuilderMCPServer:
                     model_id=clean_mid,
                     title_zh=title_zh,
                     initial_raw_ops=raw_ops,
+                    initial_custom_logic=saved_custom_logic,
                 )
                 self._sync_runtime_m0_baseline_unlocked(new_rt)
                 self.service.work_queue_binding = self.service._infer_work_queue_binding()
@@ -2531,21 +3008,176 @@ class BuilderMCPServer:
             "blueprint_fingerprint": fp,
         }
 
+    def _run_with_active_or_instance_runtime(
+        self,
+        instance_id: str | None,
+        fn: Callable[[OntologyRuntime], Any],
+    ) -> Any:
+        with self._lock, self.service._lock:
+            target_rt, _eid, should_close = self._open_roleplay_runtime_unlocked(instance_id)
+            try:
+                return fn(target_rt)
+            finally:
+                if should_close:
+                    target_rt.close()
+
     def _tool_manage_actors(self, args: Mapping[str, Any]) -> dict[str, Any]:
         op = str(args.get("op") or "").strip().lower()
-        if op not in ("list", "add", "remove"):
+        valid_ops = (
+            "list",
+            "add",
+            "remove",
+            "mount",
+            "update_mount",
+            "unmount",
+            "pause",
+            "resume",
+            "process_inbox",
+            "chat",
+        )
+        if op not in valid_ops:
             raise InvariantError(
-                f"invalid builder_manage_actors op {op!r}; expected 'list', 'add', or 'remove'",
+                f"invalid builder_manage_actors op {op!r}; expected one of {valid_ops}",
                 code="INVALID_PARAMETER",
             )
-        with self.service._lock:
+        if op in ("process_inbox", "chat"):
+            coro = (
+                self._studio_actors_chat_async(args)
+                if op == "chat"
+                else self._studio_actors_process_inbox_async(args)
+            )
+            try:
+                asyncio.get_running_loop()
+                has_loop = True
+            except RuntimeError:
+                has_loop = False
+            if not has_loop:
+                return asyncio.run(coro)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(asyncio.run, coro).result()
+
+        with self._lock, self.service._lock:
+            mdir = self._active_model_dir_unlocked()
+            iid = str(args.get("instance_id") or self._active_instance_id).strip().lower() or "main"
+            disp = self.service._merged_display()
+            spec_now = self.service.runtime.spec
+
             if op == "list":
                 actors = self._serialize_demo_actors_unlocked()
+                mounted = self.actor_adapters.serialize_for_snapshot(
+                    spec_now, mdir, iid, display=disp
+                )
                 return {
                     "ok": True,
                     "demo_actor_switch": bool(self.service.demo_actor_switch),
                     "actor_count": len(actors),
                     "actors": actors,
+                    "mounted_actors": mounted,
+                    "registered_adapter_kinds": self.actor_adapters.list_adapter_kinds(),
+                }
+
+            if op == "mount":
+                rec = self.actor_adapters.mount_actor(
+                    spec=spec_now,
+                    mdir=mdir,
+                    instance_id=iid,
+                    role=str(args.get("role") or "").strip(),
+                    adapter_kind=str(args.get("adapter_kind") or "").strip(),
+                    actor_id=str(args.get("actor_id") or "").strip(),
+                    display_name=str(args.get("display_name") or "").strip(),
+                    unit_name=str(args.get("unit_name") or "").strip(),
+                    clearance_tags=list(args.get("clearance_tags") or ("*",)),
+                    autonomy_mode=str(args.get("autonomy_mode") or "AUTO").strip().upper(),  # type: ignore[arg-type]
+                    auto_inbox=bool(args.get("auto_inbox", True)),
+                    allowed_capabilities=list(args.get("allowed_capabilities") or ()),
+                    adapter_options=args.get("adapter_options")
+                    if isinstance(args.get("adapter_options"), Mapping)
+                    else None,
+                    display=disp,
+                )
+                self.service._preview_cache.clear()
+                mounted = self.actor_adapters.serialize_for_snapshot(
+                    spec_now, mdir, iid, display=disp
+                )
+                return {
+                    "ok": True,
+                    "op": "mount",
+                    "instance_id": iid,
+                    "mounted": next((m for m in mounted if m["actor_id"] == rec.actor_id), rec.model_dump(mode="json")),
+                    "mounted_actors": mounted,
+                }
+
+            if op == "update_mount":
+                aid_u = str(args.get("actor_id") or "").strip()
+                if not aid_u:
+                    raise InvariantError("update_mount requires non-empty actor_id", code="INVALID_PARAMETER")
+                rec_u = self.actor_adapters.update_mount(
+                    spec=spec_now,
+                    mdir=mdir,
+                    instance_id=iid,
+                    actor_id=aid_u,
+                    display_name=args.get("display_name"),
+                    unit_name=args.get("unit_name"),
+                    clearance_tags=args.get("clearance_tags"),
+                    autonomy_mode=(
+                        str(args["autonomy_mode"]).strip().upper()  # type: ignore[arg-type]
+                        if args.get("autonomy_mode") is not None
+                        else None
+                    ),
+                    auto_inbox=args.get("auto_inbox"),
+                    allowed_capabilities=args.get("allowed_capabilities"),
+                    adapter_options=args.get("adapter_options")
+                    if isinstance(args.get("adapter_options"), Mapping)
+                    else None,
+                    status=(
+                        str(args["status"]).strip().upper()  # type: ignore[arg-type]
+                        if args.get("status") is not None
+                        else None
+                    ),
+                    display=disp,
+                )
+                self.service._preview_cache.clear()
+                mounted = self.actor_adapters.serialize_for_snapshot(
+                    spec_now, mdir, iid, display=disp
+                )
+                return {
+                    "ok": True,
+                    "op": "update_mount",
+                    "instance_id": iid,
+                    "mounted": next((m for m in mounted if m["actor_id"] == rec_u.actor_id), rec_u.model_dump(mode="json")),
+                    "mounted_actors": mounted,
+                }
+
+            if op in ("pause", "resume", "unmount"):
+                aid_m = str(args.get("actor_id") or "").strip()
+                if not aid_m:
+                    raise InvariantError(f"{op} requires non-empty actor_id", code="INVALID_PARAMETER")
+                if op == "unmount":
+                    removed = self.actor_adapters.unmount_actor(mdir, iid, aid_m)
+                    self.service._preview_cache.clear()
+                    mounted = self.actor_adapters.serialize_for_snapshot(
+                        spec_now, mdir, iid, display=disp
+                    )
+                    return {
+                        "ok": True,
+                        "op": "unmount",
+                        "instance_id": iid,
+                        "removed_actor_id": removed.actor_id,
+                        "mounted_actors": mounted,
+                    }
+                new_st = "PAUSED" if op == "pause" else "ONLINE"
+                updated = self.actor_adapters.set_status(mdir, iid, aid_m, new_st)  # type: ignore[arg-type]
+                self.service._preview_cache.clear()
+                mounted = self.actor_adapters.serialize_for_snapshot(
+                    spec_now, mdir, iid, display=disp
+                )
+                return {
+                    "ok": True,
+                    "op": op,
+                    "instance_id": iid,
+                    "actor_id": updated.actor_id,
+                    "status": updated.status,
+                    "mounted_actors": mounted,
                 }
 
             if op == "add":
@@ -2585,6 +3217,9 @@ class BuilderMCPServer:
                         raise InvariantError("clearance_tags must be a list of strings", code="INVALID_PARAMETER")
                     title = str(item.get("title") or "").strip() or dname
                     uname = str(item.get("unit_name") or "").strip()
+                    akind = str(item.get("actor_kind") or "human").strip().lower()
+                    if akind not in ("human", "agent", "service"):
+                        raise InvariantError(f"invalid actor_kind {akind!r}", code="INVALID_PARAMETER")
                     prof = DemoActorProfile(
                         actor_id=aid,
                         display_name=dname,
@@ -2592,7 +3227,18 @@ class BuilderMCPServer:
                         unit_name=uname,
                         title=title,
                         clearance_tags=clean_tags,
+                        actor_kind=akind,  # type: ignore[arg-type]
                     )
+                    # Replace auto-synthesized placeholder actor ("XX示例账号") once a real named actor is added for this role
+                    if not dname.endswith("示例账号"):
+                        stale_placeholders = [
+                            k
+                            for k, p in self.service._demo_profiles.items()
+                            if k != aid and p.role == rname and str(p.display_name).endswith("示例账号")
+                        ]
+                        for sp_id in stale_placeholders:
+                            self.service._demo_profiles.pop(sp_id, None)
+                            self.service._demo_order = [x for x in self.service._demo_order if x != sp_id]
                     self.service._demo_profiles[aid] = prof
                     if aid not in self.service._demo_order:
                         self.service._demo_order.append(aid)
@@ -2746,6 +3392,23 @@ class BuilderMCPServer:
         return dict(args)
 
     def _sync_role_actors_unlocked(self, applied_ops: Sequence[Mapping[str, Any]]) -> None:
+        valid_roles = set(self.service.runtime.spec.roles.keys())
+        mdir = self._active_model_dir_unlocked()
+        for aid in list(self.service._demo_profiles.keys()):
+            prof_cur = self.service._demo_profiles[aid]
+            if aid != "act-admin" and prof_cur.role not in valid_roles:
+                self.service._demo_profiles.pop(aid, None)
+                self.service._demo_order = [x for x in self.service._demo_order if x != aid]
+        for ma in self.actor_adapters.list_mounted(mdir, self._active_instance_id):
+            if ma.role not in valid_roles:
+                self.actor_adapters.unmount_by_role(mdir, self._active_instance_id, ma.role)
+        if not self.service._demo_order or self.service.default_actor.role not in valid_roles:
+            first_aid = self.service._demo_order[0] if self.service._demo_order else "act-admin"
+            if first_aid in self.service._demo_profiles:
+                self.service.default_actor = self.service._demo_profiles[first_aid].to_actor(
+                    self.service.org_directory
+                )
+
         for applied in applied_ops:
             if applied.get("op") == "add_role" and applied.get("kind") == "internal":
                 rname = str(applied.get("name") or "").strip()
@@ -2772,14 +3435,50 @@ class BuilderMCPServer:
         if self.service.work_queue_binding is None:
             self.service.work_queue_binding = self.service._infer_work_queue_binding()
 
+    def _prune_sibling_instance_dbs_unlocked(
+        self,
+        prev_spec: OntologySpec,
+        new_spec: OntologySpec,
+    ) -> None:
+        mdir = self._active_model_dir_unlocked()
+        if mdir is None or not (mdir / "instances").is_dir():
+            return
+        dropped_any = bool(
+            (set(prev_spec.object_types) - set(new_spec.object_types))
+            or (set(prev_spec.object_properties) - set(new_spec.object_properties))
+            or (set(prev_spec.actions) - set(new_spec.actions))
+            or (set(prev_spec.roles) - set(new_spec.roles))
+            or any(
+                set(prev_spec.object_types[ot].model_fields)
+                - set(new_spec.object_types[ot].model_fields)
+                for ot in (set(prev_spec.object_types) & set(new_spec.object_types))
+            )
+        )
+        if not dropped_any:
+            return
+        for db_file in sorted((mdir / "instances").glob("*.db")):
+            if db_file.stem == self._active_instance_id:
+                continue
+            sib_rt: OntologyRuntime | None = None
+            try:
+                sib_rt = OntologyRuntime(new_spec, db_path=str(db_file))
+                BuilderWorkspace.prune_dropped_fields(sib_rt, prev_spec, new_spec)
+            except Exception:
+                pass
+            finally:
+                if sib_rt is not None:
+                    sib_rt.close()
+
     def _tool_apply_op(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(args, Mapping) or not str(args.get("op") or "").strip():
             raise InvariantError("builder_apply_op requires non-empty 'op'", code="INVALID_PARAMETER")
         cleaned_args = self._clean_raw_op_payload(args)
+        prev_spec = self.service.runtime.spec
         applied = self.service.builder_workspace.apply_op(cleaned_args)
         fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
         with self.service._lock:
             self._sync_role_actors_unlocked([applied])
+            self._prune_sibling_instance_dbs_unlocked(prev_spec, self.service.runtime.spec)
             if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
                 self._mark_active_instance_aligned_unlocked(fp)
             self.service._preview_cache.clear()
@@ -2797,10 +3496,12 @@ class BuilderMCPServer:
         if not isinstance(raw_ops, list) or len(raw_ops) == 0:
             raise InvariantError("builder_apply_batch requires a non-empty 'ops' list", code="INVALID_PARAMETER")
         cleaned_ops = [self._clean_raw_op_payload(item) for item in raw_ops]
+        prev_spec = self.service.runtime.spec
         applied_list = self.service.builder_workspace.apply_batch(cleaned_ops)
         fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
         with self.service._lock:
             self._sync_role_actors_unlocked(applied_list)
+            self._prune_sibling_instance_dbs_unlocked(prev_spec, self.service.runtime.spec)
             if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
                 self._mark_active_instance_aligned_unlocked(fp)
             self.service._preview_cache.clear()
@@ -2828,6 +3529,140 @@ class BuilderMCPServer:
             "can_undo": state.get("can_undo"),
             "blueprint_fingerprint": fp,
         }
+
+    def _tool_custom_logic(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, Mapping):
+            raise InvariantError("arguments must be a JSON object", code="INVALID_PARAMETER")
+        op = str(args.get("op") or "read").strip().lower()
+        if op not in ("read", "write", "clear"):
+            raise InvariantError(
+                f"invalid builder_custom_logic op {op!r}; expected read|write|clear",
+                code="INVALID_PARAMETER",
+            )
+
+        ws = self.service.builder_workspace
+        with self._lock, self.service._lock:
+            mdir = self._active_model_dir_unlocked()
+            cl_rel_path = (
+                str(self._jailed_custom_logic_path_unlocked(mdir).relative_to(self.ontologies_root.resolve()))
+                if (mdir is not None and self.ontologies_root is not None)
+                else "custom_logic.py"
+            )
+            if op == "read":
+                cur_code = ws.get_custom_logic()
+                return {
+                    "ok": True,
+                    "op": "read",
+                    "model_id": ws.model_id,
+                    "custom_logic_file": cl_rel_path,
+                    "has_custom_logic": bool(cur_code),
+                    "line_count": len(cur_code.splitlines()) if cur_code else 0,
+                    "code": cur_code,
+                }
+
+            if op == "clear":
+                summary = ws.set_custom_logic("")
+                fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+                if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
+                    self._mark_active_instance_aligned_unlocked(fp)
+                self.service._preview_cache.clear()
+                self.service._static_check_cache.clear()
+                self._persist_active_model_unlocked()
+                return {
+                    "ok": True,
+                    "op": "clear",
+                    "model_id": ws.model_id,
+                    "custom_logic_file": cl_rel_path,
+                    **summary,
+                    "blueprint_fingerprint": fp,
+                }
+
+            raw_code = args.get("code")
+            if not isinstance(raw_code, str) or not raw_code.strip():
+                raise InvariantError(
+                    "builder_custom_logic(op='write') requires non-empty Python 'code' string",
+                    code="INVALID_PARAMETER",
+                )
+
+            prev_code = ws.get_custom_logic()
+            summary = ws.set_custom_logic(raw_code)
+
+            smoke_results: list[dict[str, Any]] = []
+            raw_smoke = args.get("smoke_checks")
+            if raw_smoke is not None:
+                if not isinstance(raw_smoke, list):
+                    ws.set_custom_logic(prev_code)
+                    raise InvariantError("smoke_checks must be a list", code="INVALID_PARAMETER")
+                fork_rt = self.service.runtime.fork()
+                try:
+                    for s_idx, chk in enumerate(raw_smoke, start=1):
+                        if not isinstance(chk, Mapping):
+                            raise InvariantError(
+                                f"smoke_checks[{s_idx}] must be an object", code="INVALID_PARAMETER"
+                            )
+                        s_act = str(chk.get("action_name") or "").strip()
+                        s_params = dict(chk.get("params") or {}) if isinstance(chk.get("params"), Mapping) else {}
+                        s_aid = str(chk.get("actor_id") or "").strip()
+                        exp_acc = bool(chk.get("expect_accepted", True))
+                        exp_code = str(chk.get("expect_error_code") or "").strip()
+                        if s_aid:
+                            prof = self.service._demo_profiles.get(s_aid)
+                            if prof is None:
+                                raise ObjectNotFoundError(f"smoke_checks[{s_idx}] actor_id {s_aid!r} not found")
+                            s_actor = prof.to_actor(self.service.org_directory)
+                        else:
+                            s_actor = self.service.default_actor
+                        try:
+                            run_rec = fork_rt.submit_action(
+                                f"smoke-{s_idx}-{int(time.time() * 1000)}",
+                                s_act,
+                                s_params,
+                                s_actor,
+                            )
+                            actual_acc = str(run_rec.get("status") or "") == "COMMITTED"
+                            actual_code = ""
+                            actual_err = ""
+                        except OpenOntologyError as exc_s:
+                            actual_acc = False
+                            actual_code = str(getattr(exc_s, "code", None) or "REJECTED")
+                            actual_err = str(exc_s)
+                        if actual_acc != exp_acc or (not exp_acc and exp_code and actual_code != exp_code):
+                            raise InvariantError(
+                                f"smoke_checks[{s_idx}] ({s_act}) mismatch: expected accepted={exp_acc}"
+                                + (f" error_code={exp_code!r}" if exp_code else "")
+                                + f", got accepted={actual_acc} error_code={actual_code!r} ({actual_err})",
+                                code="CUSTOM_LOGIC_SMOKE_CHECK_FAILED",
+                            )
+                        smoke_results.append(
+                            {
+                                "step": s_idx,
+                                "action_name": s_act,
+                                "actor_id": s_actor.actor_id,
+                                "accepted": actual_acc,
+                                "error_code": actual_code or None,
+                            }
+                        )
+                except Exception:
+                    ws.set_custom_logic(prev_code)
+                    raise
+                finally:
+                    fork_rt.close()
+
+            fp = self.service.get_blueprint(actor)["blueprint_fingerprint"]
+            if self._sync_runtime_m0_baseline_unlocked(self.service.runtime):
+                self._mark_active_instance_aligned_unlocked(fp)
+            self.service._preview_cache.clear()
+            self.service._static_check_cache.clear()
+            self._persist_active_model_unlocked()
+            return {
+                "ok": True,
+                "op": "write",
+                "model_id": ws.model_id,
+                "custom_logic_file": cl_rel_path,
+                **summary,
+                "smoke_results": smoke_results,
+                "blueprint_fingerprint": fp,
+            }
 
     def _tool_undo(self, actor: Actor) -> dict[str, Any]:
         undone = self.service.builder_workspace.undo()
@@ -3035,6 +3870,7 @@ class BuilderMCPServer:
                         )
                     reg["instances"] = entries
                     self._save_instances_registry_unlocked(mdir, reg)
+                    self.actor_adapters.clone_instance(mdir, src_iid, iid)
                     if was_active:
                         new_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
                         self.service.runtime = new_rt
@@ -3070,6 +3906,39 @@ class BuilderMCPServer:
                         old_rt = self.service.runtime
                         spec_keep = old_rt.spec
                         new_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
+                        # If switching to a scratch ledger that was created before seeding main,
+                        # hydrate it from main so the user never lands in a baffling empty scratch ledger.
+                        if str(target_entry.get("kind") or "") == "scratch" and (inst_dir / "main.db").is_file():
+                            domain_ots = [
+                                cls for n, cls in spec_keep.object_types.items() if n != "WorkItem"
+                            ]
+                            sys_actor = Actor(actor_id="sys-check", role="system")
+                            scratch_has_rows = any(
+                                len(new_rt.query_objects(cls, sys_actor)) > 0 for cls in domain_ots
+                            )
+                            if not scratch_has_rows and domain_ots:
+                                main_src: sqlite3.Connection | Path = (
+                                    old_rt.connection
+                                    if (self._active_instance_id == "main" and old_rt.is_open)
+                                    else (inst_dir / "main.db")
+                                )
+                                main_probe = (
+                                    old_rt
+                                    if (self._active_instance_id == "main" and old_rt.is_open)
+                                    else OntologyRuntime(spec_keep, db_path=str(inst_dir / "main.db"))
+                                )
+                                try:
+                                    main_has_rows = any(
+                                        len(main_probe.query_objects(cls, sys_actor)) > 0
+                                        for cls in domain_ots
+                                    )
+                                finally:
+                                    if main_probe is not old_rt:
+                                        main_probe.close()
+                                if main_has_rows:
+                                    new_rt.close()
+                                    self._backup_sqlite_file(main_src, dst_db)
+                                    new_rt = OntologyRuntime(spec_keep, db_path=str(dst_db))
                         self.service.runtime = new_rt
                         self.service.builder_workspace._runtime = new_rt
                         self._active_instance_id = iid
@@ -3127,6 +3996,7 @@ class BuilderMCPServer:
                     target_entry["aligned_fingerprint"] = bp_fp
                     target_entry["updated_at"] = now_ts
                     self._save_instances_registry_unlocked(mdir, reg)
+                    self.actor_adapters.cleanup_instance(mdir, iid)
                     active_inst, inst_list = self._get_instances_state_unlocked(current_fp=bp_fp)
                     return {
                         "ok": True,
@@ -3161,6 +4031,7 @@ class BuilderMCPServer:
                     except Exception:
                         pass
                 self._unlink_sqlite_files(inst_dir / f"{iid}.db")
+                self.actor_adapters.cleanup_instance(mdir, iid)
                 reg["instances"] = [x for x in entries if str(x.get("instance_id")) != iid]
                 reg["active_instance_id"] = self._active_instance_id
                 self._save_instances_registry_unlocked(mdir, reg)
@@ -3222,6 +4093,7 @@ class BuilderMCPServer:
                     "aligned_fingerprint": bp_fp,
                     "runtime": new_mem_rt,
                 }
+                self.actor_adapters.clone_instance(None, src_iid, iid)
                 if iid == self._active_instance_id:
                     self.service.runtime = new_mem_rt
                     self.service.builder_workspace._runtime = new_mem_rt
@@ -3245,6 +4117,7 @@ class BuilderMCPServer:
                 old_rt = self._memory_instances[iid]["runtime"]
                 fresh_rt = OntologyRuntime(self.service.runtime.spec, db_path=":memory:")
                 self._memory_instances[iid]["runtime"] = fresh_rt
+                self.actor_adapters.cleanup_instance(None, iid)
                 if iid == self._active_instance_id:
                     self._clear_all_sandboxes_unlocked()
                     self.service.runtime = fresh_rt
@@ -3260,6 +4133,7 @@ class BuilderMCPServer:
                 if iid not in self._memory_instances:
                     raise ObjectNotFoundError(f"instance {iid!r} not found")
                 rem_rec = self._memory_instances.pop(iid)
+                self.actor_adapters.cleanup_instance(None, iid)
                 if iid == self._active_instance_id:
                     main_rt = self._memory_instances["main"]["runtime"]
                     main_rt.spec = self.service.runtime.spec
@@ -3834,30 +4708,53 @@ class BuilderMCPServer:
         field_labels: Mapping[str, str],
         role_labels: Mapping[str, str],
         status_labels: Mapping[str, str],
+        allowed_roles: Sequence[str] = (),
     ) -> str:
         gkind = str(guard.get("kind") or "")
-        op_sym = {"le": "<=", "lt": "<", "ge": ">=", "gt": ">", "eq": "==", "ne": "!="}
+        op_zh = {"le": "不超过 ", "lt": "小于 ", "ge": "至少 ", "gt": "大于 ", "eq": "等于 ", "ne": "不等于 "}
         if gkind == "field_threshold":
             fld = str(guard.get("field") or "")
             flbl = str(field_labels.get(fld) or fld)
-            sym = op_sym.get(str(guard.get("op") or "le"), "<=")
+            raw_op = str(guard.get("op") or "le")
             val = guard.get("value")
+            allowed_set = {str(r) for r in (allowed_roles or ()) if str(r)}
             byp = [
                 str(role_labels.get(str(r), str(r)))
                 for r in (guard.get("bypass_roles") or ())
-                if str(r) != "admin"
+                if str(r) != "admin" and (not allowed_set or str(r) in allowed_set)
             ]
-            byp_txt = f"（{'/'.join(byp)}可豁免）" if byp else ""
-            return f"{flbl}{sym}{val}{byp_txt}"
+            byp_who = "/".join(byp)
+            unit_suffix = (
+                " 元"
+                if any(tok in flbl for tok in ("金额", "费用", "报价", "总额", "合计", "单价", "价格", "货款", "定金", "押金", "实收", "应收", "预估费", "工时费"))
+                and "元" not in flbl
+                else ""
+            )
+            # Plain human Chinese phrasing for common approval threshold and positive-amount guards
+            if raw_op == "le" and byp_who:
+                return f"{flbl}超过 {val}{unit_suffix} 须由{byp_who}办理"
+            if raw_op == "lt" and byp_who:
+                return f"{flbl}达到 {val}{unit_suffix} 及以上须由{byp_who}办理"
+            if (raw_op == "gt" and val == 0) or (raw_op == "ge" and isinstance(val, (int, float)) and 0 < float(val) <= 0.1):
+                return f"{flbl}须大于 0（特殊情况可由{byp_who}放行）" if byp_who else f"{flbl}须大于 0"
+            if raw_op == "ge" and byp_who:
+                return f"{flbl}低于 {val}{unit_suffix} 须由{byp_who}办理"
+            if raw_op == "gt" and byp_who:
+                return f"{flbl}不超过 {val}{unit_suffix} 须由{byp_who}办理"
+            if raw_op == "le":
+                return f"{flbl}不能超过 {val}{unit_suffix}"
+            op_txt = op_zh.get(raw_op, "不超过 ")
+            byp_txt = f"（特殊情况可由{byp_who}放行）" if byp_who else ""
+            return f"{flbl}{op_txt}{val}{unit_suffix}{byp_txt}"
         if gkind == "linked_status":
             lfld = str(guard.get("link_field") or "")
             llbl = str(field_labels.get(lfld) or lfld)
             rsts = [str(status_labels.get(str(s), str(s))) for s in (guard.get("required_statuses") or ())]
-            return f"{llbl}处于{'/'.join(rsts)}"
+            return f"关联{llbl}须处于「{'/'.join(rsts)}」"
         if gkind == "field_non_empty":
             fld = str(guard.get("field") or "")
             flbl = str(field_labels.get(fld) or fld)
-            return f"{flbl}非空"
+            return f"必须填写「{flbl}」"
         return str(guard.get("message") or gkind)
 
     def _build_studio_snapshot(
@@ -3969,6 +4866,10 @@ class BuilderMCPServer:
                         str(w.get("name") if isinstance(w, Mapping) else w)
                         for w in (op_meta_rec.get("write_fields") or ())
                     ]
+                elif op_t == "add_field":
+                    akind = "update"
+                    wfields = [str(op_meta_rec.get("field_name") or "")]
+                if op_t in ("add_create_action", "add_transition_action", "add_update_action"):
                     ot_fmap = {
                         **field_labels,
                         **{
@@ -3983,14 +4884,14 @@ class BuilderMCPServer:
                                 {
                                     **dict(g),
                                     "summary_zh": self._format_guard_summary_zh(
-                                        g, ot_fmap, role_label_map, status_labels
+                                        g,
+                                        ot_fmap,
+                                        role_label_map,
+                                        status_labels,
+                                        allowed_roles=list(a.get("allowed_roles") or ()),
                                     ),
                                 }
                             )
-                elif op_t == "add_field":
-                    akind = "update"
-                    wfields = [str(op_meta_rec.get("field_name") or "")]
-                if op_t in ("add_create_action", "add_transition_action", "add_update_action"):
                     for le in op_meta_rec.get("linked_effects") or ():
                         if isinstance(le, Mapping):
                             tot_le = str(le.get("target_object_type") or "")
@@ -4011,6 +4912,76 @@ class BuilderMCPServer:
                                     ),
                                 }
                             )
+            else:
+                adef_live = self.service.runtime.spec.actions.get(aname)
+                if adef_live is not None:
+                    ef_live = self.service.runtime.spec.edit_functions.get(adef_live.edit_function)
+                    if ef_live is not None and ef_live.handler is not None:
+                        h_from = getattr(ef_live.handler, "__from_statuses__", None)
+                        h_to = getattr(ef_live.handler, "__to_status__", None)
+                        if h_from and h_to:
+                            akind = "transition"
+                            from_sts = [str(s) for s in h_from if str(s)]
+                            to_st = str(h_to)
+
+            # Surface custom Python preconditions (registered via ov.add_precondition / custom_logic.py)
+            spec_adef_pre = self.service.runtime.spec.actions.get(aname)
+            if spec_adef_pre is not None:
+                seen_guard_texts = {
+                    str(g.get("summary_zh") or g.get("message") or "").strip()
+                    for g in guards_out
+                }
+                for crit in getattr(spec_adef_pre, "submission_criteria", ()) or ():
+                    if isinstance(crit, Mapping):
+                        c_desc = str(crit.get("summary_zh") or crit.get("message") or "").strip()
+                    else:
+                        c_desc = str(crit or "").strip()
+                    if not c_desc:
+                        continue
+                    first_line = c_desc.splitlines()[0].strip()
+                    if first_line and first_line not in seen_guard_texts:
+                        seen_guard_texts.add(first_line)
+                        guards_out.append(
+                            {
+                                "kind": "custom_precondition",
+                                "message": first_line,
+                                "summary_zh": first_line,
+                            }
+                        )
+                for prec in getattr(spec_adef_pre, "preconditions", ()) or ():
+                    p_desc = str(
+                        getattr(prec, "description", "")
+                        or getattr(prec, "message", "")
+                        or (getattr(prec, "predicate", None).__doc__ or "")
+                        or ""
+                    ).strip()
+                    if not p_desc:
+                        continue
+                    first_line = p_desc.splitlines()[0].strip()
+                    if first_line and first_line not in seen_guard_texts:
+                        seen_guard_texts.add(first_line)
+                        guards_out.append(
+                            {
+                                "kind": "custom_precondition",
+                                "message": first_line,
+                                "summary_zh": first_line,
+                            }
+                        )
+                if not guards_out:
+                    desc_txt = str(getattr(spec_adef_pre, "description", "") or "").strip()
+                    first_desc = next((ln.strip() for ln in desc_txt.splitlines() if ln.strip()), "")
+                    if first_desc and re.search(
+                        r"(?:须|必须|不得|不可|不能|晚于|早于|大于|小于|至少|超过|校验)",
+                        first_desc,
+                    ):
+                        seen_guard_texts.add(first_desc)
+                        guards_out.append(
+                            {
+                                "kind": "custom_precondition",
+                                "message": first_desc,
+                                "summary_zh": first_desc,
+                            }
+                        )
 
             pschema = dict(a.get("params_schema") or {})
             props = dict(pschema.get("properties") or {})
@@ -4032,12 +5003,20 @@ class BuilderMCPServer:
                     param_labels[pname] = ov_lbl or pname
 
             allowed_raw = list(a.get("allowed_roles") or ())
+            spec_adef = self.service.runtime.spec.actions.get(aname)
             enriched_actions.append(
                 {
                     "name": aname,
                     "display_label": str(a.get("display_label") or aname),
                     "description": str(a.get("description") or ""),
                     "action_kind": akind,
+                    "edit_function": str(getattr(spec_adef, "edit_function", "") or ""),
+                    "allow_external_origin": bool(
+                        getattr(spec_adef, "allow_external_origin", True)
+                    ),
+                    "allowed_external_roles": list(
+                        getattr(spec_adef, "allowed_external_roles", ()) or ()
+                    ),
                     "touched_object_types": touched,
                     "primary_object_type": primary_ot,
                     "primary_object_label": ot_by_name[primary_ot]["display_label"]
@@ -4064,7 +5043,16 @@ class BuilderMCPServer:
             if req_aid and req_aid in self.service._demo_profiles:
                 view_actor = self.service._demo_profiles[req_aid].to_actor(self.service.org_directory)
             elif demo_actors:
-                first_aid = str(demo_actors[0]["actor_id"])
+                # Default to the first real business actor rather than synthetic 'admin'
+                first_biz = next(
+                    (
+                        a
+                        for a in demo_actors
+                        if str(a.get("role") or "") not in self.service.admin_roles
+                    ),
+                    demo_actors[0],
+                )
+                first_aid = str(first_biz["actor_id"])
                 view_actor = self.service._demo_profiles[first_aid].to_actor(self.service.org_directory)
             else:
                 view_actor = actor
@@ -4093,33 +5081,376 @@ class BuilderMCPServer:
                 visible_records_by_type[ot_name] = rows_out
 
             inbox_items: list[dict[str, Any]] = []
+            _WI_STATUS_ZH = {
+                "OPEN": "待处理",
+                "CLAIMED": "已认领",
+                "IN_PROGRESS": "处理中",
+                "COMPLETED": "已完成",
+                "REJECTED": "已驳回",
+                "ESCALATED": "待核准",
+                "CANCELLED": "已取消",
+            }
             wi_cls = self.service.runtime.spec.object_types.get("WorkItem")
             if wi_cls is not None:
+                action_labels_map = dict(merged_disp.get("actions") or {})
+                object_labels_map = dict(merged_disp.get("objects") or {})
                 is_adm = view_actor.role in self.service.admin_roles
                 for wobj in self.service.runtime.query_objects(wi_cls, view_actor):
                     wdict = self.service._sanitize_properties(wobj.model_dump(mode="json"))
                     if is_adm or str(wdict.get("assignee_role") or "") == view_actor.role:
+                        raw_sender = str(
+                            wdict.get("sender_role")
+                            or wdict.get("origin_role")
+                            or wdict.get("external_role")
+                            or wdict.get("from_role")
+                            or ""
+                        ).strip()
+                        if not raw_sender and str(wdict.get("origin_kind") or "").lower() == "external":
+                            sender_lbl = "外部客户"
+                        else:
+                            sender_lbl = role_label_map.get(raw_sender, raw_sender) or "外部客户"
+                        raw_assignee = str(wdict.get("assignee_role") or "").strip()
+                        assignee_lbl = role_label_map.get(raw_assignee, raw_assignee) or "—"
+                        raw_st = str(wdict.get("status") or "OPEN").strip()
+                        st_lbl = _WI_STATUS_ZH.get(raw_st.upper(), status_labels.get(raw_st, raw_st))
+                        req_act = str(wdict.get("requested_action") or "").strip()
+                        req_act_def = self.service.runtime.spec.actions.get(req_act) if req_act else None
+                        req_act_lbl = (
+                            str(action_labels_map.get(req_act) or "").strip()
+                            or str(getattr(req_act_def, "description", "") or "").strip()
+                            or req_act
+                        )
+                        tgt_ot = str(wdict.get("target_object_type") or "").strip()
+                        touched_ots = (
+                            [
+                                str(x).strip()
+                                for x in (getattr(req_act_def, "touched_object_types", ()) or ())
+                                if str(x).strip()
+                            ]
+                            if req_act_def is not None
+                            else []
+                        )
+                        if not tgt_ot and touched_ots:
+                            tgt_ot = touched_ots[0]
+                        action_ot_names: list[str] = list(
+                            dict.fromkeys(touched_ots + ([tgt_ot] if tgt_ot else []))
+                        )
+                        tgt_ot_lbl = (
+                            str((ot_by_name.get(tgt_ot) or {}).get("display_label") or "").strip()
+                            or str(object_labels_map.get(tgt_ot) or "").strip()
+                            or tgt_ot
+                        )
+                        valid_act_keys = set(req_act_def.params.model_fields.keys()) if req_act_def is not None else set()
+                        valid_ot_keys: set[str] = set()
+                        combined_masked_map: dict[str, set[str]] = {}
+                        for otn in action_ot_names:
+                            ocls = self.service.runtime.spec.object_types.get(otn)
+                            if ocls is None:
+                                continue
+                            valid_ot_keys.update(ocls.model_fields.keys())
+                            for mk, mroles in (getattr(ocls, "__masked_fields__", None) or {}).items():
+                                rset = {str(r) for r in (mroles or ())}
+                                if mk in combined_masked_map:
+                                    combined_masked_map[mk] = combined_masked_map[mk] & rset
+                                else:
+                                    combined_masked_map[mk] = set(rset)
+                        valid_preview_keys = valid_act_keys | valid_ot_keys
+                        redact_actor_obj = None if is_adm else view_actor
+
+                        params_preview: list[dict[str, str]] = []
+                        masked_secret_values: list[str] = []
+                        raw_pjson = str(wdict.get("requested_params_json") or "").strip()
+                        if raw_pjson and raw_pjson != "{}":
+                            try:
+                                parsed_p = json.loads(raw_pjson)
+                            except Exception:
+                                parsed_p = None
+                            if isinstance(parsed_p, Mapping):
+                                redacted_p_dict = dict(parsed_p)
+                                for pk_key, pv_val in parsed_p.items():
+                                    is_masked_param = (
+                                        redact_actor_obj is not None
+                                        and pk_key in combined_masked_map
+                                        and redact_actor_obj.role not in combined_masked_map[pk_key]
+                                    )
+                                    if is_masked_param:
+                                        redacted_p_dict[pk_key] = "***MASKED***"
+                                        raw_sec = str(pv_val or "").strip()
+                                        if len(raw_sec) >= 3:
+                                            masked_secret_values.append(raw_sec)
+                                    if len(params_preview) >= 10:
+                                        continue
+                                    if pv_val is None or (isinstance(pv_val, str) and not pv_val.strip()):
+                                        continue
+                                    if valid_preview_keys and str(pk_key) not in valid_preview_keys:
+                                        continue
+                                    p_lbl = ""
+                                    for otn in action_ot_names:
+                                        cand_lbl = str(field_overrides.get(f"{otn}.{pk_key}") or "").strip()
+                                        if cand_lbl:
+                                            p_lbl = cand_lbl
+                                            break
+                                    if not p_lbl:
+                                        p_lbl = str(field_labels.get(pk_key) or "").strip() or str(pk_key)
+                                    val_str = (
+                                        "🔒 仅授权可见"
+                                        if is_masked_param
+                                        else "是"
+                                        if pv_val is True
+                                        else "否"
+                                        if pv_val is False
+                                        else str(pv_val).strip()
+                                    )
+                                    if not is_masked_param and isinstance(pv_val, str) and val_str:
+                                        ref_ot = ""
+                                        for otn in action_ot_names:
+                                            ocls = self.service.runtime.spec.object_types.get(otn)
+                                            ofld = getattr(ocls, "model_fields", {}).get(pk_key) if ocls is not None else None
+                                            if ofld is not None:
+                                                meta = extract_object_property_meta(ofld)
+                                                if meta is not None and meta[0]:
+                                                    ref_ot = meta[0]
+                                                    break
+                                        if not ref_ot and req_act_def is not None:
+                                            ap_fld = getattr(req_act_def.params, "model_fields", {}).get(pk_key)
+                                            if ap_fld is not None:
+                                                meta = extract_object_property_meta(ap_fld)
+                                                if meta is not None and meta[0]:
+                                                    ref_ot = meta[0]
+                                        if not ref_ot:
+                                            action_ref_ots: set[str] = set()
+                                            for spec_act in self.service.runtime.spec.actions.values():
+                                                p_cls = getattr(spec_act, "params", None)
+                                                p_fld = getattr(p_cls, "model_fields", {}).get(pk_key) if p_cls is not None else None
+                                                if p_fld is not None:
+                                                    meta = extract_object_property_meta(p_fld)
+                                                    if meta is not None and meta[0]:
+                                                        action_ref_ots.add(meta[0])
+                                            if len(action_ref_ots) == 1:
+                                                ref_ot = next(iter(action_ref_ots))
+                                        if not ref_ot:
+                                            for ot_cand, ot_cand_cls in self.service.runtime.spec.object_types.items():
+                                                try:
+                                                    if ot_cand_cls.primary_key_name() == pk_key:
+                                                        ref_ot = ot_cand
+                                                        break
+                                                except Exception:
+                                                    pass
+                                        if ref_ot:
+                                            friendly = self._resolve_friendly_title(ref_ot, val_str)
+                                            if friendly and friendly != val_str:
+                                                val_str = f"{friendly}（{val_str}）"
+                                    params_preview.append(
+                                        {"key": str(pk_key), "label": p_lbl, "value": val_str}
+                                    )
+                                if redact_actor_obj is not None and redacted_p_dict != parsed_p:
+                                    wdict["requested_params_json"] = json.dumps(redacted_p_dict, ensure_ascii=False)
+                        if redact_actor_obj is not None:
+                            uniq_secrets = sorted(set(masked_secret_values), key=len, reverse=True)
+                            for text_fld in (
+                                "title",
+                                "message",
+                                "summary",
+                                "description",
+                                "copilot_advice",
+                                "resolution_note",
+                            ):
+                                if wdict.get(text_fld):
+                                    tval = str(wdict[text_fld])
+                                    for sec_val in uniq_secrets:
+                                        if sec_val and sec_val in tval:
+                                            tval = tval.replace(sec_val, "🔒 仅授权可见")
+                                    wdict[text_fld] = redact_text_for_caller(
+                                        self.service.runtime, redact_actor_obj, tval
+                                    )
+                        _raw_tid = str(wdict.get("target_object_id") or "").strip()
+                        if tgt_ot and _raw_tid:
+                            _t_friendly = self._resolve_friendly_title(tgt_ot, _raw_tid)
+                            _t_val = f"{_t_friendly}（{_raw_tid}）" if _t_friendly and _t_friendly != _raw_tid else _raw_tid
+                            wdict["target_object_display"] = f"{tgt_ot_lbl} · {_t_val}" if tgt_ot_lbl else _t_val
+                        wdict["sender_role_label"] = sender_lbl
+                        wdict["assignee_role_label"] = assignee_lbl
+                        wdict["status_label"] = st_lbl
+                        wdict["requested_action_label"] = req_act_lbl
+                        wdict["requested_params_preview"] = params_preview
+                        wdict["target_object_type_label"] = tgt_ot_lbl
                         inbox_items.append(wdict)
 
         roles_list: list[dict[str, Any]] = []
         external_roles: list[dict[str, Any]] = []
         window_roles: list[dict[str, Any]] = []
+        disp_for_wb = self.service._merged_display()
         for r in bp.get("roles") or ():
             rname = str(r.get("name") or "")
             rdef = self.service.runtime.spec.roles.get(rname)
+            r_kind = str(r.get("kind") or "internal")
+            wb_caps: list[dict[str, Any]] = []
+            if r_kind == "internal" and rdef is not None:
+                try:
+                    wb_contract = describe_role_workbench(
+                        self.service.runtime.spec, rname, display=disp_for_wb
+                    )
+                    wb_caps = [
+                        {
+                            "capability_id": c.capability_id,
+                            "label_zh": c.label_zh,
+                            "category": c.category,
+                            "mutating": bool(c.mutating),
+                        }
+                        for c in wb_contract.capabilities
+                    ]
+                except Exception:
+                    wb_caps = []
             r_entry = {
                 "name": rname,
                 "display_label": str(r.get("display_label") or rname),
-                "kind": str(r.get("kind") or "internal"),
+                "description": str(getattr(rdef, "description", "") or r.get("description") or ""),
+                "kind": r_kind,
                 "accepts_external": bool(r.get("accepts_external", False)),
                 "allowed_target_roles": list(getattr(rdef, "allowed_target_roles", ()) or ()),
                 "allowed_delegate_roles": list(getattr(rdef, "allowed_delegate_roles", ()) or ()),
+                "disclosure_view": str(getattr(rdef, "disclosure_view", "") or ""),
+                "sop": str(getattr(rdef, "sop", "") or r.get("sop") or "") if r_kind == "internal" else "",
+                "workbench_capabilities": wb_caps,
             }
             roles_list.append(r_entry)
             if r_entry["kind"] == "external":
                 external_roles.append(r_entry)
             elif r_entry["accepts_external"]:
                 window_roles.append(r_entry)
+
+        spec_live = self.service.runtime.spec
+        action_by_ef: dict[str, list[dict[str, str]]] = {}
+        for ea in enriched_actions:
+            if ea["action_kind"] == "work_item":
+                continue
+            ef_name = str(ea.get("edit_function") or "")
+            if ef_name:
+                action_by_ef.setdefault(ef_name, []).append(
+                    {"name": ea["name"], "display_label": ea["display_label"]}
+                )
+
+        functions_list: list[dict[str, Any]] = []
+        for fn_name, fn_def in sorted(spec_live.functions.items()):
+            pfields = (
+                list(fn_def.params.model_fields.keys())
+                if hasattr(fn_def.params, "model_fields")
+                else []
+            )
+            pschema = (
+                fn_def.params.model_json_schema()
+                if hasattr(fn_def.params, "model_json_schema")
+                else {"type": "object", "properties": {}, "required": []}
+            )
+            functions_list.append(
+                {
+                    "name": fn_name,
+                    "kind": "query",
+                    "read_only": bool(getattr(fn_def, "read_only", True)),
+                    "description": str(getattr(fn_def, "description", "") or ""),
+                    "params": pfields,
+                    "params_schema": pschema,
+                    "touched_object_types": [],
+                    "touched_object_labels": [],
+                    "bound_actions": [],
+                }
+            )
+        for ef_name, ef_def in sorted(spec_live.edit_functions.items()):
+            ef_touched = list(getattr(ef_def, "touched_object_types", ()) or ())
+            if ef_touched == ["WorkItem"] or ef_name.endswith("_work_item") or ef_name in (
+                "create_work_item",
+                "delegate_work_item",
+                "complete_work_item",
+                "reject_work_item",
+                "cancel_work_item",
+                "work_item_create",
+                "work_item_delegate",
+                "work_item_complete",
+                "work_item_reject",
+                "work_item_cancel",
+            ):
+                continue
+            pfields = (
+                list(ef_def.params.model_fields.keys())
+                if hasattr(ef_def.params, "model_fields")
+                else []
+            )
+            functions_list.append(
+                {
+                    "name": ef_name,
+                    "kind": "edit",
+                    "read_only": False,
+                    "description": str(getattr(ef_def, "description", "") or ""),
+                    "params": pfields,
+                    "touched_object_types": ef_touched,
+                    "touched_object_labels": [
+                        ot_by_name[t]["display_label"] if t in ot_by_name else t
+                        for t in ef_touched
+                    ],
+                    "bound_actions": action_by_ef.get(ef_name, []),
+                }
+            )
+
+        automations_list: list[dict[str, Any]] = []
+        for au_name, au_def in sorted(spec_live.automations.items()):
+            wot = str(getattr(au_def, "watch_object_type", "") or "")
+            automations_list.append(
+                {
+                    "name": au_name,
+                    "watch_object_type": wot,
+                    "watch_object_label": ot_by_name[wot]["display_label"]
+                    if wot in ot_by_name
+                    else wot,
+                    "description": str(getattr(au_def, "description", "") or ""),
+                }
+            )
+
+        disp_invariants = merged_disp.get("invariants") or {}
+
+        def _humanize_invariant_label(inv_name: str, desc: str) -> str:
+            explicit = str(disp_invariants.get(inv_name) or "").strip()
+            if explicit:
+                return explicit
+            clean_name = str(inv_name or "").strip()
+            if clean_name and re.search(r"[\u4e00-\u9fff]", clean_name):
+                return clean_name
+            first_sent = re.split(r"[。；;\n]", str(desc or "").strip())[0].strip(" ：:，,")
+            if 2 <= len(first_sent) <= 22:
+                return first_sent
+            if len(first_sent) > 22:
+                clause = re.split(r"[，,]", first_sent)[0].strip()
+                if 4 <= len(clause) <= 22:
+                    return clause
+                return first_sent[:20].rstrip() + "…"
+            return "业务底线规则"
+
+        invariants_list: list[dict[str, Any]] = []
+        for inv_name, inv_def in sorted(spec_live.invariants.items()):
+            if has_domain_ots and str(inv_name).startswith("work_item_"):
+                continue
+            inv_desc = str(getattr(inv_def, "description", "") or "")
+            invariants_list.append(
+                {
+                    "name": inv_name,
+                    "display_label": _humanize_invariant_label(inv_name, inv_desc),
+                    "kind": "state",
+                    "code": str(getattr(inv_def, "code", "") or ""),
+                    "description": inv_desc,
+                }
+            )
+        for tinv_name, tinv_def in sorted(spec_live.transition_invariants.items()):
+            if has_domain_ots and str(tinv_name).startswith("work_item_"):
+                continue
+            tinv_desc = str(getattr(tinv_def, "description", "") or "")
+            invariants_list.append(
+                {
+                    "name": tinv_name,
+                    "display_label": _humanize_invariant_label(tinv_name, tinv_desc),
+                    "kind": "transition",
+                    "code": str(getattr(tinv_def, "code", "") or ""),
+                    "description": tinv_desc,
+                }
+            )
 
         ws_state = self.service.builder_workspace.get_state()
         ont_list = self._tool_list_ontologies()
@@ -4128,6 +5459,72 @@ class BuilderMCPServer:
             active_inst_snap, inst_list_snap = self._get_instances_state_unlocked(
                 current_fp=bp_fp_str
             )
+            eff_mdir = self._active_model_dir_unlocked()
+            eff_iid_snap = str(active_inst_snap.get("instance_id") or self._active_instance_id or "main")
+            mounted_list_snap = self.actor_adapters.list_mounted(eff_mdir, eff_iid_snap)
+            mounted_actors_snap = self.actor_adapters.serialize_for_snapshot(
+                self.service.runtime.spec,
+                eff_mdir,
+                eff_iid_snap,
+                display=disp_for_wb,
+            )
+            reg_adapters_snap = self.actor_adapters.list_adapter_kinds()
+            actor_role_by_id_snap = {
+                str(a.get("actor_id") or ""): str(a.get("role") or "")
+                for a in demo_actors
+                if a.get("actor_id") and a.get("role")
+            }
+            actor_name_by_id_snap = {
+                str(a.get("actor_id") or ""): str(a.get("display_name") or a.get("actor_id") or "")
+                for a in demo_actors
+                if a.get("actor_id")
+            }
+            for _m_item in mounted_list_snap:
+                actor_role_by_id_snap[_m_item.actor_id] = _m_item.role
+                actor_name_by_id_snap[_m_item.actor_id] = _m_item.display_name or _m_item.actor_id
+            copilot_advice_by_item: dict[str, str] = {}
+            for _m_item in mounted_list_snap:
+                for _wid_k, _w_info in (_m_item.handled_work_items or {}).items():
+                    if not isinstance(_w_info, Mapping):
+                        continue
+                    if _m_item.autonomy_mode == "COPILOT" or str(_w_info.get("status") or "") == "copilot_advice":
+                        _adv_txt = str(_w_info.get("summary") or "").strip()
+                        if _adv_txt:
+                            copilot_advice_by_item[str(_wid_k)] = _adv_txt
+            for _wi in inbox_items:
+                _wid_str = str(_wi.get("item_id") or "").strip()
+                _wi["copilot_advice"] = copilot_advice_by_item.get(_wid_str, "")
+                _res_aid = str(_wi.get("resolved_by_actor_id") or "").strip()
+                _wi["resolved_by_label"] = actor_name_by_id_snap.get(_res_aid, _res_aid) if _res_aid else ""
+                _clm_aid = str(_wi.get("claimed_by_actor_id") or "").strip()
+                _wi["claimed_by_label"] = actor_name_by_id_snap.get(_clm_aid, _clm_aid) if _clm_aid else ""
+                _req_aid = str(_wi.get("requester_actor_id") or "").strip()
+                _up_st = str(_wi.get("status") or "OPEN").strip().upper()
+                _is_actionable_st = _up_st in ("OPEN", "CLAIMED", "IN_PROGRESS", "ESCALATED", "SLA_BREACHED")
+                _role_ok = (view_actor.role in self.service.admin_roles) or (
+                    str(_wi.get("assignee_role") or "") == view_actor.role
+                )
+                _not_other_claim = (
+                    (not _clm_aid)
+                    or (_clm_aid == view_actor.actor_id)
+                    or (view_actor.role in self.service.admin_roles)
+                )
+                _card_kind = str(_wi.get("card_kind") or "EXECUTION").strip().upper()
+                _sod_blocked = (_card_kind == "APPROVAL") and bool(_req_aid) and (_req_aid == view_actor.actor_id)
+                _wi["can_claim"] = bool(_up_st == "OPEN" and _role_ok and not _clm_aid and not _sod_blocked)
+                _wi["can_complete"] = bool(_is_actionable_st and _role_ok and _not_other_claim and not _sod_blocked)
+                _wi["can_reject"] = bool(_is_actionable_st and _role_ok and _not_other_claim and not _sod_blocked)
+                _has_explicit_sender = any(
+                    str(_wi.get(k) or "").strip()
+                    for k in ("sender_role", "origin_role", "external_role", "from_role")
+                )
+                if not _has_explicit_sender and _wi.get("sender_role_label") == "外部客户":
+                    _ext_ref = str(_wi.get("external_ref") or "")
+                    _req_role = actor_role_by_id_snap.get(_req_aid, "")
+                    if not _req_role and _req_aid.startswith("rp-"):
+                        _req_role = _req_aid[3:]
+                    if _req_role and not _ext_ref.startswith("counter_session:"):
+                        _wi["sender_role_label"] = role_label_map.get(_req_role, _req_role)
         resolved_base = (
             (base_url or "").rstrip("/")
             or (self.preview_base_url or "").rstrip("/")
@@ -4155,9 +5552,22 @@ class BuilderMCPServer:
                 "clearance_tags": sorted(view_actor.clearance_tags),
             },
             "demo_actors": demo_actors,
+            "mounted_actors": mounted_actors_snap,
+            "registered_adapter_kinds": reg_adapters_snap,
             "roles": roles_list,
             "external_roles": external_roles,
             "window_roles": window_roles,
+            "views": [
+                {
+                    "name": v.name,
+                    "description": v.description,
+                    "object_types": list(v.object_types),
+                    "actions": list(v.actions),
+                    "roles": list(v.roles),
+                    "include_reachable_objects": bool(v.include_reachable_objects),
+                }
+                for v in self.service.runtime.spec.views.values()
+            ],
             "status_labels": status_labels,
             "object_types": enriched_ots,
             "links": [
@@ -4171,9 +5581,100 @@ class BuilderMCPServer:
                 for l in (bp.get("links") or ())
             ],
             "actions": enriched_actions,
+            "functions": functions_list,
+            "automations": automations_list,
+            "invariants": invariants_list,
             "visible_counts_by_type": visible_counts_by_type,
             "visible_records_by_type": visible_records_by_type,
             "inbox_items": inbox_items,
+        }
+
+    def _call_studio_function(
+        self,
+        actor: Actor,
+        args: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        fn_name = str(args.get("function_name") or args.get("name") or "").strip()
+        if not fn_name:
+            raise InvariantError("function_name is required", code="INVALID_PARAMETER")
+        raw_params = args.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, Mapping):
+            params = dict(raw_params)
+        else:
+            raise InvariantError("params must be an object", code="INVALID_PARAMETER")
+
+        req_aid = str(args.get("actor_id") or "").strip()
+        req_inst = str(args.get("instance_id") or "").strip()
+        with self._lock, self.service._lock:
+            if req_aid:
+                prof = self.service._demo_profiles.get(req_aid)
+                if prof is None:
+                    raise ObjectNotFoundError(f"actor_id {req_aid!r} not found")
+                view_actor = prof.to_actor(self.service.org_directory)
+            else:
+                view_actor = actor
+
+            rdef = self.service.runtime.spec.roles.get(view_actor.role)
+            if rdef is not None and rdef.kind == "external":
+                raise PermissionDeniedError(
+                    "外部角色不可直接调用内部只读函数",
+                    code="EXTERNAL_FUNCTION_FORBIDDEN",
+                )
+
+            rt_fn_actor = (
+                Actor(
+                    actor_id=view_actor.actor_id,
+                    role="system",
+                    clearance_tags=set(view_actor.clearance_tags),
+                    display_name=view_actor.display_name,
+                    actor_kind=view_actor.actor_kind,
+                )
+                if view_actor.role in self.service.admin_roles
+                else view_actor
+            )
+            spec_live = self.service.runtime.spec
+            if fn_name not in spec_live.functions:
+                raise ObjectNotFoundError(f"function {fn_name!r} not found")
+
+            target_rt = self.service.runtime
+            temp_rt: OntologyRuntime | None = None
+            try:
+                if req_inst and self._active_model_dir_unlocked() is not None:
+                    mdir = self._active_model_dir_unlocked()
+                    assert mdir is not None
+                    active_inst_info, _ = self._get_instances_state_unlocked()
+                    cur_inst = str(active_inst_info.get("instance_id") or "main")
+                    if req_inst != cur_inst:
+                        inst_db = mdir / "instances" / f"{req_inst}.db"
+                        if not inst_db.is_file():
+                            raise ObjectNotFoundError(f"instance_id {req_inst!r} not found")
+                        temp_rt = OntologyRuntime(spec_live, db_path=str(inst_db))
+                        target_rt = temp_rt
+                raw_out = target_rt.call_function(fn_name, params, actor=rt_fn_actor)
+            finally:
+                if temp_rt is not None:
+                    temp_rt.close()
+
+        def _json_safe(val: Any) -> Any:
+            if hasattr(val, "model_dump"):
+                return val.model_dump(mode="json")
+            if isinstance(val, Mapping):
+                return {str(k): _json_safe(v) for k, v in val.items()}
+            if isinstance(val, (list, tuple, set)):
+                return [_json_safe(v) for v in val]
+            if isinstance(val, (str, int, float, bool)) or val is None:
+                return val
+            return str(val)
+
+        return {
+            "ok": True,
+            "function_name": fn_name,
+            "actor_id": view_actor.actor_id,
+            "role": view_actor.role,
+            "params": params,
+            "result": _json_safe(raw_out),
         }
 
     def _execute_governed_object_query(
@@ -4628,9 +6129,16 @@ class BuilderMCPServer:
         base_url: str | None = None,
     ) -> dict[str, Any]:
         vkind = str(args.get("view_kind") or "domain_graph").strip().lower()
-        if vkind not in ("domain_graph", "state_flow", "object_view", "actions", "roles"):
+        if vkind not in (
+            "domain_graph",
+            "state_flow",
+            "object_view",
+            "reception_counter",
+            "actions",
+            "roles",
+        ):
             raise InvariantError(
-                f"invalid view_kind {vkind!r}; expected domain_graph|state_flow|object_view|actions|roles",
+                f"invalid view_kind {vkind!r}; expected domain_graph|state_flow|object_view|reception_counter|actions|roles",
                 code="INVALID_PARAMETER",
             )
         focus_ot = str(args.get("object_type") or "").strip() or None
@@ -4639,10 +6147,143 @@ class BuilderMCPServer:
         focus_oid = str(args.get("object_id") or "").strip() or None
         req_aid = str(args.get("actor_id") or "").strip() or None
         caption = str(args.get("caption_zh") or "").strip()
+        if vkind == "reception_counter":
+            req_iid = str(args.get("instance_id") or "scratch").strip().lower()
+            if req_iid == "scratch" and self._active_instance_id != "scratch":
+                try:
+                    existing_iids = {
+                        str(x.get("instance_id") or "")
+                        for x in (self._tool_manage_instances({"op": "list"}).get("instances") or ())
+                    }
+                    if "scratch" not in existing_iids:
+                        self._tool_manage_instances(
+                            {
+                                "op": "clone",
+                                "source_instance_id": "main",
+                                "instance_id": "scratch",
+                                "kind": "scratch",
+                                "title_zh": "演练账本",
+                            }
+                        )
+                    self._tool_manage_instances({"op": "switch", "instance_id": "scratch"})
+                except Exception:
+                    pass
+            elif req_iid and req_iid != self._active_instance_id:
+                try:
+                    self._tool_manage_instances({"op": "switch", "instance_id": req_iid})
+                except Exception:
+                    pass
+            snap = self._build_studio_snapshot(actor, actor_id_override=req_aid, base_url=base_url)
+            ext_roles = snap.get("external_roles") or []
+            win_roles = snap.get("window_roles") or []
+            req_ext = str(args.get("external_role") or "").strip()
+            eff_ext = (
+                req_ext
+                if any(r.get("name") == req_ext for r in ext_roles)
+                else (str(ext_roles[0]["name"]) if ext_roles else "")
+            )
+            ext_obj = next((r for r in ext_roles if r.get("name") == eff_ext), None)
+            allowed_targets = list((ext_obj or {}).get("allowed_target_roles") or ())
+            req_counter = str(args.get("counter_role") or "").strip()
+            valid_win_names = [str(w.get("name") or "") for w in win_roles if w.get("name")]
+            if req_counter and req_counter in valid_win_names:
+                eff_counter = req_counter
+            elif allowed_targets:
+                eff_counter = next((t for t in allowed_targets if t in valid_win_names), allowed_targets[0])
+            else:
+                eff_counter = valid_win_names[0] if valid_win_names else ""
+            from open_ontology.counter_protocol import resolve_external_requestable_actions
+
+            req_acts = (
+                resolve_external_requestable_actions(self.service.runtime.spec, eff_ext)
+                if eff_ext
+                else []
+            )
+            out_rc: dict[str, Any] = {
+                "ok": True,
+                "card_type": "oo_reception_counter",
+                "view_kind": "reception_counter",
+                "external_role": eff_ext,
+                "counter_role": eff_counter,
+                "instance_id": str((snap.get("active_instance") or {}).get("instance_id") or self._active_instance_id),
+                "caption_zh": caption,
+                "model_id": snap["active_model"]["model_id"],
+                "title_zh": snap["active_model"]["title_zh"],
+                "health_verdict": snap["active_model"]["health_verdict"],
+                "blueprint_fingerprint": snap["active_model"]["blueprint_fingerprint"],
+                "base_url": snap["base_url"],
+                "requestable_action_count": len(req_acts),
+                "requestable_actions": [a.name for a in req_acts],
+            }
+            if eff_ext and not req_acts:
+                out_rc["warning_zh"] = (
+                    f"⚠️ 外部角色「{eff_ext}」当前没有任何开放申办的入口动作（allow_external_origin=true），"
+                    "用户打开接待柜台后将无法发起申请！若需支持外部提单，请把创建/申请入口动作设回 allow_external_origin=true。"
+                )
+            if len(json.dumps(snap, ensure_ascii=False, default=str).encode("utf-8")) <= 42000:
+                out_rc["studio_snapshot"] = snap
+            return out_rc
         snap = self._build_studio_snapshot(actor, actor_id_override=req_aid, base_url=base_url)
         if vkind == "object_view":
             dom_ots = [o for o in (snap.get("object_types") or ()) if o["name"] != "WorkItem"]
-            eff_ot = focus_ot or (dom_ots[0]["name"] if dom_ots else None)
+            dom_acts = [a for a in (snap.get("actions") or ()) if a.get("action_kind") != "work_item"]
+            dom_ots_ranked = sorted(
+                dom_ots,
+                key=lambda o: (
+                    len(o.get("transitions") or {}) * 10
+                    + sum(1 for a in dom_acts if a.get("primary_object_type") == o["name"])
+                ),
+                reverse=True,
+            )
+            eff_ot = focus_ot or (dom_ots_ranked[0]["name"] if dom_ots_ranked else None)
+            # When actor_id is not explicitly specified, pick the best front-desk / initial-stage internal actor
+            # (prefer actors who can execute create or initial-status actions on eff_ot, or accepts_external window roles)
+            # instead of blindly landing on an arbitrary backend role like QA inspector!
+            if not req_aid:
+                ext_role_names = {str(r.get("name") or "") for r in (snap.get("external_roles") or ())}
+                win_role_names = {
+                    str(r.get("name") or "")
+                    for r in (snap.get("roles") or ())
+                    if r.get("accepts_external")
+                }
+                demo_candidates = [
+                    da
+                    for da in (snap.get("demo_actors") or ())
+                    if str(da.get("actor_id") or "") != "act-admin"
+                    and str(da.get("role") or "") not in ("admin", *ext_role_names)
+                ]
+                if demo_candidates and eff_ot:
+                    ot_obj = next((o for o in dom_ots if o["name"] == eff_ot), None)
+                    init_sts = set((ot_obj or {}).get("initial_statuses") or ())
+                    ot_acts = [a for a in dom_acts if a.get("primary_object_type") == eff_ot]
+                    create_roles = {
+                        r for a in ot_acts if a.get("action_kind") == "create" for r in (a.get("allowed_roles") or ())
+                    }
+                    init_step_roles = {
+                        r
+                        for a in ot_acts
+                        if a.get("action_kind") == "transition"
+                        and init_sts.intersection(a.get("from_statuses") or ())
+                        for r in (a.get("allowed_roles") or ())
+                    }
+                    bypass_role_names = {
+                        str(br)
+                        for a in ot_acts
+                        for g in (a.get("guards") or ())
+                        for br in (g.get("bypass_roles") or ())
+                    }
+                    def _actor_open_score(da: Mapping[str, Any]) -> tuple[int, int, int, int]:
+                        rn = str(da.get("role") or "")
+                        return (
+                            1 if rn in create_roles else 0,
+                            1 if rn in win_role_names else 0,
+                            1 if (rn in init_step_roles and rn not in bypass_role_names) else 0,
+                            1 if rn in init_step_roles else 0,
+                        )
+                    best_da = max(demo_candidates, key=_actor_open_score)
+                    if any(_actor_open_score(best_da)):
+                        req_aid = str(best_da.get("actor_id") or "")
+                        snap = self._build_studio_snapshot(actor, actor_id_override=req_aid, base_url=base_url)
             raw_query = args.get("query")
             raw_filters = args.get("filters")
             if eff_ot:
@@ -4722,6 +6363,646 @@ class BuilderMCPServer:
         if len(json.dumps(snap, ensure_ascii=False, default=str).encode("utf-8")) <= 42000:
             out_payload["studio_snapshot"] = snap
         return out_payload
+
+    def _resolve_studio_external_actor_unlocked(
+        self,
+        external_role: str,
+        *,
+        actor_id: str | None = None,
+        clearance_tags: Sequence[str] | None = None,
+    ) -> Actor:
+        clean_role = str(external_role or "").strip()
+        rdef = self.service.runtime.spec.roles.get(clean_role)
+        if rdef is None or rdef.kind != "external":
+            raise InvariantError(
+                f"role {clean_role!r} is not a declared external role",
+                code="INVALID_PARAMETER",
+            )
+        clean_aid = str(actor_id or "").strip()
+        tags = {str(t).strip() for t in (clearance_tags or ()) if str(t).strip()}
+        if not clean_aid:
+            for prof in self.service._demo_profiles.values():
+                if prof.role == clean_role:
+                    clean_aid = prof.actor_id
+                    if not tags:
+                        tags = set(prof.clearance_tags or ())
+                    break
+        if not clean_aid:
+            clean_aid = f"ext-{clean_role}"
+        disp = self.service._merged_display()
+        rlbl = str((disp.get("roles") or {}).get(clean_role) or clean_role)
+        return Actor(
+            actor_id=clean_aid,
+            role=clean_role,
+            clearance_tags=tags,
+            display_name=rlbl,
+            actor_kind="human",
+        )
+
+    def _negotiation_labels_payload(self) -> dict[str, Any]:
+        disp = self.service._merged_display()
+        return {
+            "objects": dict(disp.get("objects") or {}),
+            "fields": dict(disp.get("fields") or {}),
+            "field_overrides": dict(disp.get("field_overrides") or {}),
+            "actions": dict(disp.get("actions") or {}),
+            "roles": dict(disp.get("roles") or {}),
+            "statuses": dict(disp.get("statuses") or {}),
+        }
+
+    def _studio_negotiation_open(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ext_role = str(body.get("external_role") or "").strip()
+            counter_role = str(body.get("counter_role") or "").strip()
+            intent_text = str(body.get("intent_text") or body.get("message") or "").strip()
+            req_iid = body.get("instance_id")
+            raw_peer = body.get("peer_data")
+            peer_obj = (
+                PeerMasterData.model_validate(raw_peer)
+                if isinstance(raw_peer, Mapping) and raw_peer
+                else None
+            )
+            ext_actor = self._resolve_studio_external_actor_unlocked(
+                ext_role,
+                actor_id=str(body.get("actor_id") or "").strip() or None,
+                clearance_tags=body.get("clearance_tags") if isinstance(body.get("clearance_tags"), list) else None,
+            )
+            target_rt, eff_iid, should_close = self._open_roleplay_runtime_unlocked(req_iid)
+            try:
+                turn = self._negotiation.open_session(
+                    target_rt,
+                    ext_actor,
+                    counter_role,
+                    intent_text,
+                    peer_data=peer_obj,
+                    world_id=f"{self.service.builder_workspace.model_id}:{eff_iid}",
+                )
+                sess = self._negotiation.get_session(turn.session_id)
+                return {
+                    "ok": True,
+                    "instance_id": eff_iid,
+                    "session": sess.model_dump(mode="json"),
+                    "turn": turn.model_dump(mode="json"),
+                    "labels": self._negotiation_labels_payload(),
+                }
+            finally:
+                if should_close:
+                    target_rt.close()
+
+    def _studio_negotiation_exchange(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            session_id = str(body.get("session_id") or "").strip()
+            if not session_id:
+                raise InvariantError("session_id is required", code="INVALID_PARAMETER")
+            sess_existing = self._negotiation.get_session(session_id)
+            ext_role = str(body.get("external_role") or sess_existing.external_actor.role).strip()
+            ext_actor = self._resolve_studio_external_actor_unlocked(
+                ext_role,
+                actor_id=str(body.get("actor_id") or sess_existing.external_actor.actor_id).strip(),
+                clearance_tags=sorted(sess_existing.external_actor.clearance_tags),
+            )
+            raw_peer = body.get("peer_data")
+            peer_obj = (
+                PeerMasterData.model_validate(raw_peer)
+                if isinstance(raw_peer, Mapping) and raw_peer
+                else None
+            )
+            raw_refs = body.get("referenced_records")
+            parsed_refs: list[tuple[str, str, int]] | None = None
+            if isinstance(raw_refs, list):
+                parsed_refs = [
+                    (str(item[0]), str(item[1]), int(item[2]))
+                    for item in raw_refs
+                    if isinstance(item, (list, tuple)) and len(item) == 3
+                ]
+            raw_params = body.get("proposed_params")
+            req_iid = body.get("instance_id")
+            target_rt, eff_iid, should_close = self._open_roleplay_runtime_unlocked(req_iid)
+            try:
+                turn = self._negotiation.exchange_turn(
+                    target_rt,
+                    session_id,
+                    ext_actor,
+                    str(body.get("utterance") or body.get("message") or ""),
+                    peer_data=peer_obj,
+                    target_action=str(body.get("target_action") or "").strip() or None,
+                    proposed_params=dict(raw_params) if isinstance(raw_params, Mapping) else None,
+                    referenced_records=parsed_refs,
+                    display=self.service._merged_display(),
+                )
+                sess = self._negotiation.get_session(session_id)
+                return {
+                    "ok": True,
+                    "instance_id": eff_iid,
+                    "session": sess.model_dump(mode="json"),
+                    "turn": turn.model_dump(mode="json"),
+                    "labels": self._negotiation_labels_payload(),
+                }
+            finally:
+                if should_close:
+                    target_rt.close()
+
+    async def _studio_negotiation_exchange_async(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock, self.service._lock:
+            session_id = str(body.get("session_id") or "").strip()
+            if not session_id:
+                raise InvariantError("session_id is required", code="INVALID_PARAMETER")
+            sess_existing = self._negotiation.get_session(session_id)
+            ext_role = str(body.get("external_role") or sess_existing.external_actor.role).strip()
+            ext_actor = self._resolve_studio_external_actor_unlocked(
+                ext_role,
+                actor_id=str(body.get("actor_id") or sess_existing.external_actor.actor_id).strip(),
+                clearance_tags=sorted(sess_existing.external_actor.clearance_tags),
+            )
+            raw_peer = body.get("peer_data")
+            peer_obj = (
+                PeerMasterData.model_validate(raw_peer)
+                if isinstance(raw_peer, Mapping) and raw_peer
+                else None
+            )
+            raw_refs = body.get("referenced_records")
+            parsed_refs: list[tuple[str, str, int]] | None = None
+            if isinstance(raw_refs, list):
+                parsed_refs = [
+                    (str(item[0]), str(item[1]), int(item[2]))
+                    for item in raw_refs
+                    if isinstance(item, (list, tuple)) and len(item) == 3
+                ]
+            raw_params = body.get("proposed_params")
+            req_iid = body.get("instance_id")
+            _rt_probe, eff_iid, should_close_probe = self._open_roleplay_runtime_unlocked(req_iid)
+            if should_close_probe:
+                _rt_probe.close()
+            display_snap = self.service._merged_display()
+            mdir = self._active_model_dir_unlocked()
+            model_title = str(self.service.builder_workspace.title_zh or self.service.app_title or "")
+
+        outcome = await self.actor_adapters.dispatch_counter_turn(
+            protocol=self._negotiation,
+            session_id=session_id,
+            external_actor=ext_actor,
+            utterance=str(body.get("utterance") or body.get("message") or ""),
+            run_with_runtime=lambda fn: self._run_with_active_or_instance_runtime(req_iid, fn),
+            mdir=mdir,
+            instance_id=eff_iid,
+            peer_data=peer_obj,
+            target_action=str(body.get("target_action") or "").strip() or None,
+            proposed_params=dict(raw_params) if isinstance(raw_params, Mapping) else None,
+            referenced_records=parsed_refs,
+            display=display_snap,
+            agent_mode=str(body.get("agent_mode") or "auto"),
+            model_title=model_title,
+        )
+        return {
+            "ok": True,
+            "instance_id": eff_iid,
+            "session": outcome.session.model_dump(mode="json"),
+            "turn": outcome.turn.model_dump(mode="json"),
+            "labels": self._negotiation_labels_payload(),
+            "agent_mode_used": outcome.mode_used,
+            "model_used": outcome.model_used,
+            "tool_calls_count": outcome.tool_calls_count,
+        }
+
+    def _studio_negotiation_confirm(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock, self.service._lock:
+            session_id = str(body.get("session_id") or "").strip()
+            if not session_id:
+                raise InvariantError("session_id is required", code="INVALID_PARAMETER")
+            sess_existing = self._negotiation.get_session(session_id)
+            ext_role = str(body.get("external_role") or sess_existing.external_actor.role).strip()
+            ext_actor = self._resolve_studio_external_actor_unlocked(
+                ext_role,
+                actor_id=str(body.get("actor_id") or sess_existing.external_actor.actor_id).strip(),
+                clearance_tags=sorted(sess_existing.external_actor.clearance_tags),
+            )
+            proposal_id = str(body.get("proposal_id") or "").strip()
+            proposal_digest = str(body.get("proposal_digest") or "").strip()
+            idem_key = str(body.get("idempotency_key") or "").strip() or f"idem-{proposal_id}"
+            req_iid = body.get("instance_id")
+            target_rt, eff_iid, should_close = self._open_roleplay_runtime_unlocked(req_iid)
+            try:
+                result = self._negotiation.confirm_and_materialize(
+                    target_rt,
+                    session_id,
+                    ext_actor,
+                    proposal_id,
+                    proposal_digest,
+                    idem_key,
+                )
+                if result.materialized and not result.replayed:
+                    self.service._preview_cache.clear()
+                    if not should_close:
+                        self._persist_active_model_unlocked()
+                sess = self._negotiation.get_session(session_id)
+                return {
+                    "ok": result.ok,
+                    "instance_id": eff_iid,
+                    "result": result.model_dump(mode="json"),
+                    "session": sess.model_dump(mode="json"),
+                    "labels": self._negotiation_labels_payload(),
+                }
+            finally:
+                if should_close:
+                    target_rt.close()
+
+    async def _studio_negotiation_confirm_async(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        payload = self._studio_negotiation_confirm(body)
+        res_info = payload.get("result") or {}
+        wid = str(res_info.get("work_item_id") or "").strip()
+        if res_info.get("materialized") and wid:
+            with self._lock, self.service._lock:
+                mdir = self._active_model_dir_unlocked()
+                eff_iid = str(payload.get("instance_id") or self._active_instance_id or "main")
+                disp_snap = self.service._merged_display()
+                m_title = str(self.service.builder_workspace.title_zh or self.service.app_title or "")
+            try:
+                auto_res = await self.actor_adapters.dispatch_inbox_events(
+                    mdir=mdir,
+                    instance_id=eff_iid,
+                    run_with_runtime=lambda fn: self._run_with_active_or_instance_runtime(eff_iid, fn),
+                    seed_item_ids=[wid],
+                    display=disp_snap,
+                    model_title=m_title,
+                )
+                payload["auto_dispatched"] = auto_res
+                if auto_res.get("processed_count", 0) > 0:
+                    with self._lock, self.service._lock:
+                        self.service._preview_cache.clear()
+            except Exception as exc:
+                payload["auto_dispatched"] = {"ok": False, "error": str(exc), "processed_count": 0}
+        return payload
+
+    def _studio_role_sop(self, actor: Actor, body: Mapping[str, Any]) -> dict[str, Any]:
+        if not self.service.allow_live_builder_edit:
+            raise InvariantError(
+                "live builder edits are disabled on this server",
+                code=BUILDER_LIVE_EDIT_DISABLED,
+            )
+        rname = str(body.get("role") or body.get("name") or "").strip()
+        if not rname:
+            raise InvariantError("role is required", code="INVALID_PARAMETER")
+        sop_text = str(body.get("sop") or "")
+        res = self._tool_apply_op(actor, {"op": "set_role_sop", "role": rname, "sop": sop_text})
+        snap = self._build_studio_snapshot(actor)
+        role_entry = next((r for r in (snap.get("roles") or ()) if r.get("name") == rname), None)
+        return {
+            "ok": True,
+            "role": rname,
+            "sop": role_entry.get("sop", "") if role_entry else sop_text.strip(),
+            "role_entry": role_entry,
+            "applied": res.get("applied"),
+            "studio_snapshot": snap,
+        }
+
+    async def _studio_actors_manage_async(self, actor: Actor, body: Mapping[str, Any]) -> dict[str, Any]:
+        del actor
+        op = str(body.get("op") or "list").strip().lower()
+        if op not in ("list", "add", "remove") and not self.service.allow_live_builder_edit and op != "history":
+            raise InvariantError(
+                "live actor adapter configuration is disabled on this server",
+                code=BUILDER_LIVE_EDIT_DISABLED,
+            )
+        if op == "history":
+            with self._lock, self.service._lock:
+                mdir = self._active_model_dir_unlocked()
+                iid = str(body.get("instance_id") or self._active_instance_id or "main").strip().lower() or "main"
+                aid = str(body.get("actor_id") or "").strip()
+                mounted = self.actor_adapters.get_mounted(mdir, iid, aid)
+                adp = self.actor_adapters.get_adapter(mounted.adapter_kind)
+            hist = await adp.get_history(
+                mounted,
+                instance_id=iid,
+                model_dir=mdir,
+                scope=str(body.get("scope") or "direct"),
+            )
+            return {"ok": True, "op": "history", "actor_id": aid, "instance_id": iid, "history": hist}
+
+        if op == "reset_state":
+            if not self.service.allow_live_builder_edit:
+                raise InvariantError(
+                    "live actor adapter configuration is disabled on this server",
+                    code=BUILDER_LIVE_EDIT_DISABLED,
+                )
+            with self._lock, self.service._lock:
+                mdir = self._active_model_dir_unlocked()
+                iid = str(body.get("instance_id") or self._active_instance_id or "main").strip().lower() or "main"
+                aid = str(body.get("actor_id") or "").strip()
+                mounted = self.actor_adapters.get_mounted(mdir, iid, aid)
+                adp = self.actor_adapters.get_adapter(mounted.adapter_kind)
+            await adp.reset_state(
+                mounted,
+                instance_id=iid,
+                model_dir=mdir,
+                scope=str(body.get("scope") or "direct"),
+            )
+            return {"ok": True, "op": "reset_state", "actor_id": aid, "instance_id": iid}
+
+        if op == "chat":
+            return await self._studio_actors_chat_async(body)
+        if op == "process_inbox":
+            return await self._studio_actors_process_inbox_async(body)
+        if op != "list" and not self.service.allow_live_builder_edit:
+            raise InvariantError(
+                "live builder actor management is disabled on this server",
+                code=BUILDER_LIVE_EDIT_DISABLED,
+            )
+        out = self._tool_manage_actors(body)
+        return out
+
+    async def _studio_actors_chat_async(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock, self.service._lock:
+            mdir = self._active_model_dir_unlocked()
+            req_iid = body.get("instance_id")
+            _rt_p, eff_iid, should_close_p = self._open_roleplay_runtime_unlocked(req_iid)
+            if should_close_p:
+                _rt_p.close()
+            disp_snap = self.service._merged_display()
+            m_title = str(self.service.builder_workspace.title_zh or self.service.app_title or "")
+            aid = str(body.get("actor_id") or "").strip()
+            msg = str(body.get("message") or body.get("utterance") or "").strip()
+            caller_aid = str(body.get("caller_actor_id") or "").strip()
+            caller_actor: Actor | None = None
+            if caller_aid:
+                prof = self.service._demo_profiles.get(caller_aid)
+                if prof is not None:
+                    caller_actor = prof.to_actor(self.service.org_directory)
+                else:
+                    try:
+                        caller_actor = self.actor_adapters.get_mounted(mdir, eff_iid, caller_aid).to_actor()
+                    except Exception:
+                        caller_actor = None
+
+        res = await self.actor_adapters.dispatch_direct_message(
+            mdir=mdir,
+            instance_id=eff_iid,
+            actor_id=aid,
+            message=msg,
+            run_with_runtime=lambda fn: self._run_with_active_or_instance_runtime(req_iid, fn),
+            display=disp_snap,
+            model_title=m_title,
+            caller_actor=caller_actor,
+        )
+        if res.created_work_items:
+            await self.actor_adapters.dispatch_inbox_events(
+                mdir=mdir,
+                instance_id=eff_iid,
+                run_with_runtime=lambda fn: self._run_with_active_or_instance_runtime(req_iid, fn),
+                seed_item_ids=res.created_work_items,
+                display=disp_snap,
+                model_title=m_title,
+            )
+        with self._lock, self.service._lock:
+            self.service._preview_cache.clear()
+        return {
+            "ok": True,
+            "instance_id": eff_iid,
+            "actor_id": aid,
+            "reply": res.reply,
+            "mode_used": res.mode_used,
+            "model_used": res.model_used,
+            "tool_calls_count": res.tool_calls_count,
+            "created_work_items": res.created_work_items,
+            "history": res.history,
+        }
+
+    async def _studio_actors_process_inbox_async(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock, self.service._lock:
+            mdir = self._active_model_dir_unlocked()
+            req_iid = body.get("instance_id")
+            _rt_p, eff_iid, should_close_p = self._open_roleplay_runtime_unlocked(req_iid)
+            if should_close_p:
+                _rt_p.close()
+            disp_snap = self.service._merged_display()
+            m_title = str(self.service.builder_workspace.title_zh or self.service.app_title or "")
+            target_aid = str(body.get("actor_id") or "").strip() or None
+            raw_seeds = body.get("seed_item_ids")
+            seeds = [str(s).strip() for s in raw_seeds] if isinstance(raw_seeds, list) else []
+            allow_pytest = bool(body.get("allow_in_pytest", False))
+
+        res = await self.actor_adapters.dispatch_inbox_events(
+            mdir=mdir,
+            instance_id=eff_iid,
+            run_with_runtime=lambda fn: self._run_with_active_or_instance_runtime(req_iid, fn),
+            seed_item_ids=seeds,
+            target_actor_id=target_aid,
+            display=disp_snap,
+            model_title=m_title,
+            allow_in_pytest=allow_pytest,
+        )
+        with self._lock, self.service._lock:
+            self.service._preview_cache.clear()
+            mounted_now = self.actor_adapters.serialize_for_snapshot(
+                self.service.runtime.spec, mdir, eff_iid, display=disp_snap
+            )
+        return {**res, "instance_id": eff_iid, "mounted_actors": mounted_now}
+
+    def _studio_inbox_resolve(self, actor: Actor, body: Mapping[str, Any]) -> dict[str, Any]:
+        if not self.service.allow_live_builder_edit:
+            raise InvariantError(
+                "live inbox edits are disabled on this server",
+                code=BUILDER_LIVE_EDIT_DISABLED,
+            )
+        item_id = str(body.get("item_id") or "").strip()
+        if not item_id:
+            raise InvariantError("item_id is required", code="INVALID_PARAMETER")
+        decision = str(body.get("decision") or "complete").strip().lower()
+        if decision not in ("claim", "complete", "approve", "accept", "reject", "decline"):
+            raise InvariantError(
+                f"invalid inbox resolve decision {decision!r}",
+                code="INVALID_PARAMETER",
+            )
+        note = str(body.get("note") or body.get("resolution_note") or "").strip()
+        req_aid = str(body.get("actor_id") or "").strip()
+        req_role = str(body.get("actor_role") or "").strip()
+
+        with self._lock, self.service._lock:
+            target_rt, eff_iid, should_close = self._open_roleplay_runtime_unlocked(
+                body.get("instance_id")
+            )
+            try:
+                spec_now = target_rt.spec
+                if req_aid:
+                    prof = self.service._demo_profiles.get(req_aid)
+                    if prof is not None:
+                        exec_actor = prof.to_actor(self.service.org_directory)
+                    elif req_role:
+                        rdef_req = spec_now.roles.get(req_role)
+                        if rdef_req is None:
+                            raise InvariantError(f"unknown role {req_role!r}", code="UNKNOWN_ROLE")
+                        exec_actor = Actor(
+                            actor_id=req_aid,
+                            role=req_role,
+                            actor_kind="human",
+                            clearance_tags={"*"},
+                        )
+                    else:
+                        raise ObjectNotFoundError(f"actor_id {req_aid!r} not found")
+                elif req_role:
+                    rdef_req = spec_now.roles.get(req_role)
+                    if rdef_req is None:
+                        raise InvariantError(f"unknown role {req_role!r}", code="UNKNOWN_ROLE")
+                    exec_actor = Actor(
+                        actor_id=f"rp-{req_role}",
+                        role=req_role,
+                        actor_kind="human",
+                        clearance_tags={"*"},
+                    )
+                else:
+                    exec_actor = actor
+
+                rdef_exec = spec_now.roles.get(exec_actor.role)
+                if rdef_exec is not None and rdef_exec.kind == "external":
+                    raise PermissionDeniedError(
+                        f"external role {exec_actor.role!r} cannot resolve internal inbox items"
+                    )
+
+                res = RoleInbox.resolve_item(
+                    target_rt,
+                    item_id,
+                    decision=decision,
+                    note=note,
+                    actor=exec_actor,
+                    admin_roles=self.service.admin_roles,
+                )
+                self.service._preview_cache.clear()
+                if not should_close:
+                    self._persist_active_model_unlocked()
+
+                merged_disp = self.service._merged_display()
+                obj_labels = dict(merged_disp.get("objects") or {})
+                act_labels = dict(merged_disp.get("actions") or {})
+                created_out: list[dict[str, str]] = []
+                updated_out: list[dict[str, str]] = []
+                seen_created: set[tuple[str, str]] = set()
+                seen_updated: set[tuple[str, str]] = set()
+                wi_seeds: list[str] = []
+                for run_key in ("action_run", "item_run", "cascaded_parent_run"):
+                    run_obj = res.get(run_key)
+                    if not isinstance(run_obj, Mapping):
+                        continue
+                    diff_obj = run_obj.get("object_diff")
+                    if not isinstance(diff_obj, Mapping):
+                        continue
+                    for chg in diff_obj.get("object_changes") or ():
+                        if not isinstance(chg, Mapping):
+                            continue
+                        ot = str(chg.get("object_type") or "").strip()
+                        oid = str(chg.get("object_id") or "").strip()
+                        kind = str(chg.get("kind") or "").strip().lower()
+                        if not ot or not oid:
+                            continue
+                        if ot == "WorkItem":
+                            if kind == "create":
+                                wi_seeds.append(oid)
+                            continue
+                        entry = {
+                            "object_type": ot,
+                            "object_type_label": str(obj_labels.get(ot) or ot),
+                            "object_id": oid,
+                        }
+                        if kind == "create":
+                            if (ot, oid) not in seen_created:
+                                seen_created.add((ot, oid))
+                                created_out.append(entry)
+                        else:
+                            if (ot, oid) not in seen_updated and (ot, oid) not in seen_created:
+                                seen_updated.add((ot, oid))
+                                updated_out.append(entry)
+
+                act_name = str(res.get("action") or "").strip()
+                act_lbl = str(act_labels.get(act_name) or act_name)
+                outcome = str(res.get("outcome") or "").strip().upper()
+                if decision == "claim" or outcome == "CLAIMED":
+                    msg_zh = f"已认领待办事项 {item_id}"
+                elif decision in ("reject", "decline") or outcome == "REJECTED":
+                    msg_zh = f"已驳回待办事项 {item_id}"
+                elif created_out:
+                    first_c = created_out[0]
+                    msg_zh = f"已办结 {item_id}，并生成「{first_c['object_type_label']}」{first_c['object_id']}"
+                elif updated_out:
+                    first_u = updated_out[0]
+                    msg_zh = f"已办结 {item_id}，并更新「{first_u['object_type_label']}」{first_u['object_id']}"
+                else:
+                    msg_zh = f"已办结待办事项 {item_id}"
+
+                return {
+                    "ok": bool(res.get("ok", True)),
+                    "committed": bool(res.get("committed", True)),
+                    "outcome": outcome or str(res.get("status") or ""),
+                    "status": str(res.get("status") or outcome or ""),
+                    "item_id": item_id,
+                    "instance_id": eff_iid,
+                    "action": act_name,
+                    "action_label": act_lbl,
+                    "created": created_out,
+                    "updated": updated_out,
+                    "message": msg_zh,
+                    "_wi_seeds": wi_seeds,
+                }
+            finally:
+                if should_close:
+                    target_rt.close()
+
+    async def _studio_inbox_resolve_async(
+        self, actor: Actor, body: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        payload = self._studio_inbox_resolve(actor, body)
+        wi_seeds = [str(x).strip() for x in (payload.pop("_wi_seeds", None) or ()) if str(x).strip()]
+        if wi_seeds and payload.get("committed"):
+            with self._lock, self.service._lock:
+                mdir = self._active_model_dir_unlocked()
+                eff_iid = str(payload.get("instance_id") or self._active_instance_id or "main")
+                disp_snap = self.service._merged_display()
+                m_title = str(self.service.builder_workspace.title_zh or self.service.app_title or "")
+            try:
+                auto_res = await self.actor_adapters.dispatch_inbox_events(
+                    mdir=mdir,
+                    instance_id=eff_iid,
+                    run_with_runtime=lambda fn: self._run_with_active_or_instance_runtime(eff_iid, fn),
+                    seed_item_ids=wi_seeds,
+                    display=disp_snap,
+                    model_title=m_title,
+                )
+                payload["auto_dispatched"] = auto_res
+                if auto_res.get("processed_count", 0) > 0:
+                    with self._lock, self.service._lock:
+                        self.service._preview_cache.clear()
+            except Exception as exc:
+                payload["auto_dispatched"] = {"ok": False, "error": str(exc), "processed_count": 0}
+        return payload
+
+    def _studio_negotiation_cancel(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            session_id = str(body.get("session_id") or "").strip()
+            if not session_id:
+                raise InvariantError("session_id is required", code="INVALID_PARAMETER")
+            sess_existing = self._negotiation.get_session(session_id)
+            ext_role = str(body.get("external_role") or sess_existing.external_actor.role).strip()
+            ext_actor = self._resolve_studio_external_actor_unlocked(
+                ext_role,
+                actor_id=str(body.get("actor_id") or sess_existing.external_actor.actor_id).strip(),
+                clearance_tags=sorted(sess_existing.external_actor.clearance_tags),
+            )
+            sess = self._negotiation.cancel_session(
+                session_id,
+                ext_actor,
+                reason=str(body.get("reason") or ""),
+            )
+            return {
+                "ok": True,
+                "session": sess.model_dump(mode="json"),
+                "labels": self._negotiation_labels_payload(),
+            }
+
+    def _studio_negotiation_get(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            sess = self._negotiation.get_session(session_id)
+            return {
+                "ok": True,
+                "session": sess.model_dump(mode="json"),
+                "labels": self._negotiation_labels_payload(),
+            }
 
     def _open_roleplay_runtime_unlocked(
         self,
@@ -6853,11 +9134,16 @@ class BuilderMCPServer:
                 and str(args.get("mode") or "open_form").strip().lower() in ("execute_action", "send_work_item")
                 and not bool(args.get("dry_run", False))
             )
+            is_custom_logic_mutation = (
+                tool_name == "builder_custom_logic"
+                and str(args.get("op") or "read").strip().lower() != "read"
+            )
             if (
                 tool_name in _WRITE_TOOLS
                 or is_actor_mutation
                 or is_instance_mutation
                 or is_roleplay_mutation
+                or is_custom_logic_mutation
             ) and not self.service.allow_live_builder_edit:
                 return _format_mcp_text_result(
                     _tool_error_payload(
@@ -6898,6 +9184,8 @@ class BuilderMCPServer:
                 return _format_mcp_text_result(self._tool_apply_op(actor, args), is_error=False)
             if tool_name == "builder_apply_batch":
                 return _format_mcp_text_result(self._tool_apply_batch(actor, args), is_error=False)
+            if tool_name == "builder_custom_logic":
+                return _format_mcp_text_result(self._tool_custom_logic(actor, args), is_error=False)
             if tool_name == "builder_present_view":
                 return _format_mcp_text_result(
                     self._tool_present_view(actor, args, base_url=base_url),
@@ -7445,12 +9733,104 @@ def create_builder_mcp_router(service: ConsoleService) -> APIRouter:
         base_url = f"{req.url.scheme}://{req.url.netloc}" if req.url.netloc else None
         try:
             payload = mcp_server._tool_roleplay(actor, body, base_url=base_url)
+            if payload.get("accepted") and not payload.get("dry_run"):
+                wi_seeds: list[str] = []
+                wi_obj = payload.get("work_item")
+                if isinstance(wi_obj, Mapping) and wi_obj.get("item_id"):
+                    wi_seeds.append(str(wi_obj["item_id"]))
+                for c_item in payload.get("created") or ():
+                    if isinstance(c_item, Mapping) and c_item.get("object_type") == "WorkItem" and c_item.get("object_id"):
+                        wi_seeds.append(str(c_item["object_id"]))
+                if wi_seeds:
+                    with mcp_server._lock, mcp_server.service._lock:
+                        eff_iid = str(payload.get("instance_id") or mcp_server._active_instance_id or "main")
+                        mdir_rp = mcp_server._active_model_dir_unlocked()
+                        disp_rp = mcp_server.service._merged_display()
+                        m_title_rp = str(mcp_server.service.builder_workspace.title_zh or mcp_server.service.app_title or "")
+                    try:
+                        auto_rp = await mcp_server.actor_adapters.dispatch_inbox_events(
+                            mdir=mdir_rp,
+                            instance_id=eff_iid,
+                            run_with_runtime=lambda fn: mcp_server._run_with_active_or_instance_runtime(eff_iid, fn),
+                            seed_item_ids=wi_seeds,
+                            display=disp_rp,
+                            model_title=m_title_rp,
+                        )
+                        payload["auto_dispatched"] = auto_rp
+                    except Exception as exc:
+                        payload["auto_dispatched"] = {"ok": False, "error": str(exc), "processed_count": 0}
             return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
         except OpenOntologyError as exc:
             code = getattr(exc, "code", None) or "BUILDER_OP_REJECTED"
+            err_body = _tool_error_payload(code, str(exc))
+            err_body["accepted"] = False
+            err_body["action_name"] = str(body.get("action_name") or "")
+            err_body["actor_id"] = str(body.get("actor_id") or "")
             return JSONResponse(
                 status_code=400,
+                content=err_body,
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except Exception as exc:
+            err_body = _tool_error_payload("ACTION_VALIDATION_FAILED", str(exc))
+            err_body["accepted"] = False
+            err_body["action_name"] = str(body.get("action_name") or "")
+            err_body["actor_id"] = str(body.get("actor_id") or "")
+            return JSONResponse(
+                status_code=400,
+                content=err_body,
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/function")
+    async def mcp_builder_studio_function(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        headers = {k: v for k, v in req.headers.items()}
+        actor = mcp_server._resolve_actor(headers)
+        try:
+            payload = mcp_server._call_studio_function(actor, body)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except PermissionDeniedError as exc:
+            code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+            return JSONResponse(
+                status_code=403,
                 content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except ObjectNotFoundError as exc:
+            code = getattr(exc, "code", None) or "OBJECT_NOT_FOUND"
+            return JSONResponse(
+                status_code=404,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except (OpenOntologyError, ValidationError, ValueError, TypeError) as exc:
+            code = getattr(exc, "code", None) or "INVALID_PARAMETER"
+            hint = _business_hint_for(code, str(exc))
+            if code == "INVALID_PARAMETER" and hint == _BUSINESS_HINT_MAP.get("INVALID_PARAMETER"):
+                hint = "您提交的申请信息不完整或格式有误，请核对后重试。"
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload(code, str(exc), business_hint=hint),
                 headers=_STUDIO_CORS_HEADERS,
             )
 
@@ -7534,6 +9914,226 @@ def create_builder_mcp_router(service: ConsoleService) -> APIRouter:
         actor = mcp_server._resolve_actor(headers)
         payload = mcp_server._tool_undo(actor)
         return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+
+    async def _dispatch_negotiation(
+        req: Request,
+        fn: Callable[[Mapping[str, Any]], dict[str, Any]],
+    ) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        try:
+            res = fn(body)
+            payload = await res if inspect.isawaitable(res) else res
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except PermissionDeniedError as exc:
+            code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+            return JSONResponse(
+                status_code=403,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except ObjectNotFoundError as exc:
+            code = getattr(exc, "code", None) or "OBJECT_NOT_FOUND"
+            return JSONResponse(
+                status_code=404,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except (OpenOntologyError, ValidationError, ValueError, TypeError) as exc:
+            code = getattr(exc, "code", None) or "INVALID_PARAMETER"
+            hint = _business_hint_for(code, str(exc))
+            if code == "INVALID_PARAMETER" and hint == _BUSINESS_HINT_MAP.get("INVALID_PARAMETER"):
+                hint = "您提交的申请信息不完整或格式有误，请核对后重试。"
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload(code, str(exc), business_hint=hint),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/negotiation/open")
+    async def mcp_builder_studio_neg_open(req: Request) -> Response:
+        return await _dispatch_negotiation(req, mcp_server._studio_negotiation_open)
+
+    @router.post("/api/builder/studio/negotiation/exchange")
+    async def mcp_builder_studio_neg_exchange(req: Request) -> Response:
+        return await _dispatch_negotiation(req, mcp_server._studio_negotiation_exchange_async)
+
+    @router.post("/api/builder/studio/negotiation/confirm")
+    async def mcp_builder_studio_neg_confirm(req: Request) -> Response:
+        return await _dispatch_negotiation(req, mcp_server._studio_negotiation_confirm_async)
+
+    @router.post("/api/builder/studio/negotiation/cancel")
+    async def mcp_builder_studio_neg_cancel(req: Request) -> Response:
+        return await _dispatch_negotiation(req, mcp_server._studio_negotiation_cancel)
+
+    @router.post("/api/builder/studio/role-sop")
+    async def mcp_builder_studio_role_sop(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        actor = mcp_server._resolve_actor({k: v for k, v in req.headers.items()})
+        try:
+            payload = mcp_server._studio_role_sop(actor, body)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except OpenOntologyError as exc:
+            code = getattr(exc, "code", None) or "INVALID_PARAMETER"
+            status_code = 403 if code == BUILDER_LIVE_EDIT_DISABLED else 400
+            return JSONResponse(
+                status_code=status_code,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/actors")
+    async def mcp_builder_studio_actors(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        actor = mcp_server._resolve_actor({k: v for k, v in req.headers.items()})
+        try:
+            payload = await mcp_server._studio_actors_manage_async(actor, body)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except ObjectNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content=_tool_error_payload("OBJECT_NOT_FOUND", str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        except (OpenOntologyError, ValidationError, ValueError, TypeError) as exc:
+            code = getattr(exc, "code", None) or "INVALID_PARAMETER"
+            status_code = 403 if code == BUILDER_LIVE_EDIT_DISABLED else 400
+            return JSONResponse(
+                status_code=status_code,
+                content=_tool_error_payload(code, str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+
+    @router.post("/api/builder/studio/actors/chat")
+    async def mcp_builder_studio_actors_chat(req: Request) -> Response:
+        return await _dispatch_negotiation(req, mcp_server._studio_actors_chat_async)
+
+    @router.post("/api/builder/studio/actors/process-inbox")
+    async def mcp_builder_studio_actors_process_inbox(req: Request) -> Response:
+        return await _dispatch_negotiation(req, mcp_server._studio_actors_process_inbox_async)
+
+    @router.post("/api/builder/studio/inbox/resolve")
+    async def mcp_builder_studio_inbox_resolve(req: Request) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = json.loads((await req.body()).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", f"invalid JSON: {exc}"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                status_code=400,
+                content=_tool_error_payload("INVALID_PARAMETER", "request body must be an object"),
+                headers=_STUDIO_CORS_HEADERS,
+            )
+        actor = mcp_server._resolve_actor({k: v for k, v in req.headers.items()})
+        try:
+            payload = await mcp_server._studio_inbox_resolve_async(actor, body)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except PermissionDeniedError as exc:
+            code = getattr(exc, "code", None) or "PERMISSION_DENIED"
+            err_body = _tool_error_payload(code, str(exc))
+            err_body["business_hint"] = _translate_error_hint(
+                code, str(exc), display=mcp_server.service._merged_display()
+            )
+            return JSONResponse(status_code=403, content=err_body, headers=_STUDIO_CORS_HEADERS)
+        except ObjectNotFoundError as exc:
+            code = getattr(exc, "code", None) or "OBJECT_NOT_FOUND"
+            err_body = _tool_error_payload(code, str(exc))
+            err_body["business_hint"] = _translate_error_hint(
+                code, str(exc), display=mcp_server.service._merged_display()
+            )
+            return JSONResponse(status_code=404, content=err_body, headers=_STUDIO_CORS_HEADERS)
+        except (OpenOntologyError, ValidationError, ValueError, TypeError) as exc:
+            code = getattr(exc, "code", None) or "INVALID_PARAMETER"
+            status_code = 403 if code == BUILDER_LIVE_EDIT_DISABLED else 400
+            err_body = _tool_error_payload(code, str(exc))
+            err_body["business_hint"] = _translate_error_hint(
+                code, str(exc), display=mcp_server.service._merged_display()
+            )
+            return JSONResponse(status_code=status_code, content=err_body, headers=_STUDIO_CORS_HEADERS)
+
+    @router.get("/api/builder/studio/negotiation/{session_id}")
+    def mcp_builder_studio_neg_get(req: Request, session_id: str) -> Response:
+        gated = _check_surface_enabled()
+        if gated is not None:
+            return gated
+        auth_err = _check_bearer_token(req)
+        if auth_err is not None:
+            return auth_err
+        try:
+            payload = mcp_server._studio_negotiation_get(session_id)
+            return JSONResponse(status_code=200, content=payload, headers=_STUDIO_CORS_HEADERS)
+        except ObjectNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content=_tool_error_payload("OBJECT_NOT_FOUND", str(exc)),
+                headers=_STUDIO_CORS_HEADERS,
+            )
 
     return router
 

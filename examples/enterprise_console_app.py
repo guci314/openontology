@@ -3097,6 +3097,13 @@ def build_console_service(
     svc.allow_live_builder_edit = bool(allow_live_builder_edit)
     if auto_start_workers and getattr(svc, "role_agent_registry", None) is not None:
         svc.start_worker_autopilot()
+    if getattr(svc, "actor_adapters", None) is not None:
+        try:
+            from adapters.openai_actor_adapter import register_openai_actor_adapter
+
+            register_openai_actor_adapter(svc.actor_adapters)
+        except Exception:
+            pass
     return svc
 
 

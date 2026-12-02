@@ -336,10 +336,10 @@ class OverlayBuilder:
             raise InvariantError(f"edit_function {name!r} already exists", code="OVERLAY_ACTION_COLLISION")
         return self._spec.edit_function(name, params=params, description=description, touched_object_types=touched_object_types)
 
-    def add_action(self, name: str, *, edit_function: str, allowed_roles: Sequence[str] = (), affects_source: bool = True, description: str = "", touched_object_types: Sequence[str] = (), revert_roles: Sequence[str] = ()) -> ActionDef:
+    def add_action(self, name: str, *, edit_function: str, allowed_roles: Sequence[str] = (), affects_source: bool = True, description: str = "", touched_object_types: Sequence[str] = (), revert_roles: Sequence[str] = (), allow_external_origin: bool = True, allowed_external_roles: Sequence[str] = ()) -> ActionDef:
         if name in self._spec.actions:
             raise InvariantError(f"action {name!r} already exists", code="OVERLAY_ACTION_COLLISION")
-        return self._spec.declare_action(name, edit_function=edit_function, allowed_roles=allowed_roles, affects_source=affects_source, description=description, touched_object_types=touched_object_types, revert_roles=revert_roles)
+        return self._spec.declare_action(name, edit_function=edit_function, allowed_roles=allowed_roles, affects_source=affects_source, description=description, touched_object_types=touched_object_types, revert_roles=revert_roles, allow_external_origin=allow_external_origin, allowed_external_roles=allowed_external_roles)
 
     def update_display(self, patch: Mapping[str, Mapping[str, str]]) -> "OverlayBuilder":
         self._spec.update_display({k: dict(v) for k, v in patch.items()})

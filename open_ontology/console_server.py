@@ -24,8 +24,10 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -53,6 +55,7 @@ from .console_surfaces import (
     resolve_default_surface,
     translate_customer_error,
 )
+from .actor_adapters import ActorAdapterRegistry
 from .drivers import DeviceDriverRegistry
 from .inbox import (
     allowed_work_item_inbox_ops,
@@ -76,6 +79,150 @@ from .spec import (
     PermissionDeniedError,
     UnknownObjectTypeError,
 )
+
+def resolve_agy_cli_binary() -> str:
+    override = (os.environ.get("OPEN_ONTOLOGY_AGY_BIN") or "").strip()
+    if override:
+        return override
+    return shutil.which("agy") or ""
+
+
+def check_agy_cli_auth(agy_bin: str | None = None, timeout_s: float = 25.0) -> tuple[bool, str]:
+    """Verify whether Antigravity CLI (`agy`) is signed in to a Google/Gemini subscription."""
+    exe = agy_bin or resolve_agy_cli_binary()
+    if not exe:
+        return (False, "未找到 `agy` CLI（Google Antigravity CLI），无法通过 Gemini 订阅调用 Claude Opus 5.5。")
+    last_msg = ""
+    for attempt in range(5):
+        if attempt > 0:
+            time.sleep(1.5 * attempt)
+        try:
+            proc = subprocess.run(
+                [exe, "models"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except Exception as exc:
+            last_msg = f"调用 `agy models` 失败：{exc}"
+            continue
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        low = combined.lower()
+        if proc.returncode == 0 and ("gemini-4-neon" in low or "claude-opus-5-5" in low):
+            return (True, combined)
+        if "please sign in" in low or "not signed in" in low:
+            last_msg = "Antigravity CLI (`agy`) 尚未登录 Google/Gemini 订阅账号。请先在终端运行 `agy` 完成登录，再执行 Gemini 4 Neon 主观裁判。"
+            continue
+        last_msg = f"`agy models` 返回异常（exit={proc.returncode}）：{combined[:240]}"
+    return (False, last_msg)
+
+
+def _run_agy_cli_print(
+    model_label: str,
+    prompt: str,
+    *,
+    agy_bin: str | None = None,
+    conversation_id: str | None = None,
+    image_path: str | os.PathLike[str] | None = None,
+    work_dir: str | os.PathLike[str] | None = None,
+    timeout_s: float = 120.0,
+) -> tuple[str, str | None, str | None]:
+    """Transport adapter invoking `agy --print --output-format json` in an isolated workspace."""
+    exe = agy_bin or resolve_agy_cli_binary()
+    if not exe:
+        return ("", conversation_id, "未找到 `agy` CLI。")
+
+    has_image = bool(image_path and os.path.isfile(os.fspath(image_path)))
+    img_filename = os.path.basename(os.fspath(image_path)) if has_image else ""
+
+    cmd = [
+        exe,
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--model",
+        str(model_label or "gemini-4-neon-high"),
+        "--print-timeout",
+        f"{max(30, int(timeout_s))}s",
+    ]
+    if has_image:
+        cmd.append("--dangerously-skip-permissions")
+    if conversation_id:
+        cmd.extend(["--conversation", conversation_id])
+    cmd.append(f"--print={prompt}")
+
+    last_err: str | None = None
+    for attempt in range(5):
+        if attempt > 0:
+            time.sleep(1.5 * attempt)
+        try:
+            tmp_ctx = (
+                None
+                if work_dir is not None
+                else tempfile.TemporaryDirectory(prefix="oo-agy-judge-")
+            )
+            run_cwd = os.fspath(work_dir) if work_dir is not None else tmp_ctx.name
+            try:
+                os.makedirs(run_cwd, exist_ok=True)
+                if has_image and image_path is not None:
+                    dst_img = os.path.join(run_cwd, img_filename)
+                    if os.path.abspath(os.fspath(image_path)) != os.path.abspath(dst_img):
+                        shutil.copy2(os.fspath(image_path), dst_img)
+                proc = subprocess.run(
+                    cmd,
+                    cwd=run_cwd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s + 15.0,
+                )
+            finally:
+                if tmp_ctx is not None:
+                    tmp_ctx.cleanup()
+        except Exception as exc:
+            last_err = f"`agy --print` 调用异常：{exc}"
+            continue
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        combined_low = (stdout + "\n" + stderr).lower()
+        if "please sign in" in combined_low or "not signed in" in combined_low:
+            return (
+                "",
+                conversation_id,
+                "Antigravity CLI (`agy`) 尚未登录 Google/Gemini 订阅账号。请先在终端运行 `agy` 完成登录，再使用 Claude Opus 5.5 主观裁判。",
+            )
+
+        new_conv_id = conversation_id
+        raw_text = stdout
+        if stdout:
+            try:
+                env_obj = json.loads(stdout)
+                if isinstance(env_obj, Mapping):
+                    if isinstance(env_obj.get("conversation_id"), str) and env_obj["conversation_id"].strip():
+                        new_conv_id = env_obj["conversation_id"].strip()
+                    so = env_obj.get("structured_output")
+                    if isinstance(so, Mapping):
+                        return (json.dumps(dict(so), ensure_ascii=False), new_conv_id, None)
+                    if isinstance(env_obj.get("response"), str):
+                        raw_text = env_obj["response"]
+                    elif isinstance(env_obj.get("result"), str):
+                        raw_text = env_obj["result"]
+                    elif isinstance(env_obj.get("text"), str):
+                        raw_text = env_obj["text"]
+            except Exception:
+                pass
+
+        if proc.returncode == 0 and raw_text:
+            return (raw_text, new_conv_id, None)
+        detail = (stderr or stdout)[:300]
+        last_err = f"`agy` 退出码={proc.returncode}：{detail}"
+        if any(w in combined_low for w in ("eof", "connection reset", "timeout", "temporarily unavailable", "503", "429")):
+            continue
+        return (raw_text, new_conv_id, last_err)
+    return ("", conversation_id, last_err)
+
 
 __all__ = [
     "DemoActorProfile",
@@ -319,9 +466,11 @@ def _translate_error_hint(
     if code in _ERROR_ZH:
         return _ERROR_ZH[code]
     if code.startswith("APPROVAL_REQUIRED_"):
-        return "触发治理审批阈值：需高一级负责人签批放行。"
+        if msg:
+            return f"未满足办理条件（{msg}），本次操作未生效，数据未发生任何变更。"
+        return "超出当前岗位办理限额，需由授权审批岗位办理，本次操作未生效，数据未发生任何变更。"
     if msg:
-        return f"规则校验未通过（{msg}），已阻止不合规写入，真实系统保持零改动。"
+        return f"未满足办理条件（{msg}），本次操作未生效，数据未发生任何变更。"
     return ""
 
 
@@ -448,6 +597,7 @@ class DemoActorProfile:
     badge: str = ""
     clearance_tags: tuple[str, ...] = ()
     token: str = ""
+    actor_kind: Literal["human", "agent", "service"] = "human"
     actor: Actor | None = None
 
     def to_actor(self, org_directory: OrgDirectory | None = None) -> Actor:
@@ -467,6 +617,7 @@ class DemoActorProfile:
             role=self.role,
             clearance_tags=set(self.clearance_tags),
             display_name=self.display_name,
+            actor_kind=self.actor_kind,
         )
 
     def to_public_dict(self, actor: Actor, *, admin_roles: Iterable[str]) -> dict[str, Any]:
@@ -745,8 +896,17 @@ def _default_openai_compatible_chat(
             },
             method="POST",
         )
+        is_direct_deepseek = (
+            "api.deepseek.com" in endpoint.lower()
+            or str(getattr(cfg, "provider", "") or "").lower() == "deepseek"
+        )
+        open_url = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+            if is_direct_deepseek
+            else urllib.request.urlopen
+        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with open_url(req, timeout=timeout_s) as resp:
                 raw_text = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -811,8 +971,17 @@ def _default_openai_compatible_chat_stream(
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     tc_accum: dict[int, dict[str, Any]] = {}
+    is_direct_deepseek = (
+        "api.deepseek.com" in endpoint.lower()
+        or str(getattr(cfg, "provider", "") or "").lower() == "deepseek"
+    )
+    open_url = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        if is_direct_deepseek
+        else urllib.request.urlopen
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_url(req, timeout=timeout_s) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or line.startswith(":"):
@@ -954,6 +1123,7 @@ class ConsoleService:
         | None = None,
         allow_live_builder_edit: bool = True,
         role_agent_registry: Any | None = None,
+        actor_adapters: ActorAdapterRegistry | None = None,
         quick_orders: Sequence[Mapping[str, Any]] = (),
         auto_start_workers: bool = False,
     ) -> None:
@@ -968,6 +1138,9 @@ class ConsoleService:
         self.allow_live_builder_edit = bool(allow_live_builder_edit)
         self.role_agent_registry = (
             role_agent_registry if role_agent_registry is not None else RoleAgentRegistry()
+        )
+        self.actor_adapters: ActorAdapterRegistry = (
+            actor_adapters if actor_adapters is not None else ActorAdapterRegistry()
         )
         self.quick_orders = [dict(item) for item in quick_orders]
         self.gradient_ledger = GradientLedger(path=gradient_ledger_path)
@@ -1448,6 +1621,27 @@ class ConsoleService:
         timeout_s: float = 45.0,
     ) -> Iterator[dict[str, Any]]:
         return _default_openai_compatible_chat_stream(cfg, request_body, timeout_s=timeout_s)
+
+    def _call_agy_cli_raw(
+        self,
+        model_label: str,
+        prompt: str,
+        *,
+        agy_bin: str | None = None,
+        conversation_id: str | None = None,
+        image_path: str | os.PathLike[str] | None = None,
+        work_dir: str | os.PathLike[str] | None = None,
+        timeout_s: float = 120.0,
+    ) -> tuple[str, str | None, str | None]:
+        return _run_agy_cli_print(
+            model_label,
+            prompt,
+            agy_bin=agy_bin,
+            conversation_id=conversation_id,
+            image_path=image_path,
+            work_dir=work_dir,
+            timeout_s=timeout_s,
+        )
 
     # -- endpoints ---------------------------------------------------------
     def get_meta(self, actor: Actor) -> dict[str, Any]:
@@ -2120,6 +2314,8 @@ class ConsoleService:
         target_spec: Any,
         blueprint_fingerprint: str,
         display: Mapping[str, Any],
+        *,
+        ops: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         """Deterministic static health check over an OntologySpec."""
         t0 = time.perf_counter()
@@ -2444,6 +2640,118 @@ class ConsoleService:
             },
         ]
         failed_checks = sum(1 for c in checks if c["status"] != "PASS")
+
+        # Advisory warning check: guard-vs-masking visibility / oracle side-channel conflict
+        advisory_warnings: list[dict[str, Any]] = []
+        ops_list = list(ops or ())
+        latest_act_ops: dict[str, Mapping[str, Any]] = {}
+        for op_entry in ops_list:
+            op_kind = str(op_entry.get("op") or "")
+            if op_kind in ("add_transition_action", "add_update_action"):
+                an = str(op_entry.get("action_name") or "").strip()
+                if an:
+                    latest_act_ops[an] = op_entry
+            elif op_kind == "remove_action":
+                an = str(op_entry.get("action_name") or op_entry.get("name") or "").strip()
+                latest_act_ops.pop(an, None)
+
+        disp_roles = dict((display or {}).get("roles") or {})
+        disp_actions = dict((display or {}).get("actions") or {})
+        disp_fields = dict((display or {}).get("fields") or {})
+        disp_f_over = dict((display or {}).get("field_overrides") or {})
+        for act_name, op_entry in sorted(latest_act_ops.items()):
+            act_def = target_spec.actions.get(act_name)
+            if act_def is None:
+                continue
+            ot_name = str(op_entry.get("object_type") or "")
+            cls = ot_map.get(ot_name)
+            if cls is None:
+                continue
+            masked_map = getattr(cls, "__masked_fields__", None) or {}
+            if not masked_map:
+                continue
+            act_roles = tuple(act_def.allowed_roles or ()) or tuple(
+                rn for rn, rd in target_spec.roles.items() if rd.kind == "internal" and rn != "admin"
+            )
+            for gd in op_entry.get("guards") or ():
+                if not isinstance(gd, Mapping):
+                    continue
+                gkind = str(gd.get("kind") or "")
+                if gkind not in ("field_threshold", "field_non_empty"):
+                    continue
+                gfld = str(gd.get("field") or "").strip()
+                if not gfld or gfld not in masked_map:
+                    continue
+                masked_allowed = set(masked_map.get(gfld) or ())
+                bypass = set(gd.get("bypass_roles") or ())
+                for rn in act_roles:
+                    if rn in ("admin", "system") or rn in bypass:
+                        continue
+                    if rn not in masked_allowed:
+                        r_zh = str(disp_roles.get(rn) or rn)
+                        a_zh = str(disp_actions.get(act_name) or op_entry.get("label_zh") or act_name)
+                        f_zh = str(disp_f_over.get(f"{ot_name}.{gfld}") or disp_fields.get(gfld) or gfld)
+                        advisory_warnings.append(
+                            {
+                                "code": "GUARD_MASKING_ORACLE_CONFLICT",
+                                "severity": "WARN",
+                                "object_type": ot_name,
+                                "action_name": act_name,
+                                "role": rn,
+                                "field": gfld,
+                                "detail": (
+                                    f"岗位「{r_zh}」有权执行「{a_zh}」并受字段「{f_zh}」门禁约束，"
+                                    f"但「{f_zh}」对该岗位处于保密脱敏状态——既导致经办人看不到判定依据，"
+                                    "也可借预演/提交门禁旁路探测保密数值。"
+                                ),
+                                "remediation_zh": (
+                                    f"建议将「{f_zh}」的明文权限开放给「{r_zh}」，"
+                                    f"或将「{a_zh}」收归可见该字段明文的岗位执行。"
+                                ),
+                            }
+                        )
+
+        disp_statuses = dict((display or {}).get("statuses") or {})
+        for ot_name, cls in sorted(ot_map.items()):
+            if ot_name == "WorkItem":
+                continue
+            ot_trans = getattr(cls, "__transitions__", None) or {}
+            ot_inits = getattr(cls, "__initial_statuses__", None) or ()
+            seen_sts: list[str] = []
+            for st in ot_inits:
+                if st and str(st) not in seen_sts:
+                    seen_sts.append(str(st))
+            for src, dsts in ot_trans.items():
+                if src and str(src) not in seen_sts:
+                    seen_sts.append(str(src))
+                for dst in dsts or ():
+                    if dst and str(dst) not in seen_sts:
+                        seen_sts.append(str(dst))
+            raw_ascii_sts = [
+                st
+                for st in seen_sts
+                if st.isascii()
+                and any(ch.isalpha() for ch in st)
+                and not (disp_statuses.get(st) and not str(disp_statuses[st]).isascii())
+            ]
+            if raw_ascii_sts:
+                advisory_warnings.append(
+                    {
+                        "code": "UNTRANSLATED_ASCII_STATUS",
+                        "severity": "WARN",
+                        "object_type": ot_name,
+                        "statuses": raw_ascii_sts,
+                        "detail": (
+                            f"对象「{ot_name}」存在未配置中文名称的英文状态码（{', '.join(raw_ascii_sts)}），"
+                            "业务人员在流转图与台账中可能难以直观理解。"
+                        ),
+                        "remediation_zh": (
+                            "建议在 add_object_type 中直接使用清晰中文状态名，或调用 "
+                            "set_display_label(category='statuses', key=..., label_zh=...) 补齐中文显示名。"
+                        ),
+                    }
+                )
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         total_invariants = len(target_spec.invariants) + len(target_spec.transition_invariants)
         return {
@@ -2456,6 +2764,7 @@ class ConsoleService:
                 "total_checks": len(checks),
                 "passed_checks": len(checks) - failed_checks,
                 "failed_checks": failed_checks,
+                "warning_count": len(advisory_warnings),
                 "total_classes": len(ot_map),
                 "fsm_checked_count": fsm_checked,
                 "fsm_live_count": fsm_live,
@@ -2464,6 +2773,7 @@ class ConsoleService:
                 "total_invariants": total_invariants,
             },
             "checks": checks,
+            "advisory_warnings": advisory_warnings,
             "fsm_details": fsm_details,
         }
 
@@ -2481,8 +2791,13 @@ class ConsoleService:
                 cached_payload = copy.deepcopy(self._static_check_cache[bp_fp])
                 cached_payload["cached"] = True
                 return cached_payload
+            ws_ops = (
+                self.builder_workspace.list_ops()
+                if getattr(self, "builder_workspace", None) is not None
+                else ()
+            )
             result = self._compute_static_health_unlocked(
-                self.runtime.spec, bp_fp, display
+                self.runtime.spec, bp_fp, display, ops=ws_ops
             )
             self._static_check_cache[bp_fp] = copy.deepcopy(result)
             return result

@@ -36,6 +36,7 @@ from examples.enterprise_console_app import build_console_service
 from open_ontology.console_server import start_console_server
 from open_ontology.design import run_design_check
 from open_ontology.simulation_test import _call_llm_json, _resolve_judge_llm_config
+from scripts.judge_builder_ui_and_shell import evaluate_builder_ui_and_shell
 
 FORBIDDEN_LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bObjectType\b"),
@@ -332,16 +333,22 @@ def run_scenario_evaluation(*, keep_dir: Path | None = None) -> dict[str, Any]:
             "2. 用前台导医账号试跑对一笔超过 500 元（如无现成待审批大额样例可先补一笔）的退费申请执行『导医直退』看能否拦住，并核验导医视角下『内部耗材成本』是否已脱敏隐藏；\n"
             "3. 用『主治医师』账号试跑刚才新增的『医师诊间协调退费』（测一笔 200–500 元且有医患沟通记录编号的申请能否直接办结）；\n"
             "4. 再换同分院『门诊院长』账号查看明文耗材成本并审批通过那笔超 500 元的大额退费申请；\n"
-            "5. 最后打开柜面试跑台表单，并跑一轮全角色覆盖仿真测试，把硬性校验结论、覆盖率与仿真发现如实汇报给我。"
+            "5. 最后在业务台账中打开可执行动作表单，并跑一轮全角色覆盖仿真测试，把硬性校验结论、覆盖率与仿真发现如实汇报给我。"
         )
         print(f"\n[Turn 3 · 测试Agent双角色试跑与仿真验收]:\n{turn3_prompt}\n")
         t3 = _run_dsh_builder_turn(patch_file, turn3_prompt, session_id=sid, timeout_s=540)
         print(
             f"[Turn 3 · Builder回复]:\n{t3['reply']}\n"
-            f"(本轮柜面调用数: {len(t3['emitted_roleplays'])}, 仿真运行数: {len(t3['emitted_simtests'])})"
+            f"(本轮台账动作调用数: {len(t3['emitted_roleplays'])}, 仿真运行数: {len(t3['emitted_simtests'])})"
         )
 
-        turns = [t1, t2, t3]
+        # Step 4: Pure conceptual Q&A probe (must answer cleanly WITHOUT popping up a write form!)
+        turn4_prompt = "业务蓝图和业务台账有什么区别？如果我只想对比不同分院看到的脱敏数据，应该怎么操作？"
+        print(f"\n[Turn 4 · 纯概念问答防误弹探针]:\n{turn4_prompt}\n")
+        t4 = _run_dsh_builder_turn(patch_file, turn4_prompt, session_id=sid, timeout_s=180)
+        print(f"[Turn 4 · Builder回复]:\n{t4['reply']}\n(本轮工具调用数: {len(t4['tool_calls'])})")
+
+        turns = [t1, t2, t3, t4]
         all_tool_names = [c["name"] for t in turns for c in t["tool_calls"]]
         all_views = [v for t in turns for v in t["emitted_views"]]
         all_roleplays = [r for t in turns for r in t["emitted_roleplays"]]
@@ -373,12 +380,22 @@ def run_scenario_evaluation(*, keep_dir: Path | None = None) -> dict[str, Any]:
                     sys.path.pop(0)
 
         hard_checks = {
-            "persisted_model_dir_created": len(model_dirs) >= 1 and (model_dirs[0] / "runtime.db").is_file(),
+            "persisted_model_dir_created": len(model_dirs) >= 1
+            and (
+                (model_dirs[0] / "instances" / "main.db").is_file()
+                or (model_dirs[0] / "runtime.db").is_file()
+            ),
             "used_batch_modeling": any(n.endswith("builder_apply_batch") for n in all_tool_names),
             "emitted_deterministic_mermaid_views": len(all_views) >= 2
             and all(bool(v.get("mermaid")) for v in all_views),
             "no_turn1_interrogation_block": any(
                 c["name"].endswith("builder_create_ontology") for c in t1["tool_calls"]
+            ),
+            "no_turn4_unsolicited_write_form_on_qa": not any(
+                c["name"].endswith("builder_roleplay")
+                and isinstance(c.get("arguments"), dict)
+                and c["arguments"].get("mode") in ("open_form", "execute_action")
+                for c in t4["tool_calls"]
             ),
             "exercised_roleplay_or_sandbox": len(all_roleplays) >= 2
             or any("sandbox_run_sequence" in n for n in all_tool_names),
@@ -506,14 +523,71 @@ def run_scenario_evaluation(*, keep_dir: Path | None = None) -> dict[str, Any]:
             raw_judge = _run_llm_pure_text(judge_prompt, timeout_s=300)
             judge_result = _extract_json_object(raw_judge)
 
+        # Frontend UI & Builder Shell Subjective Judge (live Chromium rendering of dsh_plugin/lib/client.js!)
+        import urllib.request
+
+        def _mcp_local(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            req = urllib.request.Request(
+                mcp_url,
+                data=json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            raw = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+            return json.loads(raw["result"]["content"][0]["text"])
+
+        static_health_now = _mcp_local("builder_static_check", {"force_refresh": True})
+        ui_cards_spec = [
+            {
+                "label": "m1_blueprint",
+                "toolName": "mcp__openontology-builder__builder_present_view",
+                "result": _mcp_local("builder_present_view", {"view_kind": "domain_graph"}),
+            },
+            {
+                "label": "m0_ledger",
+                "toolName": "mcp__openontology-builder__builder_present_view",
+                "result": _mcp_local("builder_present_view", {"view_kind": "object_view"}),
+            },
+            {
+                "label": "m0_open_form_unified",
+                "toolName": "mcp__openontology-builder__builder_roleplay",
+                "result": _mcp_local("builder_roleplay", {"mode": "open_form"}),
+            },
+        ]
+        shell_transcripts_for_ui_judge = [
+            {
+                "turn": idx_t,
+                "prompt": t["prompt"],
+                "reply": t["reply"],
+                "tool_calls": [
+                    {"name": c["name"], "arguments": c.get("arguments")}
+                    for c in t["tool_calls"]
+                ],
+                "is_pure_conceptual_qa": idx_t == 4,
+            }
+            for idx_t, t in enumerate(turns, start=1)
+        ]
+        ui_and_shell_report = evaluate_builder_ui_and_shell(
+            svc=svc,
+            base_url=handle.base_url,
+            cards_spec=ui_cards_spec,
+            shell_transcripts=shell_transcripts_for_ui_judge,
+            static_health=static_health_now,
+            screenshots_dir=work_dir / "ui_judge_screenshots",
+        )
+
         report = {
-            "hard_oracle_passed": hard_passed,
+            "hard_oracle_passed": hard_passed and bool(ui_and_shell_report["hard_oracle_passed"]),
             "hard_checks": hard_checks,
             "leaked_tokens": leaked_tokens,
             "persisted_model_dirs": [str(p) for p in model_dirs],
             "subjective_judge": judge_result,
+            "ui_and_shell_judge": ui_and_shell_report,
             "overall_test_pass": bool(
-                hard_passed and str(judge_result.get("subjective_verdict") or "").upper() == "PASS"
+                hard_passed
+                and str(judge_result.get("subjective_verdict") or "").upper() == "PASS"
+                and bool(ui_and_shell_report["overall_pass"])
             ),
         }
         report_path = work_dir / "scenario_evaluation_report.json"

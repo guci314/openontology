@@ -329,17 +329,22 @@ class ObjectType(BaseModel):
         return None if value is None else str(value)
 
     def security_tags(self) -> list[str]:
-        """Derive ``field:value`` security tags from configured fields."""
+        """Derive ``field:value`` security tags from configured fields (fail-closed on unassigned)."""
         tags: list[str] = []
         for field_name in getattr(type(self), "__security_tag_fields__", ()) or ():
             value = getattr(self, field_name, None)
             if value is None or value == "":
+                tags.append(f"{field_name}:__unassigned__")
                 continue
             values = value if isinstance(value, (list, tuple, set)) else [value]
+            added = False
             for item in values:
                 if item is None or item == "":
                     continue
                 tags.append(f"{field_name}:{item}")
+                added = True
+            if not added:
+                tags.append(f"{field_name}:__unassigned__")
         # deterministic order, no duplicates
         return sorted(dict.fromkeys(tags))
 
@@ -540,6 +545,8 @@ class RoleDef(BaseModel):
     accepts_external: bool = False
     allowed_target_roles: tuple[str, ...] = ()
     allowed_delegate_roles: tuple[str, ...] = ()
+    disclosure_view: str = ""
+    sop: str = ""
 
     @model_validator(mode="after")
     def _validate_boundary_flags(self) -> "RoleDef":
@@ -553,6 +560,12 @@ class RoleDef(BaseModel):
         )
         if clean_delegates != self.allowed_delegate_roles:
             object.__setattr__(self, "allowed_delegate_roles", clean_delegates)
+        clean_disclosure = str(self.disclosure_view or "").strip()
+        if clean_disclosure != self.disclosure_view:
+            object.__setattr__(self, "disclosure_view", clean_disclosure)
+        clean_sop = str(self.sop or "").strip()
+        if clean_sop != self.sop:
+            object.__setattr__(self, "sop", clean_sop)
         if self.kind == "external" and self.accepts_external:
             raise ValueError(f"external role {self.name!r} cannot set accepts_external=True")
         if self.kind == "external" and clean_delegates:
@@ -564,6 +577,15 @@ class RoleDef(BaseModel):
             raise ValueError(
                 f"internal role {self.name!r} cannot specify allowed_target_roles; "
                 "only external roles declare allowed_target_roles"
+            )
+        if self.kind != "external" and clean_disclosure:
+            raise ValueError(
+                f"internal role {self.name!r} cannot specify disclosure_view; "
+                "only external roles declare disclosure_view"
+            )
+        if self.kind == "external" and clean_sop:
+            raise ValueError(
+                f"external role {self.name!r} cannot specify sop; only internal roles declare sop"
             )
         return self
 
@@ -799,18 +821,38 @@ def _merge_role_defs(
     if existing.description and incoming.description and existing.description != incoming.description:
         raise ValueError(f"conflicting role {existing.name!r} when extending OntologySpec")
     if (
+        existing.disclosure_view
+        and incoming.disclosure_view
+        and existing.disclosure_view != incoming.disclosure_view
+    ):
+        raise ValueError(
+            f"conflicting role {existing.name!r} disclosure_view when extending OntologySpec: "
+            f"{existing.disclosure_view!r} vs {incoming.disclosure_view!r}"
+        )
+    if (
+        strict_conflict
+        and existing.sop
+        and incoming.sop
+        and existing.sop != incoming.sop
+    ):
+        raise ValueError(
+            f"conflicting role {existing.name!r} sop when extending OntologySpec"
+        )
+    if (
         strict_conflict
         and (
             existing.kind,
             existing.accepts_external,
             existing.allowed_target_roles,
             existing.allowed_delegate_roles,
+            existing.disclosure_view,
         )
         == (
             incoming.kind,
             incoming.accepts_external,
             incoming.allowed_target_roles,
             incoming.allowed_delegate_roles,
+            incoming.disclosure_view,
         )
         and existing.description != incoming.description
     ):
@@ -835,6 +877,16 @@ def _merge_role_defs(
         if merged_kind == "internal"
         else ()
     )
+    merged_disclosure = (
+        incoming.disclosure_view or existing.disclosure_view
+        if merged_kind == "external"
+        else ""
+    )
+    merged_sop = (
+        incoming.sop or existing.sop
+        if merged_kind == "internal"
+        else ""
+    )
     merged_desc = incoming.description or existing.description
     return RoleDef(
         name=existing.name,
@@ -843,6 +895,8 @@ def _merge_role_defs(
         accepts_external=merged_accepts,
         allowed_target_roles=merged_targets,
         allowed_delegate_roles=merged_delegates,
+        disclosure_view=merged_disclosure,
+        sop=merged_sop,
     )
 
 
@@ -915,6 +969,8 @@ class OntologySpec:
         _merge_spec_registry(self.interfaces, parent.interfaces, kind="interface")
         _merge_spec_registry(self.roles, parent.roles, kind="role")
         _merge_spec_registry(self.views, parent.views, kind="view")
+        for rdef in self.roles.values():
+            self._validate_role_disclosure_view(rdef)
         _merge_spec_registry(self.invariants, parent.invariants, kind="invariant")
         _merge_spec_registry(
             self.transition_invariants,
@@ -1165,6 +1221,25 @@ class OntologySpec:
         return self.interfaces[name]
 
     # -- roles -------------------------------------------------------------
+    def _validate_role_disclosure_view(self, role: RoleDef) -> None:
+        if not role.disclosure_view:
+            return
+        if role.kind != "external":
+            raise ValueError(
+                f"internal role {role.name!r} cannot specify disclosure_view {role.disclosure_view!r}"
+            )
+        view_spec = self.views.get(role.disclosure_view)
+        if view_spec is None:
+            raise ValueError(
+                f"external role {role.name!r} disclosure_view {role.disclosure_view!r} "
+                "is not a registered ScopedViewSpec"
+            )
+        if view_spec.include_reachable_objects:
+            raise ValueError(
+                f"external role {role.name!r} disclosure_view {role.disclosure_view!r} "
+                "must set include_reachable_objects=False"
+            )
+
     def role(
         self,
         name: str,
@@ -1174,6 +1249,8 @@ class OntologySpec:
         accepts_external: bool = False,
         allowed_target_roles: Sequence[str] = (),
         allowed_delegate_roles: Sequence[str] = (),
+        disclosure_view: str = "",
+        sop: str = "",
     ) -> RoleDef:
         """Declare a model role on this ontology spec."""
         return self.add_role(
@@ -1184,6 +1261,8 @@ class OntologySpec:
                 accepts_external=accepts_external,
                 allowed_target_roles=tuple(allowed_target_roles),
                 allowed_delegate_roles=tuple(allowed_delegate_roles),
+                disclosure_view=disclosure_view,
+                sop=sop,
             )
         )
 
@@ -1197,6 +1276,7 @@ class OntologySpec:
             role = role.model_copy(update={"name": clean})
         if role.name in self.roles:
             role = _merge_role_defs(self.roles[role.name], role, strict_conflict=False)
+        self._validate_role_disclosure_view(role)
         self.roles[role.name] = role
         return role
 
@@ -1258,6 +1338,13 @@ class OntologySpec:
                 )
         if clean != view.name:
             view = view.model_copy(update={"name": clean})
+        if view.include_reachable_objects:
+            for rdef in self.roles.values():
+                if rdef.disclosure_view == clean:
+                    raise ValueError(
+                        f"view {clean!r} is referenced as disclosure_view by external role "
+                        f"{rdef.name!r} and must set include_reachable_objects=False"
+                    )
         self.views[clean] = view
         return view
 

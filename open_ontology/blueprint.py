@@ -125,6 +125,7 @@ class RoleBlueprint(BaseModel):
     allowed_target_roles: list[str] = Field(default_factory=list)
     allowed_delegate_roles: list[str] = Field(default_factory=list)
     display_label: str = ""
+    sop: str = ""
 
 
 class DeclarativeBlueprint(BaseModel):
@@ -351,6 +352,7 @@ def export_spec_blueprint(
             allowed_target_roles=list(rdef.allowed_target_roles),
             allowed_delegate_roles=list(rdef.allowed_delegate_roles),
             display_label=str(role_labels.get(rname) or rname),
+            sop=str(rdef.sop or ""),
         )
         for rname, rdef in sorted(spec.roles.items(), key=lambda kv: kv[0])
     ]

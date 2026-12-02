@@ -712,6 +712,7 @@ _FORBIDDEN_IN_RUNTIME_MODULES: frozenset[str] = frozenset(
         "role_agent",
         "role_agent_chat",
         "fde_copilot",
+        "actor_adapters",
         "simulation_test",
         "adapter_prosecutor",
         "psycopg",

@@ -96,14 +96,14 @@ def test_duration_within_range(video_info):
     assert 60.0 <= duration <= 140.0, f"duration {duration}s outside 60-140s"
 
 
-def test_six_composite_frames_exist():
+def test_six_composite_frames_exist(video_info):
     for index in range(1, 7):
         frame = FRAME_DIR / f"scene_{index:02d}.png"
         assert frame.exists(), f"missing {frame}"
         assert frame.stat().st_size > 100_000, f"{frame} looks empty"
 
 
-def test_six_real_odoo_screenshots_exist():
+def test_six_real_odoo_screenshots_exist(video_info):
     for index in range(1, 7):
         shot = ASSET_DIR / f"odoo_raw_{index:02d}.png"
         assert shot.exists(), f"missing {shot}"
@@ -111,14 +111,14 @@ def test_six_real_odoo_screenshots_exist():
         assert shot.stat().st_size > 50_000, f"{shot} looks empty"
 
 
-def test_six_narration_audio_clips_exist():
+def test_six_narration_audio_clips_exist(video_info):
     for index in range(1, 7):
         clip = AUDIO_DIR / f"scene_{index:02d}.mp3"
         assert clip.exists(), f"missing {clip}"
         assert clip.stat().st_size > 20_000, f"{clip} looks empty"
 
 
-def test_frames_are_real_odoo_pages_not_mocks():
+def test_frames_are_real_odoo_pages_not_mocks(video_info):
     """The composite frames must embed a base64 screenshot of the real page."""
     for index in range(1, 7):
         shot = ASSET_DIR / f"odoo_raw_{index:02d}.png"
