@@ -2488,3 +2488,390 @@ def test_caller_aware_direct_chat_redaction_removed_field_inbox_pruning_and_chin
         svc.runtime.close()
 
 
+def test_same_role_copilot_and_auto_workers_both_execute_in_order(tmp_path) -> None:
+    """Ratchet venue P1: COPILOT and AUTO workers mounted on the same role run sequentially (COPILOT advice -> AUTO complete) and preserve both notes."""
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.inbox import RoleInbox
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        call_order: list[str] = []
+        wi_id_box = [""]
+
+        async def _mock_runner(agent, prompt, session=None):
+            tool_names = {getattr(t, "name", "") for t in agent.tools}
+            item_id = wi_id_box[0]
+            if "record_copilot_advice" in tool_names:
+                call_order.append("copilot")
+                await _invoke_tool(
+                    agent,
+                    "record_copilot_advice",
+                    {
+                        "item_id": item_id,
+                        "recommendation": "建议同意",
+                        "rationale": "容量与档期核查无冲突",
+                    },
+                )
+                return _FakeResult("建议同意：容量与档期核查无冲突")
+            call_order.append("auto")
+            await _invoke_tool(
+                agent,
+                "execute_ontology_action",
+                {"action_name": "create_dock_order", "params_json": json.dumps({"vessel": "海鸥号"})},
+            )
+            await _invoke_tool(
+                agent,
+                "resolve_work_item",
+                {"item_id": item_id, "decision": "complete", "resolution_note": "已自动办理落单。"},
+            )
+            return _FakeResult("已自动办理落单。")
+
+        register_openai_actor_adapter(
+            svc.actor_adapters,
+            model_override="mock-model",
+            runner_override=_mock_runner,
+            allow_in_pytest=True,
+        )
+        srv = BuilderMCPServer(svc)
+        assert json.loads(
+            srv.call_tool(
+                "builder_create_ontology",
+                {"model_id": "dual_worker", "title_zh": "双工人测试", "starter": "blank_with_workcard"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_apply_batch",
+                {
+                    "ops": [
+                        {"op": "add_role", "name": "desk", "label_zh": "接待专员", "kind": "internal", "accepts_external": True},
+                        {"op": "add_role", "name": "guest", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                        {
+                            "op": "add_object_type",
+                            "name": "DockOrder",
+                            "label_zh": "泊位预约",
+                            "primary_key": "order_id",
+                            "fields": [{"name": "vessel", "label_zh": "船名", "field_type": "str"}],
+                            "initial_statuses": ["待审核"],
+                            "transitions": {"待审核": []},
+                        },
+                        {
+                            "op": "add_create_action",
+                            "object_type": "DockOrder",
+                            "action_name": "create_dock_order",
+                            "label_zh": "提交预约",
+                            "write_fields": ["vessel"],
+                            "allowed_roles": ["desk"],
+                            "allowed_external_roles": ["guest"],
+                            "allow_external_origin": True,
+                        },
+                    ]
+                },
+            )["content"][0]["text"]
+        )["ok"]
+        # Deliberately mount AUTO before COPILOT to prove deterministic COPILOT -> AUTO ordering!
+        assert json.loads(
+            srv.call_tool(
+                "builder_manage_actors",
+                {"op": "mount", "actor_id": "bot-auto", "display_name": "自动专员", "role": "desk", "autonomy_mode": "AUTO"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_manage_actors",
+                {"op": "mount", "actor_id": "bot-copilot", "display_name": "复核专员", "role": "desk", "autonomy_mode": "COPILOT"},
+            )["content"][0]["text"]
+        )["ok"]
+
+        wi = RoleInbox.send_message(
+            svc.runtime,
+            Actor(actor_id="ext-1", role="guest"),
+            assignee_role="desk",
+            title="海鸥号预约",
+            message="船名：海鸥号",
+            requested_action="create_dock_order",
+            requested_params={"vessel": "海鸥号"},
+        )
+        wid = str(wi["item_id"])
+        wi_id_box[0] = wid
+        dispatch_res = asyncio.run(
+            svc.actor_adapters.dispatch_inbox_events(
+                mdir=srv._active_model_dir_unlocked(),
+                instance_id="main",
+                run_with_runtime=lambda fn: srv._run_with_active_or_instance_runtime("main", fn),
+                seed_item_ids=[wid],
+                allow_in_pytest=True,
+            )
+        )
+        assert call_order == ["copilot", "auto"], dispatch_res
+        snap = srv._build_studio_snapshot(Actor(actor_id="act-admin", role="admin", clearance_tags={"*"}))
+        by_aid = {m["actor_id"]: m for m in snap["mounted_actors"]}
+        assert by_aid["bot-copilot"]["handled_count"] == 1
+        assert by_aid["bot-auto"]["handled_count"] == 1
+        wi_snap = snap["inbox_items"][0]
+        assert wi_snap["status"] == "COMPLETED"
+        assert "容量与档期核查无冲突" in wi_snap["copilot_advice"]
+        assert "已自动办理落单" in wi_snap["resolution_note"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_mount_actor_without_explicit_instance_syncs_main_and_scratch(tmp_path) -> None:
+    """Ratchet venue P1: mounting an actor without explicit instance_id mirrors it onto existing main/scratch ledgers with matching actor_id."""
+    from open_ontology.builder_mcp import BuilderMCPServer
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        register_openai_actor_adapter(
+            svc.actor_adapters,
+            model_override="mock-model",
+            allow_in_pytest=True,
+        )
+        srv = BuilderMCPServer(svc)
+        assert json.loads(
+            srv.call_tool(
+                "builder_create_ontology",
+                {"model_id": "sync_inst", "title_zh": "账本同步测试", "starter": "blank_with_workcard"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_apply_op",
+                {"op": "add_role", "name": "desk", "label_zh": "接待专员", "kind": "internal", "accepts_external": True},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_manage_instances",
+                {"op": "clone", "source_instance_id": "main", "instance_id": "scratch", "kind": "scratch", "title_zh": "演练账本"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool("builder_manage_instances", {"op": "switch", "instance_id": "main"})["content"][0]["text"]
+        )["ok"]
+        mnt = json.loads(
+            srv.call_tool(
+                "builder_manage_actors",
+                {"op": "mount", "display_name": "客服助手", "role": "desk", "autonomy_mode": "AUTO"},
+            )["content"][0]["text"]
+        )
+        assert mnt["ok"] is True
+        aid_main = mnt["mounted"]["actor_id"]
+
+        assert json.loads(
+            srv.call_tool("builder_manage_instances", {"op": "switch", "instance_id": "scratch"})["content"][0]["text"]
+        )["ok"]
+        scratch_snap = srv._build_studio_snapshot(Actor(actor_id="act-admin", role="admin", clearance_tags={"*"}))
+        scratch_aids = [m["actor_id"] for m in scratch_snap["mounted_actors"]]
+        assert aid_main in scratch_aids
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_unmounted_digital_employee_retains_display_name_on_completed_work_item(tmp_path) -> None:
+    """Ratchet inventory P1: unmounting a digital employee preserves its Chinese display_name on historical WorkItems."""
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.inbox import RoleInbox
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        wi_id_box = [""]
+
+        async def _auto_runner(agent, prompt, session=None):
+            await _invoke_tool(
+                agent,
+                "resolve_work_item",
+                {"item_id": wi_id_box[0], "decision": "complete", "resolution_note": "核对无误已自动落单"},
+            )
+            return _FakeResult("核对无误已自动落单")
+
+        register_openai_actor_adapter(
+            svc.actor_adapters,
+            model_override="mock-model",
+            runner_override=_auto_runner,
+            allow_in_pytest=True,
+        )
+        srv = BuilderMCPServer(svc)
+        assert json.loads(
+            srv.call_tool(
+                "builder_create_ontology",
+                {"model_id": "unmount_hist", "title_zh": "历史办理人保留", "starter": "blank_with_workcard"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_apply_batch",
+                {
+                    "ops": [
+                        {"op": "add_role", "name": "warehouse_mgr", "label_zh": "总仓主管", "kind": "internal", "accepts_external": True},
+                        {"op": "add_role", "name": "branch_staff", "label_zh": "门店店员", "kind": "external", "allowed_target_roles": ["warehouse_mgr"]},
+                        {
+                            "op": "add_object_type",
+                            "name": "StockOrder",
+                            "label_zh": "领用单",
+                            "primary_key": "order_id",
+                            "fields": [{"name": "item_name", "label_zh": "物料", "field_type": "str"}],
+                            "initial_statuses": ["待出库"],
+                            "transitions": {"待出库": []},
+                        },
+                        {
+                            "op": "add_create_action",
+                            "object_type": "StockOrder",
+                            "action_name": "create_stock_order",
+                            "label_zh": "提交领用单",
+                            "write_fields": ["item_name"],
+                            "allowed_roles": ["warehouse_mgr"],
+                            "allowed_external_roles": ["branch_staff"],
+                            "allow_external_origin": True,
+                        },
+                    ]
+                },
+            )["content"][0]["text"]
+        )["ok"]
+        mnt = json.loads(
+            srv.call_tool(
+                "builder_manage_actors",
+                {
+                    "op": "mount",
+                    "actor_id": "agt-warehouse-mgr",
+                    "display_name": "总仓受理小助手",
+                    "role": "warehouse_mgr",
+                    "autonomy_mode": "AUTO",
+                },
+            )["content"][0]["text"]
+        )
+        assert mnt["ok"] is True
+
+        wi = RoleInbox.send_message(
+            svc.runtime,
+            Actor(actor_id="ext-1", role="branch_staff"),
+            assignee_role="warehouse_mgr",
+            title="申请领用打印纸",
+            message="申领打印纸",
+            requested_action="create_stock_order",
+            requested_params={"item_name": "打印纸"},
+        )
+        wid = str(wi["item_id"])
+        wi_id_box[0] = wid
+        asyncio.run(
+            svc.actor_adapters.dispatch_inbox_events(
+                mdir=srv._active_model_dir_unlocked(),
+                instance_id="main",
+                run_with_runtime=lambda fn: srv._run_with_active_or_instance_runtime("main", fn),
+                seed_item_ids=[wid],
+                allow_in_pytest=True,
+            )
+        )
+        # Unmount the digital employee and verify historical inbox label remains Chinese
+        unm = json.loads(
+            srv.call_tool(
+                "builder_manage_actors",
+                {"op": "unmount", "actor_id": "agt-warehouse-mgr"},
+            )["content"][0]["text"]
+        )
+        assert unm["ok"] is True
+
+        snap = srv._build_studio_snapshot(Actor(actor_id="act-admin", role="admin", clearance_tags={"*"}))
+        assert len(snap["mounted_actors"]) == 0
+        assert snap["inbox_items"][0]["resolved_by_actor_id"] == "agt-warehouse-mgr"
+        assert snap["inbox_items"][0]["resolved_by_label"] == "总仓受理小助手"
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_title_field_prefers_name_over_job_rank_and_staff_actor_mirrors_domain_status(tmp_path) -> None:
+    """Ratchet clinic P2 & repair P1: AddObjectTypeOp picks person name over job rank 'title', and demo_actors expose linked domain status."""
+    from open_ontology.builder_mcp import BuilderMCPServer
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+        assert json.loads(
+            srv.call_tool(
+                "builder_create_ontology",
+                {"model_id": "title_and_status", "title_zh": "标题与排班状态", "starter": "blank_with_workcard"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_apply_batch",
+                {
+                    "ops": [
+                        {"op": "add_role", "name": "specialist", "label_zh": "专科医师", "kind": "internal"},
+                        {
+                            "op": "add_object_type",
+                            "name": "Specialist",
+                            "label_zh": "专科医生",
+                            "primary_key": "spec_id",
+                            "fields": [
+                                {"name": "title", "label_zh": "职称", "field_type": "str"},
+                                {"name": "specialist_name", "label_zh": "医生姓名", "field_type": "str"},
+                            ],
+                            "initial_statuses": ["在诊", "停诊"],
+                            "transitions": {"在诊": ["停诊"], "停诊": ["在诊"]},
+                        },
+                        {
+                            "op": "add_object_type",
+                            "name": "VisitRecord",
+                            "label_zh": "接诊单",
+                            "primary_key": "visit_id",
+                            "fields": [{"name": "note", "label_zh": "备注", "field_type": "str", "default": ""}],
+                            "initial_statuses": ["待诊"],
+                            "transitions": {"待诊": []},
+                        },
+                        {
+                            "op": "add_link",
+                            "object_type": "VisitRecord",
+                            "field_name": "specialist",
+                            "label_zh": "主诊医生",
+                            "target_object_type": "Specialist",
+                            "is_security_tag": True,
+                        },
+                    ]
+                },
+            )["content"][0]["text"]
+        )["ok"]
+        tdef = svc.runtime.spec.get_object_type_def("Specialist")
+        assert tdef.title_field == "specialist_name"
+
+        assert json.loads(
+            srv.call_tool(
+                "builder_seed_sample",
+                {
+                    "object_type": "Specialist",
+                    "records": [
+                        {"spec_id": "SP-01", "title": "副主任医师", "specialist_name": "王海涛", "status": "停诊"},
+                    ],
+                },
+            )["content"][0]["text"]
+        )["ok"]
+        assert json.loads(
+            srv.call_tool(
+                "builder_manage_actors",
+                {
+                    "op": "add",
+                    "actors": [
+                        {
+                            "actor_id": "act-wang",
+                            "display_name": "王海涛",
+                            "role": "specialist",
+                            "clearance_tags": ["specialist:SP-01"],
+                        }
+                    ],
+                },
+            )["content"][0]["text"]
+        )["ok"]
+
+        assert srv._resolve_friendly_title("Specialist", "SP-01") == "王海涛"
+        snap = srv._build_studio_snapshot(Actor(actor_id="act-admin", role="admin", clearance_tags={"*"}))
+        wang_entry = next(a for a in snap["demo_actors"] if a["actor_id"] == "act-wang")
+        assert wang_entry.get("domain_status_label") == "停诊"
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+

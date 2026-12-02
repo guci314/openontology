@@ -1861,13 +1861,18 @@ class RoleInbox:
             }
 
         # Direct atomic approval / completion path
+        default_accept_note = (
+            "核准通过"
+            if card_kind == "APPROVAL"
+            else ("已受理并落单" if intent_action else "已办结")
+        )
         base_comp_params = _build_op_params(
             runtime.spec,
             desc.accept_op,
             id_param=desc.id_param,
             item_id=item_id,
             note_param=desc.note_param,
-            note=clean_note or "核准通过",
+            note=clean_note or default_accept_note,
         )
         if target_act is not None and intent_params:
             accept_def = runtime.spec.get_action(desc.accept_op)
@@ -1894,7 +1899,7 @@ class RoleInbox:
                     id_param=desc.id_param,
                     item_id=item_id,
                     note_param=desc.note_param,
-                    note=clean_note or "核准通过",
+                    note=clean_note or default_accept_note,
                     settled_run_param=desc.settled_run_param,
                     settled_run_id=str(settled_run.get("run_id") or ""),
                 )

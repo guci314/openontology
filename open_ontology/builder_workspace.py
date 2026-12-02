@@ -92,6 +92,43 @@ def _safe_comment(text: str) -> str:
     return re.sub(r"[\r\n]+", " ", str(text or "")).strip()
 
 
+def _infer_title_field(
+    ot_label_zh: str,
+    pk_name: str,
+    candidates: Sequence[tuple[str, str, str]],
+) -> str | None:
+    """Pick the best human display title field, preferring names over job-rank ``title``."""
+    best_name: str | None = None
+    best_score = 0
+    exact_zh = {
+        "姓名",
+        "名称",
+        "全称",
+        f"{ot_label_zh}姓名",
+        f"{ot_label_zh}名称",
+    }
+    for fname, flabel, ftype in candidates:
+        if ftype != "str" or fname in (pk_name, "status"):
+            continue
+        score = 0
+        if fname in ("name", "display_name", "full_name") or flabel in exact_zh:
+            score = 100
+        elif (
+            fname.endswith("_name")
+            and not any(tok in flabel for tok in ("状态", "编号", "账号"))
+        ) or any(flabel.endswith(sfx) for sfx in ("姓名", "名称", "标题", "主题")):
+            score = 90
+        elif (
+            (fname in ("title", "subject") or fname.endswith("_title"))
+            and not any(tok in flabel for tok in ("职称", "职务", "头衔", "职级", "岗位", "称谓"))
+        ):
+            score = 60
+        if score > best_score:
+            best_score = score
+            best_name = fname
+    return best_name
+
+
 def _pascal_to_snake(name: str) -> str:
     s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", str(name or ""))
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
@@ -1849,12 +1886,24 @@ class BuilderWorkspace:
                         )
                 masked_map = {fname: tuple(clean_roles)}
 
+            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
+            pk_name = cur_cls.primary_key_name()
+            inferred_title = (
+                _infer_title_field(
+                    ot_zh,
+                    pk_name,
+                    [(fname, label_zh, parsed.field_type)],
+                )
+                if ov._spec.get_object_type_def(parsed.object_type).title_field is None
+                else None
+            )
             ov.extend_object(
                 parsed.object_type,
                 fields={fname: (py_type, coerced_default)},
                 owned_fields=(fname,),
                 non_negative_fields=(fname,) if parsed.non_negative else (),
                 masked_fields=masked_map,
+                title_field=inferred_title,
             )
             ov.update_display(
                 {
@@ -1870,7 +1919,6 @@ class BuilderWorkspace:
 
             action_name: str | None = None
             action_label_zh: str | None = None
-            pk_name = cur_cls.primary_key_name()
             if parsed.create_update_action:
                 ot_snake = _pascal_to_snake(parsed.object_type)
                 base_act = f"set_{ot_snake}_{fname}"
@@ -1922,7 +1970,6 @@ class BuilderWorkspace:
                     }
                 )
 
-            ot_zh = str(obj_labels.get(parsed.object_type) or parsed.object_type)
             return {
                 "op_id": f"OP-{prior_ops_count + 1:03d}",
                 "op": "add_field",
@@ -2055,6 +2102,13 @@ class BuilderWorkspace:
             if parsed.description.strip():
                 new_cls.__doc__ = parsed.description.strip()
             new_cls.__primary_key__ = pk_name
+            inferred_title = _infer_title_field(
+                label_zh,
+                pk_name,
+                [(str(f["name"]), str(f["label_zh"]), str(f["field_type"])) for f in normalized_fields],
+            )
+            if inferred_title and (parent_def is None or not parent_def.title_field):
+                new_cls.__title__ = inferred_title
             new_cls.__owned__ = True
             new_cls.__aggregate_root__ = bool(parsed.aggregate_root)
             if non_neg_fields:

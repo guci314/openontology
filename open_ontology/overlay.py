@@ -152,6 +152,7 @@ class OverlayBuilder:
         security_tag_fields: Sequence[str] = (),
         masked_fields: Mapping[str, Sequence[str]] | None = None,
         indexed_fields: Sequence[str] = (),
+        title_field: str | None = None,
         require_x_prefix: bool | None = None,
     ) -> type[ObjectType]:
         ot_name = self._ot_name(base_cls_or_name)
@@ -181,6 +182,7 @@ class OverlayBuilder:
             security_tag_fields=tuple(dict.fromkeys([*cur_def.security_tag_fields, *security_tag_fields])),
             masked_fields=merged_masked,
             indexed_fields=tuple(dict.fromkeys([*cur_def.indexed_fields, *indexed_fields])),
+            **({"title_field": title_field} if title_field is not None else {}),
         )
         extended = evolved.derive_subclass(extra_fields=extra_fields)
         final_def = evolved.model_copy(update={"model_cls": extended})

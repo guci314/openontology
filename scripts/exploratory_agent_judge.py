@@ -521,6 +521,10 @@ async def run_exploratory_agent_judge(
                     )
                     state.builder_session_id = sid
                     added = await _sync_new_cards()
+                    await page.evaluate(
+                        "() => window.dispatchEvent(new CustomEvent('oo:studio-state-changed'))"
+                    )
+                    await page.wait_for_timeout(250)
                     note = f"你发送消息：「{message}」\n助手回复：\n{reply}\n（本次对话新增 {added} 张界面卡片）"
                     return await _capture_and_read(note)
 

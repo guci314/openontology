@@ -487,7 +487,10 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function renderConfBadge(confInfo, keyStr) {
+    function renderConfBadge(confInfo, keyStr, isCopilot = false) {
+      if (isCopilot) {
+        return jsx("span", { className: "oo-badge oo-badge-neutral", children: "👁 仅只读预审（不改单据）" }, keyStr);
+      }
       if (!confInfo || !confInfo.hasMasked) return null;
       if (confInfo.canViewAll) {
         return jsx("span", { className: "oo-badge oo-badge-ok", children: "🔓 保密字段全可见" }, keyStr);
@@ -8404,6 +8407,7 @@ window.__ModuleLoader__.load({
         // Close any older card's fullscreen modal & mark older Blueprint cards as superseded
         window.dispatchEvent(new CustomEvent("oo-close-modals"));
         window.dispatchEvent(new CustomEvent("oo-blueprint-mounted", { detail: { id: myId } }));
+        window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
         const onCloseAll = () => setFullscreen(false);
         const onNewBp = (ev) => {
           if (ev?.detail?.id && ev.detail.id !== myId) {
@@ -9971,7 +9975,7 @@ window.__ModuleLoader__.load({
                                       String(v) !== rec.object_id &&
                                       String(v) !== rec.title
                                   )
-                                  .slice(0, 3);
+                                  .slice(0, 5);
                                 return jsxs(
                                   "button",
                                   {
@@ -10093,6 +10097,7 @@ window.__ModuleLoader__.load({
                                       "data-oo-counter-action-pill": ra.action_name,
                                       "data-active": String(selectedAction === ra.action_name),
                                       onClick: () => {
+                                        if (errNotice) setErrNotice("");
                                         setSelectedAction(ra.action_name);
                                       },
                                       children: `⚡ ${getActLabel(ra.action_name)}`,
@@ -10181,7 +10186,7 @@ window.__ModuleLoader__.load({
                                     ) {
                                       return false;
                                     }
-                                    if (finfo?.link_target && !disclosedOts.has(finfo.link_target)) {
+                                    if (finfo?.link_target && !disclosedOts.has(finfo.link_target) && !reqSet.has(pn) && !missingSet.has(pn)) {
                                       return false;
                                     }
                                     return true;
@@ -10310,11 +10315,13 @@ window.__ModuleLoader__.load({
                                                       className: "oo-select",
                                                       "data-oo-counter-param": pn,
                                                       value: draftParams[pn] ?? "",
-                                                      onChange: (e) =>
+                                                      onChange: (e) => {
+                                                        if (errNotice) setErrNotice("");
                                                         setDraftParams((prev) => ({
                                                           ...prev,
                                                           [pn]: e.target.value,
-                                                        })),
+                                                        }));
+                                                      },
                                                       children: [
                                                         jsx("option", { value: "", children: `请选择${fldLbl}` }),
                                                         ...enumOpts.map((ev) =>
@@ -10328,6 +10335,7 @@ window.__ModuleLoader__.load({
                                                         "data-oo-counter-param": pn,
                                                         value: draftParams[pn] ?? "",
                                                         onChange: (e) => {
+                                                          if (errNotice) setErrNotice("");
                                                           const val = e.target.value;
                                                           setDraftParams((prev) => ({ ...prev, [pn]: val }));
                                                           const hit = disclosedMatches.find((r) => r.object_id === val);
@@ -10351,7 +10359,7 @@ window.__ModuleLoader__.load({
                                                                 ? `${fTitle}（${rec.object_id}）`
                                                                 : rec.object_id;
                                                             const stLbl = rec.fields?.status ? getStatusLabel(rec.fields.status) : "";
-                                                            const isUnavail = /(休假|停诊|停用|暂停|已离职|unavailable|inactive)/i.test(
+                                                            const isUnavail = /(休假|停诊|停用|暂停|已离职|已排满|维修中|故障|unavailable|inactive)/i.test(
                                                               stLbl || String(rec.fields?.status || "")
                                                             );
                                                             const stTxt = stLbl
@@ -10359,7 +10367,11 @@ window.__ModuleLoader__.load({
                                                               : "";
                                                             return jsx(
                                                               "option",
-                                                              { value: rec.object_id, children: `${baseTxt}${stTxt}` },
+                                                              {
+                                                                value: rec.object_id,
+                                                                disabled: isUnavail && String(draftParams[pn] ?? "") !== rec.object_id,
+                                                                children: `${baseTxt}${stTxt}`,
+                                                              },
                                                               `fk-${pn}-${rec.object_id}`
                                                             );
                                                           }),
@@ -10381,11 +10393,13 @@ window.__ModuleLoader__.load({
                                                         placeholder: isReq
                                                           ? `请填写${fldLblRaw}（必填）`
                                                           : `输入${fldLblRaw}`,
-                                                        onChange: (e) =>
+                                                        onChange: (e) => {
+                                                          if (errNotice) setErrNotice("");
                                                           setDraftParams((prev) => ({
                                                             ...prev,
                                                             [pn]: e.target.value,
-                                                          })),
+                                                          }));
+                                                        },
                                                       })
                                                     : jsx("input", {
                                                         type: isNumType ? "number" : "text",
@@ -10401,11 +10415,13 @@ window.__ModuleLoader__.load({
                                                         placeholder: isReq
                                                           ? `请填写${fldLblRaw}（必填）`
                                                           : `输入${fldLblRaw}`,
-                                                        onChange: (e) =>
+                                                        onChange: (e) => {
+                                                          if (errNotice) setErrNotice("");
                                                           setDraftParams((prev) => ({
                                                             ...prev,
                                                             [pn]: e.target.value,
-                                                          })),
+                                                          }));
+                                                        },
                                                       }),
                                                 quickChips.length >= 2 && quickChips.length <= 6
                                                   ? jsx("div", {
@@ -10424,11 +10440,13 @@ window.__ModuleLoader__.load({
                                                                   ? "#dbeafe"
                                                                   : "#f8fafc",
                                                             },
-                                                            onClick: () =>
+                                                            onClick: () => {
+                                                              if (errNotice) setErrNotice("");
                                                               setDraftParams((prev) => ({
                                                                 ...prev,
                                                                 [pn]: qc,
-                                                              })),
+                                                              }));
+                                                            },
                                                             children: qc,
                                                           },
                                                           `qc-${pn}-${qc}`
@@ -10508,20 +10526,29 @@ window.__ModuleLoader__.load({
                         overflowY: "auto",
                         padding: "10px 4px",
                       },
-                      children: (session?.turns || [])
-                        .filter((t) => {
-                          if (phase === "PROPOSED" || phase === "MATERIALIZED") {
-                            const rep = String(t.counter_reply || "");
-                            if (
-                              t.phase === "OPEN" &&
-                              /^(?:预演校验未通过|信息尚不完整|部分填写内容格式不符合要求)/.test(rep)
-                            ) {
-                              return false;
-                            }
+                      children: (() => {
+                        const rawTurns = session?.turns || [];
+                        const errRe = /^(?:预演校验未通过|信息尚不完整|部分填写内容格式不符合要求)/;
+                        let lastOpenErrIdx = -1;
+                        rawTurns.forEach((t, i) => {
+                          if (t.phase === "OPEN" && errRe.test(String(t.counter_reply || ""))) {
+                            lastOpenErrIdx = i;
                           }
-                          return true;
-                        })
-                        .map((t) => {
+                        });
+                        return rawTurns
+                          .filter((t, i) => {
+                            const rep = String(t.counter_reply || "");
+                            if (t.phase === "OPEN" && errRe.test(rep)) {
+                              if (phase === "PROPOSED" || phase === "MATERIALIZED") {
+                                return false;
+                              }
+                              if (lastOpenErrIdx >= 0 && i < lastOpenErrIdx) {
+                                return false;
+                              }
+                            }
+                            return true;
+                          })
+                          .map((t) => {
                         const rawUtt = String(t.utterance || "").trim();
                         const isConfirmTurn =
                           t.phase === "MATERIALIZED" && rawUtt.toUpperCase() === "CONFIRM";
@@ -10584,7 +10611,8 @@ window.__ModuleLoader__.load({
                           },
                           `turn-${t.turn_index}`
                         );
-                      }),
+                      });
+                      })(),
                     }),
                     // 5) Structured CounterProposal Confirmation Gate (Stage 2)
                     phase === "PROPOSED" && session?.active_proposal
@@ -11185,6 +11213,7 @@ window.__ModuleLoader__.load({
         const myId = ledgerCardIdRef.current;
         window.dispatchEvent(new CustomEvent("oo-close-modals"));
         window.dispatchEvent(new CustomEvent("oo-ledger-mounted", { detail: { id: myId } }));
+        window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
         const onNewLedger = (ev) => {
           if (ev?.detail?.id && ev.detail.id !== myId) {
             setIsStaleLedger(true);
@@ -12811,6 +12840,7 @@ window.__ModuleLoader__.load({
                                       setLedgerSection("objects");
                                       setLaunchedAction(null);
                                       setInboxNotice(null);
+                                      refreshObjectView(currentActor?.actor_id || actorId);
                                     },
                                     children: `📋 业务数据 (${domainOts.length} 类)`,
                                   })
@@ -12824,6 +12854,7 @@ window.__ModuleLoader__.load({
                                   setLedgerSection("actions");
                                   setLaunchedAction(null);
                                   setInboxNotice(null);
+                                  refreshObjectView(currentActor?.actor_id || actorId);
                                 },
                                 children: `⚡ 执行动作 (${allowedActionsForActor.length})`,
                               }),
@@ -12837,6 +12868,7 @@ window.__ModuleLoader__.load({
                                       setLedgerSection("functions");
                                       setLaunchedAction(null);
                                       setInboxNotice(null);
+                                      refreshObjectView(currentActor?.actor_id || actorId);
                                     },
                                     children: `📊 统计查询 (${queryFunctionsCount})`,
                                   })
@@ -12849,6 +12881,7 @@ window.__ModuleLoader__.load({
                                 onClick: () => {
                                   setLedgerSection("inbox");
                                   setLaunchedAction(null);
+                                  refreshObjectView(currentActor?.actor_id || actorId);
                                 },
                                 children: (() => {
                                   const allInbox = snap.inbox_items || [];
@@ -12871,6 +12904,7 @@ window.__ModuleLoader__.load({
                                   setLedgerSection("actors");
                                   setLaunchedAction(null);
                                   setInboxNotice(null);
+                                  refreshObjectView(currentActor?.actor_id || actorId);
                                 },
                                 children: `👤 人员账号 (${humanStaffActors.length + mountedActors.length})`,
                               }),
@@ -13137,7 +13171,6 @@ window.__ModuleLoader__.load({
                                         : [];
                                       const noteText =
                                         String(wi.resolution_note || "").trim() ||
-                                        (wi.copilot_advice ? `💡 预审建议：${wi.copilot_advice}` : "") ||
                                         String(wi.description || wi.summary || "").trim() ||
                                         (wi.target_object_display
                                           ? `关联对象：${wi.target_object_display}`
@@ -13335,6 +13368,21 @@ window.__ModuleLoader__.load({
                                                         children: `认领人：${wi.claimed_by_label}`,
                                                       })
                                                     : null,
+                                                wi.copilot_advice
+                                                  ? jsx("div", {
+                                                      "data-oo-copilot-advice": "true",
+                                                      style: {
+                                                        fontSize: "11.5px",
+                                                        color: "#0369a1",
+                                                        background: "#f0f9ff",
+                                                        border: "1px solid #bae6fd",
+                                                        borderRadius: "6px",
+                                                        padding: "4px 8px",
+                                                        marginBottom: "4px",
+                                                      },
+                                                      children: `💡 预审建议：${wi.copilot_advice}`,
+                                                    })
+                                                  : null,
                                                 paramsPreview.length > 0
                                                   ? jsxs("div", {
                                                       style: {
@@ -13863,8 +13911,8 @@ window.__ModuleLoader__.load({
                                                       `${m.actor_id}-tg-def`
                                                     ),
                                                   ]),
-                                              ...(confInfo.hasMasked
-                                                ? [renderConfBadge(confInfo, `${m.actor_id}-conf`)].filter(Boolean)
+                                              ...(confInfo.hasMasked || m.autonomy_mode === "COPILOT"
+                                                ? [renderConfBadge(confInfo, `${m.actor_id}-conf`, m.autonomy_mode === "COPILOT")].filter(Boolean)
                                                 : []),
                                             ],
                                           }),
@@ -14054,10 +14102,33 @@ window.__ModuleLoader__.load({
                                         }),
                                         jsx("td", {
                                           style: { fontSize: "12px", color: "#64748b" },
-                                          children: jsx("span", {
-                                            className: "oo-badge oo-badge-ok",
-                                            children: "在岗",
-                                          }),
+                                          children: (() => {
+                                            const dst = String(a.domain_status_label || "").trim();
+                                            if (dst) {
+                                              if (/休假|请假|离岗|停诊|停用|离职|休息|不可用/.test(dst)) {
+                                                return jsx("span", {
+                                                  className: "oo-badge",
+                                                  style: { background: "#f1f5f9", color: "#475569", border: "1px solid #cbd5e1" },
+                                                  children: `⏸ 业务状态：${dst}`,
+                                                });
+                                              }
+                                              if (/忙碌|作业中|维修中|服务中|已满|排满/.test(dst)) {
+                                                return jsx("span", {
+                                                  className: "oo-badge oo-badge-warn",
+                                                  children: `⏳ 业务状态：${dst}`,
+                                                });
+                                              }
+                                              return jsx("span", {
+                                                className: "oo-badge oo-badge-ok",
+                                                children: `🟢 业务状态：${dst}`,
+                                              });
+                                            }
+                                            return jsx("span", {
+                                              className: "oo-badge",
+                                              style: { background: "#f0fdf4", color: "#166534", border: "1px solid #bbf7d0" },
+                                              children: "账号已启用",
+                                            });
+                                          })(),
                                         }),
                                       ],
                                     },

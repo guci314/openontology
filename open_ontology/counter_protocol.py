@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import re
 import threading
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -316,12 +317,31 @@ def _param_json_schema(
     return schema
 
 
+def _format_scalar_display(val: Any) -> Any:
+    if isinstance(val, float) and not isinstance(val, bool) and math.isfinite(val) and val.is_integer():
+        return int(val)
+    return val
+
+
 def _friendly_record_label(rec: PublicRecordSnapshot) -> str:
     """Return human-readable display name for a public catalog record without leaking raw IDs alone."""
     raw_title = str(rec.title or "").strip()
     if raw_title and raw_title != rec.object_id:
         return raw_title
-    for key, val in (rec.fields or {}).items():
+    fields = rec.fields or {}
+    for key in ("name", "display_name", "full_name"):
+        val = fields.get(key)
+        if isinstance(val, str) and val.strip() and val.strip() != rec.object_id:
+            return val.strip()
+    for key, val in fields.items():
+        if not isinstance(val, str):
+            continue
+        clean_v = val.strip()
+        if not clean_v or clean_v == rec.object_id:
+            continue
+        if re.search(r"(_name|名称|姓名)", str(key), re.IGNORECASE):
+            return clean_v
+    for key, val in fields.items():
         if not isinstance(val, str):
             continue
         clean_v = val.strip()
@@ -1019,7 +1039,7 @@ def _format_work_item_title(
             continue
         if v is None or isinstance(v, bool):
             continue
-        raw_s = str(v).strip()
+        raw_s = str(_format_scalar_display(v)).strip()
         disp_v = id_map.get(raw_s, raw_s)
         s = re.sub(r"\s+", " ", disp_v).strip()
         if not s:
@@ -1050,7 +1070,7 @@ def _format_proposal_summary(
     id_map = _friendly_id_map(disclosure)
     param_part = (
         "，".join(
-            f"{field_lbls.get(k) or k}：{id_map.get(str(v).strip(), v) if isinstance(v, str) else v}"
+            f"{field_lbls.get(k) or k}：{id_map.get(str(v).strip(), v) if isinstance(v, str) else _format_scalar_display(v)}"
             for k, v in proposed_params.items()
             if v is not None and v != ""
         )

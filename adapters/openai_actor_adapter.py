@@ -1523,19 +1523,40 @@ class OpenAIActorAdapter:
             req.instance_id,
             scope_key,
         )
-        caller_privacy_note = ""
+        caller_context_lines: list[str] = []
         if req.caller_actor is not None:
             def _caller_ctx(rt: OntologyRuntime) -> tuple[str, list[str]]:
                 r_lbl = str(((req.display or rt.spec.display or {}).get("roles") or {}).get(caller_role) or caller_role)
                 return r_lbl, hidden_field_labels_for_caller(rt, req.caller_actor, req.display)
 
             c_role_lbl, hidden_labels = req.run_with_runtime(_caller_ctx)
+            c_name = str(getattr(req.caller_actor, "display_name", "") or req.caller_actor.actor_id).strip()
+            caller_context_lines.append(
+                "## 当前对话同事与隐私权限边界\n"
+                f"当前向你发起内部工作对话的同事是「{c_name}」（岗位：【{c_role_lbl}】），请直接面向该内部同事交流，"
+                "严禁把业务单据中的外部客户、报修人或患者姓名误当作当前提问同事称呼！"
+            )
             if hidden_labels:
-                caller_privacy_note = (
-                    f"## 当前对话同事的隐私权限边界\n"
-                    f"当前向你提问的内部同事岗位为【{c_role_lbl}】，对方无权查看以下保密字段：{'、'.join(hidden_labels)}。"
+                caller_context_lines.append(
+                    f"对方无权查看以下保密字段：{'、'.join(hidden_labels)}。"
                     "回复时严禁向对方透出、复述或间接推算这些保密字段的明文内容或具体数值；若对方追问，请礼貌告知「仅授权岗位可见」。"
                 )
+        if mounted.handled_work_items:
+            recent_items = list(mounted.handled_work_items.items())[-5:]
+            handled_lines = []
+            for wid_h, info_h in recent_items:
+                if isinstance(info_h, Mapping):
+                    st_h = str(info_h.get("status") or "").strip()
+                    sum_h = str(info_h.get("summary") or "").strip()[:140]
+                    handled_lines.append(f"- {wid_h} ({st_h}): {sum_h}")
+            if handled_lines:
+                caller_context_lines.append(
+                    "## 你本人近期已处理的待办记录\n"
+                    + "\n".join(handled_lines)
+                    + "\n（注意：由你本人刚才正常派工/锁档导致的关联资源「已排满/已占用」属于办理成功后的正常联动终态，"
+                    "切勿把正常联动终态误判成与岗位规程矛盾，更不要无故建议改派。）"
+                )
+        caller_privacy_note = "\n\n".join(caller_context_lines)
         if llm_model is None and self.runner_override is None:
             eff_count = len(resolve_effective_capabilities(req.workbench, mounted))
             offline_reply = (

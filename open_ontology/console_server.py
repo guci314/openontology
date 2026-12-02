@@ -3561,12 +3561,18 @@ class ConsoleService:
                 )
             op_name = wb.accept_op if is_accept else wb.decline_op
 
-            base_params: dict[str, Any] = {
-                wb.id_param: item_id,
-                wb.note_param: (payload.note or "").strip() or ("核准通过" if is_accept else "审核驳回"),
-            }
             item_kind = str(props.get(wb.kind_field, "")).strip()
             intent_action = str(props.get(wb.intent_action_field, "")).strip()
+            default_accept_note = (
+                "核准通过"
+                if item_kind.upper() == "APPROVAL"
+                else ("已受理并落单" if intent_action else "已办结")
+            )
+            base_params: dict[str, Any] = {
+                wb.id_param: item_id,
+                wb.note_param: (payload.note or "").strip()
+                or (default_accept_note if is_accept else "审核驳回"),
+            }
             raw_intent_json = str(props.get(wb.intent_params_field, "") or "{}").strip()
             try:
                 intent_params = json.loads(raw_intent_json) if raw_intent_json else {}
@@ -3584,7 +3590,9 @@ class ConsoleService:
 
             parent_item_id = str(props.get("parent_order_id") or "").strip()
             wi_desc = infer_work_item_descriptor(self.runtime.spec, object_type=type_name)
-            clean_note_str = (payload.note or "").strip() or ("核准通过" if is_accept else "审核驳回")
+            clean_note_str = (payload.note or "").strip() or (
+                default_accept_note if is_accept else "审核驳回"
+            )
 
             run_id = f"WQ-{uuid.uuid4().hex[:12]}"
             target_act = self.runtime.spec.actions.get(intent_action) if intent_action else None

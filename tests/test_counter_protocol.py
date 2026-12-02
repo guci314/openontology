@@ -2599,6 +2599,223 @@ def test_sanitize_external_receipt_preserves_customer_spoken_entity_noun(tmp_pat
         svc.runtime.close()
 
 
+def test_static_check_flags_undisclosed_external_link_and_internal_account_trap(tmp_path) -> None:
+    """Ratchet inventory P1 & procurement P1: builder_static_check catches undisclosed link targets and internal-account traps on external intake actions."""
+    import json as _json
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.builder_mcp import BuilderMCPServer
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+        assert _json.loads(
+            srv.call_tool(
+                "builder_create_ontology",
+                {"model_id": "ext_traps", "title_zh": "外部入口防呆", "starter": "blank_with_workcard"},
+            )["content"][0]["text"]
+        )["ok"]
+        assert _json.loads(
+            srv.call_tool(
+                "builder_apply_batch",
+                {
+                    "ops": [
+                        {"op": "add_role", "name": "clerk", "label_zh": "受理专员", "kind": "internal", "accepts_external": True},
+                        {"op": "add_role", "name": "ext_user", "label_zh": "外部申请人", "kind": "external", "allowed_target_roles": ["clerk"]},
+                        {
+                            "op": "add_object_type",
+                            "name": "Branch",
+                            "label_zh": "分店",
+                            "primary_key": "branch_id",
+                            "fields": [{"name": "branch_name", "label_zh": "分店名称", "field_type": "str"}],
+                        },
+                        {
+                            "op": "add_object_type",
+                            "name": "SupplyReq",
+                            "label_zh": "领用单",
+                            "primary_key": "req_id",
+                            "fields": [
+                                {"name": "requester_account", "label_zh": "申请人账号", "field_type": "str", "default": ""},
+                                {"name": "qty", "label_zh": "申领数量", "field_type": "int", "default": 1},
+                            ],
+                            "initial_statuses": ["待受理"],
+                            "transitions": {"待受理": []},
+                        },
+                        {
+                            "op": "add_link",
+                            "object_type": "SupplyReq",
+                            "field_name": "branch",
+                            "label_zh": "所属分店",
+                            "target_object_type": "Branch",
+                        },
+                        {
+                            "op": "add_create_action",
+                            "object_type": "SupplyReq",
+                            "action_name": "submit_req",
+                            "label_zh": "提交领用申请",
+                            "write_fields": ["branch", "requester_account", "qty"],
+                            "allowed_roles": ["clerk"],
+                            "allowed_external_roles": ["ext_user"],
+                            "allow_external_origin": True,
+                        },
+                    ]
+                },
+            )["content"][0]["text"]
+        )["ok"]
+
+        chk1 = _json.loads(
+            srv.call_tool("builder_static_check", {"force_refresh": True})["content"][0]["text"]
+        )
+        codes1 = {w["code"] for w in chk1["advisory_warnings"]}
+        assert "EXTERNAL_ACTION_LINK_TARGET_UNDISCLOSED" in codes1
+        assert "EXTERNAL_INTAKE_INTERNAL_ACCOUNT_TRAP" in codes1
+
+        # Fix both: disclose Branch via public view + drop requester_account from external intake action
+        assert _json.loads(
+            srv.call_tool(
+                "builder_apply_batch",
+                {
+                    "ops": [
+                        {
+                            "op": "add_view",
+                            "name": "public_branch_view",
+                            "description": "公开分店名录",
+                            "object_types": ["Branch"],
+                            "include_reachable_objects": False,
+                        },
+                        {
+                            "op": "add_role",
+                            "name": "ext_user",
+                            "label_zh": "外部申请人",
+                            "kind": "external",
+                            "allowed_target_roles": ["clerk"],
+                            "disclosure_view": "public_branch_view",
+                            "replace": True,
+                        },
+                        {
+                            "op": "add_create_action",
+                            "object_type": "SupplyReq",
+                            "action_name": "submit_req",
+                            "label_zh": "提交领用申请",
+                            "write_fields": ["branch", "qty"],
+                            "allowed_roles": ["clerk"],
+                            "allowed_external_roles": ["ext_user"],
+                            "allow_external_origin": True,
+                            "replace": True,
+                        },
+                    ]
+                },
+            )["content"][0]["text"]
+        )["ok"]
+
+        chk2 = _json.loads(
+            srv.call_tool("builder_static_check", {"force_refresh": True})["content"][0]["text"]
+        )
+        codes2 = {w["code"] for w in chk2["advisory_warnings"]}
+        assert "EXTERNAL_ACTION_LINK_TARGET_UNDISCLOSED" not in codes2
+        assert "EXTERNAL_INTAKE_INTERNAL_ACCOUNT_TRAP" not in codes2
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_inbox_completion_note_distinguishes_intake_execution_from_approval_and_strips_dot_zero() -> None:
+    """Ratchet procurement P1 & P2: EXECUTION intake completion defaults to '已受理并落单' (not '核准通过'), and whole-number floats render without '.0'."""
+    from pydantic import BaseModel
+
+    from open_ontology.counter_protocol import _format_proposal_summary, _format_work_item_title
+    from open_ontology.inbox import RoleInbox, register_work_item_primitives
+    from open_ontology.runtime import OntologyRuntime
+    from open_ontology.spec import Actor, OntologyObject, OntologySpec
+
+    class QuoteReq(OntologyObject):
+        __primary_key__ = "req_id"
+        __initial_statuses__ = ("待核对",)
+        __transitions__ = {"待核对": ()}
+
+        req_id: str
+        amount: float = 0.0
+        status: str = "待核对"
+
+    class QuoteParams(BaseModel):
+        amount: float
+
+    spec = OntologySpec()
+    spec.object_type(QuoteReq)
+    spec.role("buyer", "采购员", kind="internal", accepts_external=True)
+    spec.role("director", "采购主管", kind="internal")
+    spec.role("supplier", "供应商", kind="external", allowed_target_roles=("buyer",))
+
+    @spec.edit_function("submit_quote", QuoteParams, touched_object_types=("QuoteReq",))
+    def _submit_quote(batch, params: QuoteParams):
+        qid = f"Q-{len(batch.query(QuoteReq)) + 1}"
+        batch.create(QuoteReq(req_id=qid, amount=params.amount, status="待核对"))
+
+    spec.declare_action(
+        "submit_quote",
+        edit_function="submit_quote",
+        allowed_roles=("buyer", "director"),
+        allowed_external_roles=("supplier",),
+        allow_external_origin=True,
+        description="提交报价",
+    )
+    spec.display.setdefault("actions", {})["submit_quote"] = "提交报价"
+    spec.display.setdefault("fields", {})["amount"] = "报价金额"
+    register_work_item_primitives(spec)
+
+    title_txt = _format_work_item_title(spec, "submit_quote", {"amount": 18600.0}, ())
+    summary_txt = _format_proposal_summary(spec, "submit_quote", {"amount": 18600.0}, ())
+    assert "18600.0" not in title_txt and "18600" in title_txt
+    assert "18600.0" not in summary_txt and "18600" in summary_txt
+
+    rt = OntologyRuntime(spec)
+    try:
+        buyer_actor = Actor(actor_id="act-buyer", role="buyer", display_name="李采购", clearance_tags={"*"})
+        director_actor = Actor(actor_id="act-dir", role="director", display_name="张主管", clearance_tags={"*"})
+        ext_actor = Actor(actor_id="ext-sup", role="supplier", clearance_tags=set())
+
+        exec_wi = RoleInbox.send_message(
+            rt,
+            ext_actor,
+            assignee_role="buyer",
+            title=title_txt,
+            message="外部报价提交",
+            requested_action="submit_quote",
+            requested_params={"amount": 18600.0},
+        )
+        res_exec = RoleInbox.resolve_item(
+            rt,
+            str(exec_wi["item_id"]),
+            decision="accept",
+            actor=buyer_actor,
+        )
+        assert res_exec["ok"] is True and res_exec["committed"] is True
+        exec_obj = rt.get_object("WorkItem", str(exec_wi["item_id"]), buyer_actor)
+        assert exec_obj.resolution_note == "已受理并落单"
+
+        appr_wi = RoleInbox.send_message(
+            rt,
+            buyer_actor,
+            assignee_role="director",
+            title="超额核准",
+            message="请主管复核",
+            requested_action="submit_quote",
+            requested_params={"amount": 18600.0},
+            extra_fields={"card_kind": "APPROVAL"},
+        )
+        res_appr = RoleInbox.resolve_item(
+            rt,
+            str(appr_wi["item_id"]),
+            decision="accept",
+            actor=director_actor,
+        )
+        assert res_appr["ok"] is True and res_appr["committed"] is True
+        appr_obj = rt.get_object("WorkItem", str(appr_wi["item_id"]), director_actor)
+        assert appr_obj.resolution_note == "核准通过"
+    finally:
+        rt.close()
+
+
+
 
 
 

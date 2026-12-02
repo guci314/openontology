@@ -1209,8 +1209,8 @@ _BUILDER_SERVER_INSTRUCTIONS: str = (
     "严禁手画字符图或手写 mermaid 代码块！对话流三张独立卡片严格正交分工（互斥、零双入口）且统一使用标准业务术语："
     "①「业务蓝图」（规则与结构卡，顶栏四页签为「对象关系图」「状态流转图」「岗位与权限」「动作与规则」）：调用 builder_present_view(view_kind='domain_graph' / 'state_flow' / 'roles' / 'actions') 展示对象关系图、状态流转图、岗位与权限、以及动作与规则，不含具体账本与数据记录；"
     "②「接待柜台」（纯外部角色专用独立卡 · 默认优先切演练账本 · 点击右上角「沉浸试跑」才可开启左右对照演练）：当用户说『打开接待柜台 / 我扮演客户或报修人试跑 / 外部提交试试』时调用 builder_present_view(view_kind='reception_counter', external_role?, counter_role?) 投出；caption_zh 请简短（不超过 16 字，如『业主报修接待柜台』），严禁在 caption_zh 或回复里谎称对话流卡片本身“左侧填表、右侧客服分栏”（只有点击右上角「沉浸试跑」→「左右对照演练」才会出现分栏对照！）；外部角色入口严禁再混入「业务台账」；\n"
-    "③「业务台账」（纯内部岗位专用账本与数据卡，顶栏身份下拉仅列内部人员账号；顶栏最上面一排是『正式账本 / 演练账本』切换与当前视角切换，下方页签栏严格只有 4 个页签：『业务数据』『执行动作』『待办收件箱』『人员账号』，没有『统计查询』页签！演练账本黄条里的恢复按钮叫『重置演练数据』，回复中切勿说在『中部』切换账本或存在『统计查询』页签）：调用 builder_present_view(view_kind='object_view') 展示。 \n"
-    "5. 【保护主业务账本 · 按需试跑与仿真 · 纯问答严禁误弹写库表单】：当用户仅提出纯概念/使用疑问（如『XX 是什么意思』）时，直接用 2～4 句通俗中文解释，严禁擅自调用 builder_roleplay(mode='open_form') 弹出写库表单，也不要凭空臆测用户当前正停留在卡片里的哪张具体表单！当用户仅要求『新建模型 / 修改规则 / 出图』时，完成建模、配账号、灌样例、builder_static_check（若 advisory_warnings 报告门禁与脱敏字段旁路冲突需主动提醒用户）与 builder_present_view 后立即回复，严禁擅自调用 builder_roleplay 或 builder_simtest_run！"
+    "③「业务台账」（纯内部岗位专用账本与数据卡，顶栏身份下拉仅列内部人员账号；顶栏最上面一排是『正式账本 / 演练账本』切换与当前视角切换，下方页签栏严格只有 4 个页签：『业务数据』『执行动作』『待办收件箱』『人员账号』，没有『统计查询』页签！『人员账号』右上角按钮叫「＋ 人员 / 数字员工上岗」（点击后行内展开表单：员工类型、所属岗位、姓名 / 称谓、履职授权模式 + 确认上岗，绝无独立弹窗或模型接入选项），数字员工状态为「🟢 在岗」/「⏸ 已暂停」，行内按钮为「💬 对话」「⚡ 处理待办」「⏸ 暂停 / ▶ 恢复」「⏏ 下岗」，严禁编造『＋ 新增人员』『已连接』『立即处理待办』『离岗』『模型接入弹窗』！演练账本黄条里的恢复按钮叫『重置演练数据』，回复中切勿说在『中部』切换账本或存在『统计查询』页签）：调用 builder_present_view(view_kind='object_view') 展示。 \n"
+    "5. 【保护主业务账本与既有数据/员工 · 按需试跑与仿真 · 纯问答严禁误弹写库表单】：当用户仅提出纯概念/使用疑问（如『XX 是什么意思』）时，直接用 2～4 句通俗中文解释，严禁擅自调用 builder_roleplay(mode='open_form') 弹出写库表单，也不要凭空臆测用户当前正停留在卡片里的哪张具体表单！当用户仅要求『新建模型 / 修改规则 / 出图』时，完成建模、配账号、灌样例、builder_static_check（若 advisory_warnings 报告门禁与脱敏字段旁路冲突需主动提醒用户）与 builder_present_view 后立即回复，严禁擅自调用 builder_roleplay 或 builder_simtest_run！严禁在未经用户明确授权时擅自调用动作改写已完成/已归档历史记录（如擅改已完结单据的备注或验收结论——发现隐私或合规风险应口头提醒并征询用户），也严禁在用户仅要求新增规则/核查权限或状态时擅自下岗/移除已上岗数字员工或重置账本！"
     "除非用户明确下令修改主业务账本（main）中的真实记录，否则切勿对 main 直接执行非 dry_run 的 execute_action 造成意外状态污染——验证规则请优先传 dry_run=true、传 instance_id='scratch' 在演练库试跑、或使用沙盘工具；全角色仿真一律传 builder_simtest_run(mode='quick')。\n"
     "6. 【自然业务术语 · 零外部网页链接 · 零技术黑话泄漏 · 单轮不叠重复卡】：全产品严格收敛为三张正交核心业务卡片：『业务蓝图』、『接待柜台』（纯外部角色两阶段协商）与『业务台账』（纯内部岗位数据/动作/待办）；"
     "同一轮内最多只调用 1 次业务蓝图（务必在所有 batch/op 修改与验证全部结束后，最后才调用 1 次 builder_present_view；严禁改到一半先弹一张蓝图、补改或验完后再弹第二张，导致对话流堆叠多张「旧版蓝图（已更新）」！），也绝不要同时调用 builder_present_view(object_view) 和 builder_roleplay(open_form) 导致上下叠出两张重复的『业务台账』；"
@@ -1780,13 +1780,25 @@ class BuilderMCPServer:
         mapping: Mapping[str, Any] = props if isinstance(props, Mapping) else {}
         if not mapping and hasattr(loaded, "model_dump"):
             mapping = loaded.model_dump(mode="python")
-        for fk_n in ("name", "title", "memo", "subject"):
+        for fk_n in ("name", "display_name", "full_name"):
             cand = mapping.get(fk_n) if mapping else getattr(loaded, fk_n, None)
             if isinstance(cand, str) and cand.strip() and cand.strip() != oid:
                 return cand.strip()
         for fk_n, cand in mapping.items():
             if (
-                (fk_n.endswith("_name") or fk_n.endswith("_title"))
+                fk_n.endswith("_name")
+                and isinstance(cand, str)
+                and cand.strip()
+                and cand.strip() != oid
+            ):
+                return cand.strip()
+        for fk_n in ("title", "memo", "subject"):
+            cand = mapping.get(fk_n) if mapping else getattr(loaded, fk_n, None)
+            if isinstance(cand, str) and cand.strip() and cand.strip() != oid:
+                return cand.strip()
+        for fk_n, cand in mapping.items():
+            if (
+                fk_n.endswith("_title")
                 and isinstance(cand, str)
                 and cand.strip()
                 and cand.strip() != oid
@@ -1795,7 +1807,10 @@ class BuilderMCPServer:
         return ""
 
     def _tool_static_check(self, actor: Actor, args: Mapping[str, Any]) -> dict[str, Any]:
-        from open_ontology.counter_protocol import resolve_external_requestable_actions
+        from open_ontology.counter_protocol import (
+            _resolve_param_link_target,
+            resolve_external_requestable_actions,
+        )
         from open_ontology.role_agent import validate_window_intake_action
 
         report = self.service.run_static_check(
@@ -1861,6 +1876,102 @@ class BuilderMCPServer:
                                     ),
                                 }
                             )
+        # External intake structural traps: undisclosed link targets & internal-account gates
+        disp_fields_all = disp.get("fields") or {}
+        disp_objs_all = disp.get("objects") or {}
+        internal_acct_re = re.compile(
+            r"(?:申请人账号|内部账号|员工账号|员工工号|内部工号|"
+            r"applicant_account|requester_account|staff_account|employee_account|internal_account)",
+            re.I,
+        )
+        warned_undisclosed_links: set[tuple[str, str, str, str]] = set()
+        warned_internal_acct_traps: set[tuple[str, str]] = set()
+        for rname, rdef in spec.roles.items():
+            if rdef.kind != "external":
+                continue
+            rlabel = str(disp_roles.get(rname) or rdef.description or rname)
+            req_acts = resolve_external_requestable_actions(spec, rname)
+            if not req_acts:
+                continue
+            view_name = str(rdef.disclosure_view or "").strip()
+            disclosed_ots = (
+                set(spec.get_view(view_name).object_types or ())
+                if (view_name and view_name in spec.views)
+                else set()
+            )
+            for act in req_acts:
+                act_lbl = str(disp_actions.get(act.name) or act.name)
+                touched_ots = tuple(getattr(act, "touched_object_types", ()) or ())
+                primary_ot = touched_ots[0] if touched_ots else ""
+                pk_skip = (
+                    spec.get_object_type_def(primary_ot).primary_key
+                    if primary_ot and primary_ot in spec.object_types
+                    else ""
+                )
+                criteria_blobs: list[str] = [str(getattr(act, "description", "") or "")]
+                for crit in getattr(act, "submission_criteria", ()) or ():
+                    if isinstance(crit, Mapping):
+                        criteria_blobs.extend(
+                            str(crit.get(k) or "")
+                            for k in ("message", "summary_zh", "description", "label", "field")
+                        )
+                act_text_blob = "\n".join(criteria_blobs)
+                trap_hit = (
+                    "内部申请请填写" in act_text_blob
+                    or bool(internal_acct_re.search(act_text_blob))
+                )
+                for pname, pfield in (getattr(act.params, "model_fields", {}) or {}).items():
+                    fld_lbl = str(
+                        disp_fields_all.get(f"{primary_ot}.{pname}")
+                        or disp_fields_all.get(pname)
+                        or getattr(pfield, "description", "")
+                        or pname
+                    )
+                    if internal_acct_re.search(f"{pname} {fld_lbl}"):
+                        trap_hit = True
+                    if pk_skip and pname == pk_skip:
+                        continue
+                    target_ot = _resolve_param_link_target(spec, act, pname)
+                    if target_ot and target_ot in spec.object_types and target_ot not in disclosed_ots:
+                        key_u = (rname, act.name, pname, target_ot)
+                        if key_u not in warned_undisclosed_links:
+                            warned_undisclosed_links.add(key_u)
+                            tgt_lbl = str(disp_objs_all.get(target_ot) or target_ot)
+                            view_hint = (
+                                f"在「{view_name}」的 object_types 中补充「{target_ot}」（add_view(..., replace=True)）"
+                                if view_name
+                                else f"新建公开视图 add_view(include_reachable_objects=false, object_types=[..., '{target_ot}']) 并用 add_role('{rname}', disclosure_view=..., replace=True) 绑定"
+                            )
+                            warnings.append(
+                                {
+                                    "code": "EXTERNAL_ACTION_LINK_TARGET_UNDISCLOSED",
+                                    "severity": "warning",
+                                    "external_role": rname,
+                                    "action": act.name,
+                                    "field": pname,
+                                    "target_object_type": target_ot,
+                                    "message": (
+                                        f"外部角色「{rlabel}」的可申办动作「{act_lbl}」（{act.name}）包含关联字段「{fld_lbl}」（{pname} -> {tgt_lbl}/{target_ot}），"
+                                        f"但「{target_ot}」尚未加入外部角色的 disclosure_view 公开目录，会导致接待柜台表单无法选择或隐藏该字段！"
+                                        f"请{view_hint}；或若该字段确属内部后置指派，请将「{pname}」移出外部建单动作的 write_fields。"
+                                    ),
+                                }
+                            )
+                if trap_hit and (rname, act.name) not in warned_internal_acct_traps:
+                    warned_internal_acct_traps.add((rname, act.name))
+                    warnings.append(
+                        {
+                            "code": "EXTERNAL_INTAKE_INTERNAL_ACCOUNT_TRAP",
+                            "severity": "warning",
+                            "external_role": rname,
+                            "action": act.name,
+                            "message": (
+                                f"对外开放动作「{act_lbl}」（{act.name}）要求外部角色「{rlabel}」填写或校验内部「申请人账号/工号」，"
+                                "而外部用户没有内部员工账号且接待柜台预演以窗口代理身份运行，这会直接阻断外部用户在接待柜台提交！"
+                                "请从对外入口动作中移除内部账号字段与「内部申请请填写…」前置阻断（内部提单可由后台自动采集操作者身份并排除预演代理，或单独提供内部提交入口）。"
+                            ),
+                        }
+                    )
         row_iso_re = re.compile(
             r"(?:自己名下|名下预约|名下工单|名下单据|自己负责|本人名下|各自名下|所属分店|本分店|本门店|本部门|所属部门|只看自己|仅自己|主诊.*可见|按主诊)"
         )
@@ -3081,6 +3192,13 @@ class BuilderMCPServer:
                     "registered_adapter_kinds": self.actor_adapters.list_adapter_kinds(),
                 }
 
+            explicit_iid = str(args.get("instance_id") or "").strip().lower()
+            sibling_iids: list[str] = []
+            if not explicit_iid and mdir is not None and (mdir / "instances").is_dir():
+                for cand_iid in ("main", "scratch"):
+                    if cand_iid != iid and (mdir / "instances" / f"{cand_iid}.db").is_file():
+                        sibling_iids.append(cand_iid)
+
             if op == "mount":
                 rec = self.actor_adapters.mount_actor(
                     spec=spec_now,
@@ -3100,6 +3218,26 @@ class BuilderMCPServer:
                     else None,
                     display=disp,
                 )
+                for sib_iid in sibling_iids:
+                    try:
+                        self.actor_adapters.mount_actor(
+                            spec=spec_now,
+                            mdir=mdir,
+                            instance_id=sib_iid,
+                            role=rec.role,
+                            adapter_kind=rec.adapter_kind,
+                            actor_id=rec.actor_id,
+                            display_name=rec.display_name,
+                            unit_name=rec.unit_name,
+                            clearance_tags=list(rec.clearance_tags),
+                            autonomy_mode=rec.autonomy_mode,
+                            auto_inbox=rec.auto_inbox,
+                            allowed_capabilities=list(rec.allowed_capabilities),
+                            adapter_options=dict(rec.adapter_options),
+                            display=disp,
+                        )
+                    except OpenOntologyError:
+                        pass
                 self.service._preview_cache.clear()
                 mounted = self.actor_adapters.serialize_for_snapshot(
                     spec_now, mdir, iid, display=disp
@@ -3116,31 +3254,47 @@ class BuilderMCPServer:
                 aid_u = str(args.get("actor_id") or "").strip()
                 if not aid_u:
                     raise InvariantError("update_mount requires non-empty actor_id", code="INVALID_PARAMETER")
+                upd_kwargs = {
+                    "display_name": args.get("display_name"),
+                    "unit_name": args.get("unit_name"),
+                    "clearance_tags": args.get("clearance_tags"),
+                    "autonomy_mode": (
+                        str(args["autonomy_mode"]).strip().upper()  # type: ignore[arg-type]
+                        if args.get("autonomy_mode") is not None
+                        else None
+                    ),
+                    "auto_inbox": args.get("auto_inbox"),
+                    "allowed_capabilities": args.get("allowed_capabilities"),
+                    "adapter_options": (
+                        args.get("adapter_options")
+                        if isinstance(args.get("adapter_options"), Mapping)
+                        else None
+                    ),
+                    "status": (
+                        str(args["status"]).strip().upper()  # type: ignore[arg-type]
+                        if args.get("status") is not None
+                        else None
+                    ),
+                    "display": disp,
+                }
                 rec_u = self.actor_adapters.update_mount(
                     spec=spec_now,
                     mdir=mdir,
                     instance_id=iid,
                     actor_id=aid_u,
-                    display_name=args.get("display_name"),
-                    unit_name=args.get("unit_name"),
-                    clearance_tags=args.get("clearance_tags"),
-                    autonomy_mode=(
-                        str(args["autonomy_mode"]).strip().upper()  # type: ignore[arg-type]
-                        if args.get("autonomy_mode") is not None
-                        else None
-                    ),
-                    auto_inbox=args.get("auto_inbox"),
-                    allowed_capabilities=args.get("allowed_capabilities"),
-                    adapter_options=args.get("adapter_options")
-                    if isinstance(args.get("adapter_options"), Mapping)
-                    else None,
-                    status=(
-                        str(args["status"]).strip().upper()  # type: ignore[arg-type]
-                        if args.get("status") is not None
-                        else None
-                    ),
-                    display=disp,
+                    **upd_kwargs,
                 )
+                for sib_iid in sibling_iids:
+                    try:
+                        self.actor_adapters.update_mount(
+                            spec=spec_now,
+                            mdir=mdir,
+                            instance_id=sib_iid,
+                            actor_id=aid_u,
+                            **upd_kwargs,
+                        )
+                    except OpenOntologyError:
+                        pass
                 self.service._preview_cache.clear()
                 mounted = self.actor_adapters.serialize_for_snapshot(
                     spec_now, mdir, iid, display=disp
@@ -3159,6 +3313,11 @@ class BuilderMCPServer:
                     raise InvariantError(f"{op} requires non-empty actor_id", code="INVALID_PARAMETER")
                 if op == "unmount":
                     removed = self.actor_adapters.unmount_actor(mdir, iid, aid_m)
+                    for sib_iid in sibling_iids:
+                        try:
+                            self.actor_adapters.unmount_actor(mdir, sib_iid, aid_m)
+                        except OpenOntologyError:
+                            pass
                     self.service._preview_cache.clear()
                     mounted = self.actor_adapters.serialize_for_snapshot(
                         spec_now, mdir, iid, display=disp
@@ -3172,6 +3331,11 @@ class BuilderMCPServer:
                     }
                 new_st = "PAUSED" if op == "pause" else "ONLINE"
                 updated = self.actor_adapters.set_status(mdir, iid, aid_m, new_st)  # type: ignore[arg-type]
+                for sib_iid in sibling_iids:
+                    try:
+                        self.actor_adapters.set_status(mdir, sib_iid, aid_m, new_st)  # type: ignore[arg-type]
+                    except OpenOntologyError:
+                        pass
                 self.service._preview_cache.clear()
                 mounted = self.actor_adapters.serialize_for_snapshot(
                     spec_now, mdir, iid, display=disp
@@ -4723,7 +4887,15 @@ class BuilderMCPServer:
             fld = str(guard.get("field") or "")
             flbl = str(field_labels.get(fld) or fld)
             raw_op = str(guard.get("op") or "le")
-            val = guard.get("value")
+            raw_val = guard.get("value")
+            val = (
+                int(raw_val)
+                if isinstance(raw_val, float)
+                and not isinstance(raw_val, bool)
+                and math.isfinite(raw_val)
+                and raw_val.is_integer()
+                else raw_val
+            )
             allowed_set = {str(r) for r in (allowed_roles or ()) if str(r)}
             byp = [
                 str(role_labels.get(str(r), str(r)))
@@ -5047,6 +5219,55 @@ class BuilderMCPServer:
 
         with self.service._lock:
             demo_actors = self._serialize_demo_actors_unlocked()
+            # Attach live domain scheduling/entity status (when an actor mirrors a staff/resource record)
+            ref_target_ots: set[str] = set()
+            for prop in self.service.runtime.spec.object_properties.values():
+                rng = str(getattr(prop, "range", "") or "").strip()
+                if rng and rng != "WorkItem":
+                    ref_target_ots.add(rng)
+            for _ot_n, _ocls in self.service.runtime.spec.object_types.items():
+                if _ot_n == "WorkItem":
+                    continue
+                for _fld_info in getattr(_ocls, "model_fields", {}).values():
+                    _fmeta = extract_object_property_meta(_fld_info)
+                    if _fmeta and _fmeta[0] and _fmeta[0] != "WorkItem":
+                        ref_target_ots.add(str(_fmeta[0]))
+            status_probe = Actor(actor_id="studio_status_probe", role="system", clearance_tags={"*"})
+            status_by_ot_pk: dict[tuple[str, str], tuple[str, str]] = {}
+            status_by_title: dict[str, list[tuple[str, str]]] = {}
+            for _rot in sorted(ref_target_ots):
+                _rcls = self.service.runtime.spec.object_types.get(_rot)
+                if _rcls is None or "status" not in getattr(_rcls, "model_fields", {}):
+                    continue
+                for _robj in self.service.runtime.query_objects(_rcls, status_probe):
+                    _roid = str(_robj.primary_key_value() or "").strip()
+                    _rprops = _robj.model_dump(mode="python")
+                    _rst = str(_rprops.get("status") or "").strip()
+                    if not _roid or not _rst:
+                        continue
+                    _rtitle = str(self._resolve_friendly_title(_rot, _roid, obj=_robj) or _roid).strip()
+                    status_by_ot_pk[(_rot, _roid)] = (_rtitle, _rst)
+                    if _rtitle and _rtitle != _roid:
+                        status_by_title.setdefault(_rtitle, []).append((_roid, _rst))
+            for _da in demo_actors:
+                _da_name = str(_da.get("display_name") or "").strip()
+                _matched_st = ""
+                for _tg in _da.get("clearance_tags") or ():
+                    if ":" not in str(_tg):
+                        continue
+                    _, _tg_oid = str(_tg).split(":", 1)
+                    _tg_oid = _tg_oid.strip()
+                    for (_rot, _roid), (_rtitle, _rst) in status_by_ot_pk.items():
+                        if _roid == _tg_oid and (not _da_name or _rtitle == _da_name or _rtitle == _roid):
+                            _matched_st = _rst
+                            break
+                    if _matched_st:
+                        break
+                if not _matched_st and _da_name and len(status_by_title.get(_da_name) or ()) == 1:
+                    _matched_st = status_by_title[_da_name][0][1]
+                if _matched_st:
+                    _da["domain_status"] = _matched_st
+                    _da["domain_status_label"] = str(status_labels.get(_matched_st, _matched_st))
             req_aid = str(actor_id_override or "").strip()
             if req_aid and req_aid in self.service._demo_profiles:
                 view_actor = self.service._demo_profiles[req_aid].to_actor(self.service.org_directory)
@@ -5200,6 +5421,14 @@ class BuilderMCPServer:
                                             break
                                     if not p_lbl:
                                         p_lbl = str(field_labels.get(pk_key) or "").strip() or str(pk_key)
+                                    fmt_pv = (
+                                        int(pv_val)
+                                        if isinstance(pv_val, float)
+                                        and not isinstance(pv_val, bool)
+                                        and math.isfinite(pv_val)
+                                        and pv_val.is_integer()
+                                        else pv_val
+                                    )
                                     val_str = (
                                         "🔒 仅授权可见"
                                         if is_masked_param
@@ -5207,7 +5436,7 @@ class BuilderMCPServer:
                                         if pv_val is True
                                         else "否"
                                         if pv_val is False
-                                        else str(pv_val).strip()
+                                        else str(fmt_pv).strip()
                                     )
                                     if not is_masked_param and isinstance(pv_val, str) and val_str:
                                         ref_ot = ""
@@ -5477,20 +5706,38 @@ class BuilderMCPServer:
                 display=disp_for_wb,
             )
             reg_adapters_snap = self.actor_adapters.list_adapter_kinds()
-            actor_role_by_id_snap = {
-                str(a.get("actor_id") or ""): str(a.get("role") or "")
-                for a in demo_actors
-                if a.get("actor_id") and a.get("role")
-            }
-            actor_name_by_id_snap = {
-                str(a.get("actor_id") or ""): str(a.get("display_name") or a.get("actor_id") or "")
-                for a in demo_actors
-                if a.get("actor_id")
-            }
+            actor_role_by_id_snap: dict[str, str] = {}
+            actor_name_by_id_snap: dict[str, str] = {}
+            for _hist_iid in ("main", eff_iid_snap):
+                for _h_aid, _h_meta in self.actor_adapters.get_historical_actors(eff_mdir, _hist_iid).items():
+                    if _h_meta.get("role"):
+                        actor_role_by_id_snap[_h_aid] = _h_meta["role"]
+                    if _h_meta.get("display_name"):
+                        actor_name_by_id_snap[_h_aid] = _h_meta["display_name"]
+            for a in demo_actors:
+                _daid = str(a.get("actor_id") or "")
+                if _daid and a.get("role"):
+                    actor_role_by_id_snap[_daid] = str(a.get("role") or "")
+                if _daid:
+                    actor_name_by_id_snap[_daid] = str(a.get("display_name") or _daid)
             for _m_item in mounted_list_snap:
                 actor_role_by_id_snap[_m_item.actor_id] = _m_item.role
                 actor_name_by_id_snap[_m_item.actor_id] = _m_item.display_name or _m_item.actor_id
-            copilot_advice_by_item: dict[str, str] = {}
+
+            def _resolve_actor_badge_label(raw_aid: str) -> str:
+                if not raw_aid:
+                    return ""
+                known = actor_name_by_id_snap.get(raw_aid)
+                if known and known != raw_aid:
+                    return known
+                m_agt = re.match(r"^(?:agt|bot|aa|oa)[-_](.+?)(?:[-_]\d+)?$", raw_aid)
+                if m_agt:
+                    cand_role = m_agt.group(1).replace("-", "_")
+                    rlbl = role_label_map.get(cand_role) or ""
+                    return f"{rlbl}（数字员工）" if rlbl else "数字员工"
+                return known or raw_aid
+
+            copilot_advice_map: dict[str, list[tuple[str, str]]] = {}
             for _m_item in mounted_list_snap:
                 for _wid_k, _w_info in (_m_item.handled_work_items or {}).items():
                     if not isinstance(_w_info, Mapping):
@@ -5498,14 +5745,23 @@ class BuilderMCPServer:
                     if _m_item.autonomy_mode == "COPILOT" or str(_w_info.get("status") or "") == "copilot_advice":
                         _adv_txt = str(_w_info.get("summary") or "").strip()
                         if _adv_txt:
-                            copilot_advice_by_item[str(_wid_k)] = _adv_txt
+                            _m_lbl = str(_m_item.display_name or _m_item.actor_id).strip()
+                            copilot_advice_map.setdefault(str(_wid_k), []).append((_m_lbl, _adv_txt))
             for _wi in inbox_items:
                 _wid_str = str(_wi.get("item_id") or "").strip()
-                _wi["copilot_advice"] = copilot_advice_by_item.get(_wid_str, "")
+                _adv_pairs = copilot_advice_map.get(_wid_str) or []
+                if len(_adv_pairs) > 1:
+                    _wi["copilot_advice"] = "；".join(
+                        f"{lbl}：{txt}" if lbl else txt for lbl, txt in _adv_pairs
+                    )
+                elif len(_adv_pairs) == 1:
+                    _wi["copilot_advice"] = _adv_pairs[0][1]
+                else:
+                    _wi["copilot_advice"] = ""
                 _res_aid = str(_wi.get("resolved_by_actor_id") or "").strip()
-                _wi["resolved_by_label"] = actor_name_by_id_snap.get(_res_aid, _res_aid) if _res_aid else ""
+                _wi["resolved_by_label"] = _resolve_actor_badge_label(_res_aid)
                 _clm_aid = str(_wi.get("claimed_by_actor_id") or "").strip()
-                _wi["claimed_by_label"] = actor_name_by_id_snap.get(_clm_aid, _clm_aid) if _clm_aid else ""
+                _wi["claimed_by_label"] = _resolve_actor_badge_label(_clm_aid)
                 _req_aid = str(_wi.get("requester_actor_id") or "").strip()
                 _up_st = str(_wi.get("status") or "OPEN").strip().upper()
                 _is_actionable_st = _up_st in ("OPEN", "CLAIMED", "IN_PROGRESS", "ESCALATED", "SLA_BREACHED")

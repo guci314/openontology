@@ -495,6 +495,7 @@ class ActorAdapterRegistry:
         self._adapters: dict[str, ActorAdapter] = {}
         self._default_counter_adapter: ActorAdapter | None = None
         self._mem_mounts: dict[str, dict[str, MountedActor]] = {}
+        self._mem_historical_actors: dict[str, dict[str, dict[str, str]]] = {}
 
     def register_adapter(self, adapter_kind: str, adapter: ActorAdapter) -> None:
         kind = str(adapter_kind or getattr(adapter, "adapter_kind", "") or "").strip()
@@ -560,24 +561,86 @@ class ActorAdapterRegistry:
                 continue
         return out
 
+    def _load_history_unlocked(
+        self, mdir: Path | None, instance_id: str
+    ) -> dict[str, dict[str, str]]:
+        key = self._instance_key(mdir, instance_id)
+        mfile = self._mounts_file(mdir, instance_id)
+        if mfile is None:
+            raw_hist = self._mem_historical_actors.get(key) or {}
+            return {str(aid): dict(meta) for aid, meta in raw_hist.items()}
+        if not mfile.is_file():
+            return {}
+        try:
+            raw = json.loads(mfile.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        out: dict[str, dict[str, str]] = {}
+        raw_hist_map = raw.get("historical_actors")
+        if isinstance(raw_hist_map, Mapping):
+            for aid, meta in raw_hist_map.items():
+                if not isinstance(meta, Mapping):
+                    continue
+                aid_s = str(aid or "").strip()
+                if not aid_s:
+                    continue
+                out[aid_s] = {
+                    "display_name": str(meta.get("display_name") or "").strip(),
+                    "role": str(meta.get("role") or "").strip(),
+                }
+        return out
+
     def _save_unlocked(
         self,
         mdir: Path | None,
         instance_id: str,
         mounts: Mapping[str, MountedActor],
+        *,
+        extra_history: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         key = self._instance_key(mdir, instance_id)
+        hist = self._load_history_unlocked(mdir, instance_id)
+        if extra_history:
+            for aid, meta in extra_history.items():
+                aid_s = str(aid or "").strip()
+                if not aid_s or not isinstance(meta, Mapping):
+                    continue
+                prev = hist.get(aid_s, {})
+                dn = str(meta.get("display_name") or prev.get("display_name") or "").strip()
+                rl = str(meta.get("role") or prev.get("role") or "").strip()
+                if dn or rl:
+                    hist[aid_s] = {"display_name": dn, "role": rl}
+        for m in mounts.values():
+            dn = str(m.display_name or "").strip()
+            rl = str(m.role or "").strip()
+            if dn or rl:
+                hist[m.actor_id] = {"display_name": dn, "role": rl}
         mfile = self._mounts_file(mdir, instance_id)
         if mfile is None:
             self._mem_mounts[key] = dict(mounts)
+            self._mem_historical_actors[key] = hist
             return
         mfile.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
             "instance_id": str(instance_id or "main").strip().lower() or "main",
             "mounts": [m.model_dump(mode="json") for m in mounts.values()],
+            "historical_actors": hist,
         }
         mfile.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def get_historical_actors(
+        self, mdir: Path | None, instance_id: str
+    ) -> dict[str, dict[str, str]]:
+        """Return remembered ``{actor_id: {'display_name', 'role'}}`` across mounts and unmounts."""
+        with self._lock:
+            hist = self._load_history_unlocked(mdir, instance_id)
+            for m in self._load_unlocked(mdir, instance_id).values():
+                hist[m.actor_id] = {
+                    "display_name": str(m.display_name or "").strip(),
+                    "role": str(m.role or "").strip(),
+                }
+            return {aid: dict(meta) for aid, meta in hist.items()}
 
     def list_mounted(self, mdir: Path | None, instance_id: str) -> list[MountedActor]:
         with self._lock:
@@ -599,16 +662,35 @@ class ActorAdapterRegistry:
         *,
         require_auto_inbox: bool = False,
     ) -> MountedActor | None:
+        workers = self.get_active_actors_for_role(
+            mdir,
+            instance_id,
+            role_name,
+            require_auto_inbox=require_auto_inbox,
+        )
+        return workers[0] if workers else None
+
+    def get_active_actors_for_role(
+        self,
+        mdir: Path | None,
+        instance_id: str,
+        role_name: str,
+        *,
+        require_auto_inbox: bool = False,
+    ) -> list[MountedActor]:
+        """Return all matching ``ONLINE`` mounted actors ordered with ``COPILOT`` before ``AUTO``."""
         clean_role = str(role_name or "").strip()
         with self._lock:
-            for m in self._load_unlocked(mdir, instance_id).values():
-                if m.role != clean_role or m.status != "ONLINE":
-                    continue
-                if require_auto_inbox and not m.auto_inbox:
-                    continue
-                if m.adapter_kind in self._adapters:
-                    return m
-        return None
+            matched = [
+                m
+                for m in self._load_unlocked(mdir, instance_id).values()
+                if m.role == clean_role
+                and m.status == "ONLINE"
+                and (not require_auto_inbox or m.auto_inbox)
+                and m.adapter_kind in self._adapters
+            ]
+        matched.sort(key=lambda m: (0 if m.autonomy_mode == "COPILOT" else 1, m.actor_id))
+        return matched
 
     def mount_actor(
         self,
@@ -788,22 +870,34 @@ class ActorAdapterRegistry:
             removed = mounts.pop(str(actor_id or "").strip(), None)
             if removed is None:
                 raise ObjectNotFoundError(f"mounted actor {actor_id!r} not found")
-            self._save_unlocked(mdir, instance_id, mounts)
+            self._save_unlocked(
+                mdir,
+                instance_id,
+                mounts,
+                extra_history={
+                    removed.actor_id: {
+                        "display_name": removed.display_name,
+                        "role": removed.role,
+                    }
+                },
+            )
             return removed
 
     def unmount_by_role(self, mdir: Path | None, instance_id: str, role_name: str) -> list[str]:
         clean_role = str(role_name or "").strip()
         removed: list[str] = []
+        removed_hist: dict[str, dict[str, str]] = {}
         with self._lock:
             mounts = self._load_unlocked(mdir, instance_id)
             kept: dict[str, MountedActor] = {}
             for aid, rec in mounts.items():
                 if rec.role == clean_role:
                     removed.append(aid)
+                    removed_hist[aid] = {"display_name": rec.display_name, "role": rec.role}
                 else:
                     kept[aid] = rec
             if removed:
-                self._save_unlocked(mdir, instance_id, kept)
+                self._save_unlocked(mdir, instance_id, kept, extra_history=removed_hist)
         return removed
 
     def record_activity(
@@ -838,6 +932,7 @@ class ActorAdapterRegistry:
         iid = str(instance_id or "main").strip().lower() or "main"
         with self._lock:
             self._mem_mounts.pop(self._instance_key(mdir, iid), None)
+            self._mem_historical_actors.pop(self._instance_key(mdir, iid), None)
             adapters = list(self._adapters.values())
         for adp in adapters:
             try:
@@ -859,8 +954,9 @@ class ActorAdapterRegistry:
         dst_instance_id: str,
     ) -> None:
         src_mounts = self.list_mounted(mdir, src_instance_id)
+        src_hist = self.get_historical_actors(mdir, src_instance_id)
         self.cleanup_instance(mdir, dst_instance_id)
-        if not src_mounts:
+        if not src_mounts and not src_hist:
             return
         now_ts = round(time.time(), 3)
         cloned: dict[str, MountedActor] = {}
@@ -874,7 +970,7 @@ class ActorAdapterRegistry:
                 }
             )
         with self._lock:
-            self._save_unlocked(mdir, dst_instance_id, cloned)
+            self._save_unlocked(mdir, dst_instance_id, cloned, extra_history=src_hist)
 
     def serialize_for_snapshot(
         self,
@@ -1129,195 +1225,248 @@ class ActorAdapterRegistry:
 
             if target_actor_id:
                 cand = self.get_mounted(mdir, instance_id, target_actor_id)
-                mounted = cand if (cand.role == assignee_role and cand.status == "ONLINE") else None
+                role_workers = (
+                    [cand]
+                    if (
+                        cand.role == assignee_role
+                        and cand.status == "ONLINE"
+                        and cand.adapter_kind in self._adapters
+                    )
+                    else []
+                )
             else:
-                mounted = self.get_active_for_role(
+                role_workers = self.get_active_actors_for_role(
                     mdir, instance_id, assignee_role, require_auto_inbox=True
                 )
-            if mounted is None:
-                continue
-            if iid in mounted.handled_work_items:
-                reports.append({"skipped": True, "reason": "already_handled", "item_id": iid})
+            if not role_workers:
                 continue
 
-            adp = self._adapters.get(mounted.adapter_kind)
-            if adp is None:
-                continue
-            if in_pytest and not allow_in_pytest and not getattr(adp, "allow_in_pytest", False):
-                reports.append({"skipped": True, "reason": "pytest_guard", "item_id": iid})
-                continue
-
-            mounted_actor = mounted.to_actor()
-
-            def _preflight_and_claim(rt: OntologyRuntime, _iid: str = iid, _m: MountedActor = mounted, _ma: Actor = mounted_actor) -> dict[str, Any]:
-                wi_cls = rt.spec.object_types.get("WorkItem") or (
-                    discover_work_item_types(rt.spec) or [None]
-                )[0]
-                if wi_cls is None:
-                    return {"ok": False, "reason": "no_work_item_type"}
-                wi_obj = rt.get_object(wi_cls, _iid, _ma)
-                if str(getattr(wi_obj, "assignee_role", "") or "") != _m.role:
-                    return {"ok": False, "reason": "role_mismatch"}
-                st = str(getattr(wi_obj, "status", "") or "").upper()
-                if st != "OPEN":
-                    return {"ok": False, "reason": f"status_{st.lower()}"}
-                if _m.autonomy_mode == "AUTO" and "claim_work_item" in rt.spec.actions:
-                    try:
-                        rt.submit_action(
-                            f"aa-claim-{_iid}-{uuid.uuid4().hex[:8]}",
-                            "claim_work_item",
-                            {"item_id": _iid},
-                            _ma,
-                        )
-                    except OpenOntologyError as exc:
-                        return {"ok": False, "reason": f"claim_failed:{getattr(exc, 'code', exc)}"}
-                    wi_obj = rt.get_object(wi_cls, _iid, _ma)
-                wb = describe_role_workbench(
-                    rt.spec,
-                    _m.role,
-                    display=display or rt.spec.display,
-                    model_title=model_title,
-                )
-                return {"ok": True, "wi_dump": wi_obj.model_dump(mode="json"), "workbench": wb}
-
-            try:
-                prep = run_with_runtime(_preflight_and_claim)
-            except Exception as exc:
-                reports.append({"skipped": True, "reason": f"preflight_error:{exc}", "item_id": iid})
-                continue
-            if not prep.get("ok"):
-                reports.append({"skipped": True, "reason": str(prep.get("reason") or "skipped"), "item_id": iid})
-                continue
-
-            req = WorkItemDispatchRequest(
-                item_id=iid,
-                work_item_data=prep["wi_dump"],
-                workbench=prep["workbench"],
-                mounted_actor=mounted,
-                run_with_runtime=run_with_runtime,
-                display=display,
-                instance_id=instance_id,
-                model_dir=mdir,
-            )
-            try:
-                res = await adp.handle_work_item(req)
-                effective_decision = res.decision
-                if mounted.autonomy_mode == "AUTO" and not res.created_work_items:
-                    def _auto_escalate_if_stuck(
-                        rt: OntologyRuntime,
-                        _iid: str = iid,
-                        _m: MountedActor = mounted,
-                        _ma: Actor = mounted_actor,
-                        _summary: str = res.summary,
-                    ) -> bool:
-                        wi_cls = rt.spec.object_types.get("WorkItem") or (
-                            discover_work_item_types(rt.spec) or [None]
-                        )[0]
-                        if wi_cls is None or "escalate_work_item" not in rt.spec.actions:
-                            return False
-                        cur_wi = rt.get_object(wi_cls, _iid, _ma)
-                        if str(getattr(cur_wi, "status", "") or "").upper() != "CLAIMED":
-                            return False
-                        rt.submit_action(
-                            f"aa-autoesc-{_iid}-{uuid.uuid4().hex[:8]}",
-                            "escalate_work_item",
-                            {
-                                "item_id": _iid,
-                                "resolution_note": f"数字员工「{_m.display_name}」未能自动完成本次办理，已转交人工复核处理。",
-                            },
-                            _ma,
-                        )
-                        return True
-
-                    try:
-                        if run_with_runtime(_auto_escalate_if_stuck):
-                            effective_decision = "auto_escalated"
-                    except Exception:
-                        pass
-                self.record_activity(
-                    mdir,
-                    instance_id,
-                    mounted.actor_id,
-                    increment_turn=True,
-                    work_item_entry=(
-                        iid,
+            advice_notes_for_item: list[str] = []
+            for mounted in role_workers:
+                if iid in mounted.handled_work_items:
+                    prev_entry = mounted.handled_work_items.get(iid)
+                    if mounted.autonomy_mode == "COPILOT" and isinstance(prev_entry, Mapping):
+                        prev_sum = str(prev_entry.get("summary") or "").strip()
+                        if prev_sum:
+                            advice_notes_for_item.append(
+                                f"{mounted.display_name or mounted.actor_id}：{prev_sum}"
+                            )
+                    reports.append(
                         {
-                            "status": effective_decision,
-                            "summary": res.summary[:200],
-                            "model": res.model_used,
-                            "at": round(time.time(), 3),
-                        },
-                    ),
-                )
-                reports.append(
-                    {
-                        "skipped": False,
-                        "item_id": iid,
-                        "actor_id": mounted.actor_id,
-                        "role": mounted.role,
-                        "autonomy_mode": mounted.autonomy_mode,
-                        "decision": effective_decision,
-                        "tool_calls_count": res.tool_calls_count,
-                        "created_work_items": list(res.created_work_items),
-                        "summary": res.summary[:300],
-                    }
-                )
-                for child_iid in res.created_work_items:
-                    if child_iid not in seen_ids:
-                        def _lookup_child(rt: OntologyRuntime, _cid: str = child_iid) -> str:
-                            wi_cls = rt.spec.object_types.get("WorkItem")
-                            if wi_cls is None:
-                                return ""
-                            try:
-                                obj = rt.get_object(
-                                    wi_cls,
-                                    _cid,
-                                    Actor(actor_id="aa-dispatcher-obs", role="system", clearance_tags={"*"}),
-                                )
-                                return str(getattr(obj, "assignee_role", "") or "")
-                            except Exception:
-                                return ""
+                            "skipped": True,
+                            "reason": "already_handled",
+                            "item_id": iid,
+                            "actor_id": mounted.actor_id,
+                        }
+                    )
+                    continue
 
-                        c_role = run_with_runtime(_lookup_child)
-                        if c_role:
-                            queue.append((child_iid, c_role, hop + 1))
-            except Exception as exc:
-                if mounted.autonomy_mode == "AUTO":
-                    def _escalate_err(rt: OntologyRuntime, _iid: str = iid, _m: MountedActor = mounted, _ma: Actor = mounted_actor, _e: Exception = exc) -> None:
-                        if "escalate_work_item" in rt.spec.actions:
+                adp = self._adapters.get(mounted.adapter_kind)
+                if adp is None:
+                    continue
+                if in_pytest and not allow_in_pytest and not getattr(adp, "allow_in_pytest", False):
+                    reports.append(
+                        {
+                            "skipped": True,
+                            "reason": "pytest_guard",
+                            "item_id": iid,
+                            "actor_id": mounted.actor_id,
+                        }
+                    )
+                    continue
+
+                mounted_actor = mounted.to_actor()
+
+                def _preflight_and_claim(rt: OntologyRuntime, _iid: str = iid, _m: MountedActor = mounted, _ma: Actor = mounted_actor) -> dict[str, Any]:
+                    wi_cls = rt.spec.object_types.get("WorkItem") or (
+                        discover_work_item_types(rt.spec) or [None]
+                    )[0]
+                    if wi_cls is None:
+                        return {"ok": False, "reason": "no_work_item_type"}
+                    wi_obj = rt.get_object(wi_cls, _iid, _ma)
+                    if str(getattr(wi_obj, "assignee_role", "") or "") != _m.role:
+                        return {"ok": False, "reason": "role_mismatch"}
+                    st = str(getattr(wi_obj, "status", "") or "").upper()
+                    if st != "OPEN":
+                        return {"ok": False, "reason": f"status_{st.lower()}"}
+                    if _m.autonomy_mode == "AUTO" and "claim_work_item" in rt.spec.actions:
+                        try:
                             rt.submit_action(
-                                f"aa-esc-{_iid}-{uuid.uuid4().hex[:8]}",
+                                f"aa-claim-{_iid}-{uuid.uuid4().hex[:8]}",
+                                "claim_work_item",
+                                {"item_id": _iid},
+                                _ma,
+                            )
+                        except OpenOntologyError as exc:
+                            return {"ok": False, "reason": f"claim_failed:{getattr(exc, 'code', exc)}"}
+                        wi_obj = rt.get_object(wi_cls, _iid, _ma)
+                    wb = describe_role_workbench(
+                        rt.spec,
+                        _m.role,
+                        display=display or rt.spec.display,
+                        model_title=model_title,
+                    )
+                    return {"ok": True, "wi_dump": wi_obj.model_dump(mode="json"), "workbench": wb}
+
+                try:
+                    prep = run_with_runtime(_preflight_and_claim)
+                except Exception as exc:
+                    reports.append(
+                        {
+                            "skipped": True,
+                            "reason": f"preflight_error:{exc}",
+                            "item_id": iid,
+                            "actor_id": mounted.actor_id,
+                        }
+                    )
+                    continue
+                if not prep.get("ok"):
+                    reports.append(
+                        {
+                            "skipped": True,
+                            "reason": str(prep.get("reason") or "skipped"),
+                            "item_id": iid,
+                            "actor_id": mounted.actor_id,
+                        }
+                    )
+                    continue
+
+                if advice_notes_for_item and isinstance(prep.get("wi_dump"), dict):
+                    prep["wi_dump"]["copilot_advice"] = "；".join(advice_notes_for_item)
+
+                req = WorkItemDispatchRequest(
+                    item_id=iid,
+                    work_item_data=prep["wi_dump"],
+                    workbench=prep["workbench"],
+                    mounted_actor=mounted,
+                    run_with_runtime=run_with_runtime,
+                    display=display,
+                    instance_id=instance_id,
+                    model_dir=mdir,
+                )
+                try:
+                    res = await adp.handle_work_item(req)
+                    effective_decision = res.decision
+                    if mounted.autonomy_mode == "COPILOT" and str(res.summary or "").strip():
+                        advice_notes_for_item.append(
+                            f"{mounted.display_name or mounted.actor_id}：{str(res.summary).strip()}"
+                        )
+                    if mounted.autonomy_mode == "AUTO" and not res.created_work_items:
+                        def _auto_escalate_if_stuck(
+                            rt: OntologyRuntime,
+                            _iid: str = iid,
+                            _m: MountedActor = mounted,
+                            _ma: Actor = mounted_actor,
+                            _summary: str = res.summary,
+                        ) -> bool:
+                            wi_cls = rt.spec.object_types.get("WorkItem") or (
+                                discover_work_item_types(rt.spec) or [None]
+                            )[0]
+                            if wi_cls is None or "escalate_work_item" not in rt.spec.actions:
+                                return False
+                            cur_wi = rt.get_object(wi_cls, _iid, _ma)
+                            if str(getattr(cur_wi, "status", "") or "").upper() != "CLAIMED":
+                                return False
+                            rt.submit_action(
+                                f"aa-autoesc-{_iid}-{uuid.uuid4().hex[:8]}",
                                 "escalate_work_item",
                                 {
                                     "item_id": _iid,
-                                    "resolution_note": f"数字员工「{_m.display_name}」自动处理异常，已转交人工复核：{_e}",
+                                    "resolution_note": f"数字员工「{_m.display_name}」未能自动完成本次办理，已转交人工复核处理。",
                                 },
                                 _ma,
                             )
+                            return True
 
-                    try:
-                        run_with_runtime(_escalate_err)
-                    except Exception:
-                        pass
-                self.record_activity(
-                    mdir,
-                    instance_id,
-                    mounted.actor_id,
-                    increment_turn=True,
-                    work_item_entry=(
-                        iid,
-                        {"status": "error_escalated", "summary": str(exc)[:200], "at": round(time.time(), 3)},
-                    ),
-                )
-                reports.append(
-                    {
-                        "skipped": False,
-                        "item_id": iid,
-                        "actor_id": mounted.actor_id,
-                        "decision": "error_escalated",
-                        "error": str(exc),
-                    }
-                )
+                        try:
+                            if run_with_runtime(_auto_escalate_if_stuck):
+                                effective_decision = "auto_escalated"
+                        except Exception:
+                            pass
+                    self.record_activity(
+                        mdir,
+                        instance_id,
+                        mounted.actor_id,
+                        increment_turn=True,
+                        work_item_entry=(
+                            iid,
+                            {
+                                "status": effective_decision,
+                                "summary": res.summary[:200],
+                                "model": res.model_used,
+                                "at": round(time.time(), 3),
+                            },
+                        ),
+                    )
+                    reports.append(
+                        {
+                            "skipped": False,
+                            "item_id": iid,
+                            "actor_id": mounted.actor_id,
+                            "role": mounted.role,
+                            "autonomy_mode": mounted.autonomy_mode,
+                            "decision": effective_decision,
+                            "tool_calls_count": res.tool_calls_count,
+                            "created_work_items": list(res.created_work_items),
+                            "summary": res.summary[:300],
+                        }
+                    )
+                    for child_iid in res.created_work_items:
+                        if child_iid not in seen_ids:
+                            def _lookup_child(rt: OntologyRuntime, _cid: str = child_iid) -> str:
+                                wi_cls = rt.spec.object_types.get("WorkItem")
+                                if wi_cls is None:
+                                    return ""
+                                try:
+                                    obj = rt.get_object(
+                                        wi_cls,
+                                        _cid,
+                                        Actor(actor_id="aa-dispatcher-obs", role="system", clearance_tags={"*"}),
+                                    )
+                                    return str(getattr(obj, "assignee_role", "") or "")
+                                except Exception:
+                                    return ""
+
+                            c_role = run_with_runtime(_lookup_child)
+                            if c_role:
+                                queue.append((child_iid, c_role, hop + 1))
+                except Exception as exc:
+                    if mounted.autonomy_mode == "AUTO":
+                        def _escalate_err(rt: OntologyRuntime, _iid: str = iid, _m: MountedActor = mounted, _ma: Actor = mounted_actor, _e: Exception = exc) -> None:
+                            if "escalate_work_item" in rt.spec.actions:
+                                rt.submit_action(
+                                    f"aa-esc-{_iid}-{uuid.uuid4().hex[:8]}",
+                                    "escalate_work_item",
+                                    {
+                                        "item_id": _iid,
+                                        "resolution_note": f"数字员工「{_m.display_name}」自动处理异常，已转交人工复核：{_e}",
+                                    },
+                                    _ma,
+                                )
+
+                        try:
+                            run_with_runtime(_escalate_err)
+                        except Exception:
+                            pass
+                    self.record_activity(
+                        mdir,
+                        instance_id,
+                        mounted.actor_id,
+                        increment_turn=True,
+                        work_item_entry=(
+                            iid,
+                            {"status": "error_escalated", "summary": str(exc)[:200], "at": round(time.time(), 3)},
+                        ),
+                    )
+                    reports.append(
+                        {
+                            "skipped": False,
+                            "item_id": iid,
+                            "actor_id": mounted.actor_id,
+                            "decision": "error_escalated",
+                            "error": str(exc),
+                        }
+                    )
 
         return {
             "ok": True,
