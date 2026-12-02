@@ -488,14 +488,14 @@ def build_disclosure_packet(
             vtags = set(view_spec.view_tags)
             allowed_ots = [
                 ot_name
-                for ot_name, cls in spec.object_types.items()
-                if set(getattr(cls, "__view_tags__", ()) or ()) & vtags
+                for ot_name in spec.object_types
+                if set(spec.get_object_type_def(ot_name).view_tags) & vtags
             ]
         for ot_name in allowed_ots:
             # Security Redline #1: query STRICTLY as external_actor so kernel enforces RLS & __masked_fields__!
             visible_objs = runtime.query_objects(ot_name, external_actor)
-            ot_cls = spec.object_types.get(ot_name)
-            masked_map = getattr(ot_cls, "__masked_fields__", None) or {}
+            tdef = spec.get_object_type_def(ot_name) if ot_name in spec.object_types else None
+            masked_map = tdef.masked_fields if tdef is not None else {}
             blocked_keys = {
                 fname
                 for fname, allowed_roles in masked_map.items()
@@ -548,8 +548,8 @@ def search_public_catalog(
     blocked_fields_by_ot: dict[str, set[str]] = {}
     spec = runtime.spec
     ext_role = external_actor.role
-    for ot_name, cls in spec.object_types.items():
-        masked_map = getattr(cls, "__masked_fields__", {}) or {}
+    for ot_name in spec.object_types:
+        masked_map = spec.get_object_type_def(ot_name).masked_fields
         blocked: set[str] = set()
         for fname, allowed in masked_map.items():
             if ext_role not in (allowed or ()):
@@ -630,7 +630,7 @@ def _scrub_preflight_error(
         ext_role = external_actor.role
         secret_tokens: set[str] = set()
         for ot_name, cls in runtime.spec.object_types.items():
-            masked_map = getattr(cls, "__masked_fields__", {}) or {}
+            masked_map = runtime.spec.get_object_type_def(ot_name).masked_fields
             hidden_fields = [
                 fname
                 for fname, allowed_r in masked_map.items()
@@ -1010,9 +1010,8 @@ def _format_work_item_title(
     masked_keys: set[str] = set()
     ot_names_for_mask = touched_ots or [n for n in spec.object_types if n != "WorkItem"]
     for ot_n in ot_names_for_mask:
-        ot_cls = spec.object_types.get(ot_n)
-        if ot_cls is not None:
-            masked_keys.update(str(k) for k in (getattr(ot_cls, "__masked_fields__", None) or {}).keys())
+        if ot_n in spec.object_types:
+            masked_keys.update(str(k) for k in spec.get_object_type_def(ot_n).masked_fields.keys())
     id_map = _friendly_id_map(disclosure)
     chunks: list[str] = []
     for _k, v in proposed_params.items():

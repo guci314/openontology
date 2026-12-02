@@ -87,12 +87,12 @@ def _describe_roles(spec: OntologySpec) -> list[dict[str, Any]]:
             ensure(role_name)
             revert_map.setdefault(role_name, []).append(action.name)
 
-    for cls in sorted(spec.object_types.values(), key=lambda c: c.__name__):
-        masked = getattr(cls, "__masked_fields__", {}) or {}
+    for ot_name in sorted(spec.object_types):
+        masked = spec.get_object_type_def(ot_name).masked_fields
         for field_name in sorted(masked):
             for role_name in masked[field_name] or ():
                 ensure(role_name)
-                masked_map.setdefault(role_name, []).append(f"{cls.__name__}.{field_name}")
+                masked_map.setdefault(role_name, []).append(f"{ot_name}.{field_name}")
 
     result: list[dict[str, Any]] = []
     for role_name in seen_order:
@@ -284,7 +284,7 @@ def describe_openapi(
         }
 
     for cls_name, cls in spec.object_types.items():
-        pk = cls.primary_key_name()
+        pk = spec.get_object_type_def(cls_name).primary_key
         paths[f"{prefix}/objects/{cls_name}"] = {
             "get": {
                 "operationId": f"list_{cls_name}",

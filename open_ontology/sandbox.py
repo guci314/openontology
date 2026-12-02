@@ -254,9 +254,9 @@ class EditBatch:
     ) -> tuple[str | None, list[str]]:
         if data is None:
             return None, []
-        cls = self.spec.get_object_type(object_type)
-        obj = cls(**data)
-        return obj.title_value(), obj.security_tags()
+        tdef = self.spec.get_object_type_def(object_type)
+        obj = tdef.model_cls(**data)
+        return tdef.title_value(obj), tdef.security_tags(obj)
 
     def _load_visible(self, object_type: str, object_id: str) -> LoadedObject | None:
         """Load from DB, returning None when RLS hides the row."""
@@ -322,10 +322,11 @@ class EditBatch:
         before_props: dict[str, Any] | None,
         after_props: dict[str, Any] | None,
     ) -> None:
-        prop_map = getattr(cls, "__object_properties__", None) or {}
+        tdef = self.spec.get_object_type_def(cls)
+        prop_map = tdef.object_properties
         if not prop_map:
             return
-        src_type = cls.__name__
+        src_type = tdef.name
         for field_name, decl in prop_map.items():
             old_targets = (
                 set(self._extract_field_targets(before_props.get(field_name)))
@@ -349,8 +350,7 @@ class EditBatch:
             if kind not in ("create", "update"):
                 continue
             obj_type, obj_id = self._split_key(key)
-            cls = self.spec.get_object_type(obj_type)
-            prop_map = getattr(cls, "__object_properties__", None) or {}
+            prop_map = self.spec.get_object_type_def(obj_type).object_properties
             for field_name, decl in prop_map.items():
                 if decl.range not in self.spec.object_types:
                     continue
@@ -479,18 +479,19 @@ class EditBatch:
 
     # -- writes ------------------------------------------------------------
     def create(self, obj: ObjectType) -> ObjectType:
-        cls = self.spec.get_object_type(type(obj))
+        tdef = self.spec.get_object_type_def(type(obj))
+        cls = tdef.model_cls
         if type(obj) is not cls:
             obj = cls(**obj.model_dump())
-        object_type = cls.__name__
-        object_id = obj.primary_key_value()
+        object_type = tdef.name
+        object_id = tdef.primary_key_value(obj)
         key = self._key(object_type, object_id)
 
         if key in self._objects and self._kinds.get(key) != "delete":
             raise ValueError(f"{key} already exists in this batch")
         if self._kinds.get(key) == "delete":
             # delete + recreate in one batch == a full update of the existing row
-            tags = obj.security_tags()
+            tags = tdef.security_tags(obj)
             self.actor.can_access(tags)
             after_props = copy.deepcopy(obj.to_properties())
             self._objects[key] = after_props
@@ -500,7 +501,7 @@ class EditBatch:
         if self.loader.load_object(object_type, object_id) is not None:
             raise ValueError(f"{key} already exists in the database")
 
-        tags = obj.security_tags()
+        tags = tdef.security_tags(obj)
         self.actor.can_access(tags)
 
         after_props = copy.deepcopy(obj.to_properties())
@@ -511,9 +512,10 @@ class EditBatch:
         return obj
 
     def modify(self, obj: ObjectType, **updates: Any) -> ObjectType:
-        cls = self.spec.get_object_type(type(obj))
-        object_type = cls.__name__
-        object_id = obj.primary_key_value()
+        tdef = self.spec.get_object_type_def(type(obj))
+        cls = tdef.model_cls
+        object_type = tdef.name
+        object_id = tdef.primary_key_value(obj)
         key = self._ensure_loaded(object_type, object_id)
         if key is None:
             raise ObjectNotFoundError(f"{object_type}:{object_id} not found")
@@ -523,7 +525,7 @@ class EditBatch:
         before_props = self._objects[key]
         merged = {**before_props, **updates}
         validated = cls(**merged)
-        self.actor.can_access(validated.security_tags())
+        self.actor.can_access(tdef.security_tags(validated))
 
         after_props = validated.to_properties()
         self._objects[key] = after_props
@@ -533,9 +535,10 @@ class EditBatch:
         return validated
 
     def delete(self, obj: ObjectType) -> None:
-        cls = self.spec.get_object_type(type(obj))
-        object_type = cls.__name__
-        object_id = obj.primary_key_value()
+        tdef = self.spec.get_object_type_def(type(obj))
+        cls = tdef.model_cls
+        object_type = tdef.name
+        object_id = tdef.primary_key_value(obj)
         key = self._ensure_loaded(object_type, object_id)
         if key is None:
             raise ObjectNotFoundError(f"{object_type}:{object_id} not found")

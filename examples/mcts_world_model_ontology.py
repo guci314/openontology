@@ -10,7 +10,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -29,7 +29,11 @@ __all__ = [
 ]
 
 
-class EmergencyOrder(ObjectType):
+spec = OntologySpec()
+
+
+@spec.object_type
+class EmergencyOrder(OntologyObject):
     """急救冷链运单。"""
 
     __primary_key__ = "order_id"
@@ -47,7 +51,8 @@ class EmergencyOrder(ObjectType):
     assigned_truck_id: str | None = None
 
 
-class ColdTruck(ObjectType):
+@spec.object_type
+class ColdTruck(OntologyObject):
     """冷链车（每辆车只能承运一张运单）。"""
 
     __primary_key__ = "truck_id"
@@ -82,9 +87,6 @@ class EvaluateValueParams(BaseModel):
     label: str = "terminal"
 
 
-spec = OntologySpec()
-for _cls in (EmergencyOrder, ColdTruck):
-    spec.object_type(_cls)
 spec.add_object_property(SERVES)
 
 

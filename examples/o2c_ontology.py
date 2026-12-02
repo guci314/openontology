@@ -85,6 +85,7 @@ for _role_name, _role_desc in (
 # ---------------------------------------------------------------------------
 # Object types (all 4 M1 business archetypes + OWL ObjectProperty + AutoID)
 # ---------------------------------------------------------------------------
+@spec.object_type
 class Customer(MasterEntity):
     """客户与信用主数据（继承 MasterEntity · 混合主权 + 风控备注列级脱敏）。"""
 
@@ -110,6 +111,7 @@ class Customer(MasterEntity):
     credit_hold_note: str | None = None
 
 
+@spec.object_type
 class ReceivableBalance(BalanceLedger):
     """客户应收余额存量台账（继承 BalanceLedger · 热行 OCC 解耦 + 账证守恒）。"""
 
@@ -126,6 +128,7 @@ class ReceivableBalance(BalanceLedger):
     ar_balance_cents: int = 0
 
 
+@spec.object_type
 class SalesOrder(ProcessDocument):
     """销售订单（继承 ProcessDocument · 混合主权 · 支持税率与分批发货状态）。"""
 
@@ -160,6 +163,7 @@ class SalesOrder(ProcessDocument):
     fulfillment_note: str | None = None
 
 
+@spec.object_type
 class Delivery(ProcessDocument):
     """仓库交货单（继承 ProcessDocument · AutoID 主键 · 支持分批发货进度）。"""
 
@@ -184,6 +188,7 @@ class Delivery(ProcessDocument):
     carrier_note: str | None = None
 
 
+@spec.object_type
 class Invoice(ProcessDocument):
     """应收账款发票（继承 ProcessDocument · 外部源权威 · 支持税额/分期收款/红字退款）。"""
 
@@ -213,6 +218,7 @@ class Invoice(ProcessDocument):
     status: InvoiceStatus = "posted"
 
 
+@spec.object_type
 class ReceivableVoucher(EventVoucher):
     """应收账务凭证流水（继承 EventVoucher · 只追加不可篡改）。"""
 
@@ -226,17 +232,6 @@ class ReceivableVoucher(EventVoucher):
     order: ObjectProperty[SalesOrder]
     entry_kind: VoucherKind
     delta_cents: int
-
-
-for _cls in (
-    Customer,
-    ReceivableBalance,
-    SalesOrder,
-    Delivery,
-    Invoice,
-    ReceivableVoucher,
-):
-    spec.object_type(_cls)
 
 
 # ---------------------------------------------------------------------------

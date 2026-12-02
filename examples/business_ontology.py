@@ -27,6 +27,7 @@ from open_ontology.spec import (
     AutoID,
     InvariantError,
     ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -50,7 +51,8 @@ spec = OntologySpec()
 # ---------------------------------------------------------------------------
 # Abstract Business Archetypes (__abstract__ = True; M1 superclasses)
 # ---------------------------------------------------------------------------
-class MasterEntity(ObjectType):
+@spec.object_type
+class MasterEntity(OntologyObject):
     """主数据实体原型：低频管护、多为领域聚合根（如客户、物料、仓库）。"""
 
     __abstract__: ClassVar[bool] = True
@@ -58,16 +60,19 @@ class MasterEntity(ObjectType):
     __non_negative_fields__: ClassVar[tuple[str, ...]] = ()
 
 
-class BalanceLedger(ObjectType):
+@spec.object_type
+class BalanceLedger(OntologyObject):
     """存量结存台账原型：记录多维组合的当前余额/库存，遵循非负与账证守恒。"""
 
     __abstract__: ClassVar[bool] = True
     __non_negative_fields__: ClassVar[tuple[str, ...]] = ()
     #: 账证守恒规则：{余额字段名: (凭证类型名, 凭证指向本台账的对象属性字段名, 凭证有符号增量字段名)}
     __voucher_delta_rules__: ClassVar[dict[str, tuple[str, str, str]]] = {}
+    __meta_extension_attrs__: ClassVar[tuple[str, ...]] = ("__voucher_delta_rules__",)
 
 
-class ProcessDocument(ObjectType):
+@spec.object_type
+class ProcessDocument(OntologyObject):
     """流程作业单据原型：承载履行契约与审批流转的有限状态机。"""
 
     __abstract__: ClassVar[bool] = True
@@ -77,15 +82,12 @@ class ProcessDocument(ObjectType):
     __deletable_statuses__: ClassVar[tuple[str, ...] | None] = None
 
 
-class EventVoucher(ObjectType):
+@spec.object_type
+class EventVoucher(OntologyObject):
     """业务事件凭证/流水原型：已定格的法律或财务事实，默认仅允许追加与红冲。"""
 
     __abstract__: ClassVar[bool] = True
     __append_only__: ClassVar[bool] = True
-
-
-for _abstract_cls in (MasterEntity, BalanceLedger, ProcessDocument, EventVoucher):
-    spec.object_type(_abstract_cls)
 
 
 # ---------------------------------------------------------------------------
@@ -97,8 +99,8 @@ for _abstract_cls in (MasterEntity, BalanceLedger, ProcessDocument, EventVoucher
     description="商业台账及主数据声明的非负数值字段（库存量、余额、额度等）均不得小于零。",
 )
 def business_non_negative_fields(view: Any) -> bool:
-    for cls in view.spec.object_types.values():
-        non_neg_fields = tuple(getattr(cls, "__non_negative_fields__", ()) or ())
+    for ot_name, cls in view.spec.object_types.items():
+        non_neg_fields = view.spec.get_object_type_def(ot_name).non_negative_fields
         if not non_neg_fields:
             continue
         for obj in view.query(cls):
@@ -120,13 +122,14 @@ def business_non_negative_fields(view: Any) -> bool:
 )
 def process_document_state_transitions(diff: Any, view: Any) -> bool:
     for change in diff.object_changes:
-        cls = view.spec.get_object_type(change.object_type)
+        tdef = view.spec.get_object_type_def(change.object_type)
+        cls = tdef.model_cls
         if not issubclass(cls, ProcessDocument):
             continue
-        status_field = getattr(cls, "__status_field__", "status")
-        initial_statuses = getattr(cls, "__initial_statuses__", None)
-        transitions = getattr(cls, "__transitions__", {}) or {}
-        deletable_statuses = getattr(cls, "__deletable_statuses__", None)
+        status_field = tdef.status_field or "status"
+        initial_statuses = tdef.initial_statuses
+        transitions = tdef.transitions
+        deletable_statuses = tdef.deletable_statuses
 
         if change.kind == "create":
             if initial_statuses is not None:
@@ -170,7 +173,8 @@ def process_document_state_transitions(diff: Any, view: Any) -> bool:
 )
 def voucher_backed_balance_conservation(diff: Any, view: Any) -> bool:
     for ledger_cls in view.spec.subtypes_of(BalanceLedger):
-        rules = getattr(ledger_cls, "__voucher_delta_rules__", {}) or {}
+        tdef = view.spec.get_object_type_def(ledger_cls.__name__)
+        rules = tdef.extensions.get("voucher_delta_rules") or getattr(ledger_cls, "__voucher_delta_rules__", {}) or {}
         if not rules:
             continue
         ledger_type = ledger_cls.__name__

@@ -145,48 +145,17 @@ def _mark_hybrid_ownership(
     for ot_name in standalone_object_types:
         if ot_name not in spec.object_types:
             continue
-        base_cls = spec.get_object_type(ot_name)
-        cloned_cls = create_model(
-            ot_name,
-            __base__=base_cls,
-            __module__="open_ontology_hybrid_mount",
-        )
-        cloned_cls.__primary_key__ = base_cls.primary_key_name()
-        cloned_cls.__title__ = getattr(base_cls, "__title__", None)
-        cloned_cls.__aggregate_root__ = base_cls.is_aggregate_root()
-        cloned_cls.__append_only__ = base_cls.is_append_only()
-        cloned_cls.__read_only_source__ = base_cls.is_read_only_source()
-        cloned_cls.__owned__ = True
-        cloned_cls.__security_tag_fields__ = tuple(
-            getattr(base_cls, "__security_tag_fields__", ()) or ()
-        )
-        cloned_cls.__non_negative_fields__ = tuple(
-            getattr(base_cls, "__non_negative_fields__", ()) or ()
-        )
-        cloned_cls.__masked_fields__ = dict(
-            getattr(base_cls, "__masked_fields__", {}) or {}
-        )
-        cloned_cls.__mask_defaults__ = dict(
-            getattr(base_cls, "__mask_defaults__", {}) or {}
-        )
-        cloned_cls.__interfaces__ = tuple(getattr(base_cls, "__interfaces__", ()) or ())
-        cloned_cls.__view_tags__ = tuple(getattr(base_cls, "__view_tags__", ()) or ())
-        cloned_cls.__status_field__ = getattr(base_cls, "__status_field__", "status")
-        cloned_cls.__initial_statuses__ = getattr(base_cls, "__initial_statuses__", None)
-        cloned_cls.__deletable_statuses__ = getattr(base_cls, "__deletable_statuses__", None)
-        cloned_cls.__transitions__ = dict(getattr(base_cls, "__transitions__", {}) or {})
-        cloned_cls.__voucher_delta_rules__ = dict(
-            getattr(base_cls, "__voucher_delta_rules__", {}) or {}
-        )
-        prop_map = dict(getattr(base_cls, "__object_properties__", None) or {})
-        new_prop_map: dict[str, Any] = {}
-        for fname, decl in prop_map.items():
-            owned_decl = decl.model_copy(update={"owned": True})
-            new_prop_map[fname] = owned_decl
-            if decl.name in spec.object_properties:
-                spec.object_properties[decl.name] = owned_decl
-        cloned_cls.__object_properties__ = new_prop_map
-        spec.object_types[ot_name] = cloned_cls
+        cur_def = spec.get_object_type_def(ot_name)
+        owned_props = {
+            fname: decl.model_copy(update={"owned": True})
+            for fname, decl in cur_def.object_properties.items()
+        }
+        for owned_decl in owned_props.values():
+            if owned_decl.name in spec.object_properties:
+                spec.object_properties[owned_decl.name] = owned_decl
+        new_def = cur_def.evolve(owned=True, object_properties=owned_props)
+        cloned_cls = new_def.derive_subclass(module="open_ontology_hybrid_mount")
+        spec.register_object_type_def(new_def.model_copy(update={"model_cls": cloned_cls}))
 
     for act_name in standalone_actions:
         if act_name in spec.actions:

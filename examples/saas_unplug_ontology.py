@@ -14,7 +14,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -72,15 +72,15 @@ class SaasOntologyBundle:
 
     spec: OntologySpec
     standalone: bool
-    Customer: type[ObjectType]
-    ShopOrder: type[ObjectType]
-    SupportTicket: type[ObjectType]
-    RefundRecord: type[ObjectType]
+    Customer: type[OntologyObject]
+    ShopOrder: type[OntologyObject]
+    SupportTicket: type[OntologyObject]
+    RefundRecord: type[OntologyObject]
     customer_orders: ObjectProperty
     order_tickets: ObjectProperty
     ticket_refund: ObjectProperty
 
-    def object_type(self, name: str) -> type[ObjectType]:
+    def object_type(self, name: str) -> type[OntologyObject]:
         return self.spec.object_types[name]
 
 
@@ -98,7 +98,8 @@ def build_saas_ontology(standalone: bool = False) -> SaasOntologyBundle:
         PARASITIC_OWNED_FIELDS["SupportTicket"]
     )
 
-    class Customer(ObjectType):
+    @spec.object_type
+    class Customer(OntologyObject):
         """客户（寄生态来自外部客户快照，脱壳态由 Ontology 原生持有）。"""
 
         __primary_key__ = "customer_id"
@@ -112,7 +113,8 @@ def build_saas_ontology(standalone: bool = False) -> SaasOntologyBundle:
         fraud_score: int = 0
         vip_tier: str = "STANDARD"
 
-    class ShopOrder(ObjectType):
+    @spec.object_type
+    class ShopOrder(OntologyObject):
         """订单（寄生态来自外部订单快照，脱壳态由 Ontology 原生持有）。"""
 
         __primary_key__ = "order_id"
@@ -127,7 +129,8 @@ def build_saas_ontology(standalone: bool = False) -> SaasOntologyBundle:
         status: str = "paid"
         ops_memo: str | None = None
 
-    class SupportTicket(ObjectType):
+    @spec.object_type
+    class SupportTicket(OntologyObject):
         """客诉工单（寄生态来自外部工单快照，脱壳态由 Ontology 原生持有）。"""
 
         __primary_key__ = "ticket_id"
@@ -142,7 +145,8 @@ def build_saas_ontology(standalone: bool = False) -> SaasOntologyBundle:
         status: str = "open"
         ai_triage_note: str | None = None
 
-    class RefundRecord(ObjectType):
+    @spec.object_type
+    class RefundRecord(OntologyObject):
         """退款凭证 —— 无论哪种模式都 100% 由 Ontology 自有。"""
 
         __primary_key__ = "refund_id"
@@ -156,8 +160,7 @@ def build_saas_ontology(standalone: bool = False) -> SaasOntologyBundle:
         amount_cents: int
         approved_by: str
 
-    for cls in (Customer, ShopOrder, SupportTicket, RefundRecord):
-        spec.object_type(cls)
+
 
     customer_orders = ObjectProperty(
         name="customer_orders",

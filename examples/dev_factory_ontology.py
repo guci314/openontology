@@ -23,7 +23,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -40,9 +40,13 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# 纯业务对象
+# Spec（对象上的 ObjectProperty 自动注册为关系语义）与纯业务对象
 # ---------------------------------------------------------------------------
-class Engineer(ObjectType):
+spec = OntologySpec(read_only_source=True)
+
+
+@spec.object_type
+class Engineer(OntologyObject):
     """研发成员。"""
 
     __primary_key__ = "engineer_id"
@@ -59,7 +63,8 @@ class Engineer(ObjectType):
     Security_Classification: str = "INTERNAL"
 
 
-class WorkTicket(ObjectType):
+@spec.object_type
+class WorkTicket(OntologyObject):
     """研发工单。"""
 
     __primary_key__ = "ticket_id"
@@ -83,7 +88,8 @@ class WorkTicket(ObjectType):
     Security_Classification: str = "INTERNAL"
 
 
-class Deliverable(ObjectType):
+@spec.object_type
+class Deliverable(OntologyObject):
     """工单交付物。"""
 
     __primary_key__ = "deliverable_id"
@@ -100,12 +106,6 @@ class Deliverable(ObjectType):
     Security_Classification: str = "INTERNAL"
 
 
-# ---------------------------------------------------------------------------
-# Spec（对象上的 ObjectProperty 自动注册为关系语义）
-# ---------------------------------------------------------------------------
-spec = OntologySpec(read_only_source=True)
-for _cls in (Engineer, WorkTicket, Deliverable):
-    spec.object_type(_cls)
 spec.object_type(Engineer)  # 完成 Engineer.active_ticket -> WorkTicket 双向解析
 
 

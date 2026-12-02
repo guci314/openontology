@@ -10,7 +10,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -57,7 +57,11 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Object types
 # ---------------------------------------------------------------------------
-class Warehouse(ObjectType):
+spec = OntologySpec()
+
+
+@spec.object_type
+class Warehouse(OntologyObject):
     __primary_key__ = "warehouse_id"
     __title__ = "name"
     __security_tag_fields__ = ("region",)
@@ -70,7 +74,8 @@ class Warehouse(ObjectType):
     dock_load: int = 0
 
 
-class Truck(ObjectType):
+@spec.object_type
+class Truck(OntologyObject):
     __primary_key__ = "truck_id"
     __title__ = "plate"
     __security_tag_fields__ = ("region",)
@@ -84,7 +89,8 @@ class Truck(ObjectType):
     current_warehouse_id: str | None = None
 
 
-class Shipment(ObjectType):
+@spec.object_type
+class Shipment(OntologyObject):
     __primary_key__ = "shipment_id"
     __title__ = "product"
     __security_tag_fields__ = ("region",)
@@ -105,7 +111,8 @@ class Shipment(ObjectType):
     dispatcher_note: str | None = None
 
 
-class Hospital(ObjectType):
+@spec.object_type
+class Hospital(OntologyObject):
     __primary_key__ = "hospital_id"
     __title__ = "name"
     __security_tag_fields__ = ("region",)
@@ -155,9 +162,6 @@ class AnnotateParams(BaseModel):
 # ---------------------------------------------------------------------------
 # Spec + handlers
 # ---------------------------------------------------------------------------
-spec = OntologySpec()
-for _cls in (Warehouse, Truck, Shipment, Hospital):
-    spec.object_type(_cls)
 for _prop in (CARRIES, SHIPS_FROM, DELIVERS_TO):
     spec.add_object_property(_prop)
 

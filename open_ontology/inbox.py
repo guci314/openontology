@@ -36,6 +36,7 @@ from .spec import (
     InvariantError,
     ObjectNotFoundError,
     ObjectType,
+    OntologyObject,
     OntologySpec,
     OpenOntologyError,
     PermissionDeniedError,
@@ -107,7 +108,7 @@ DEFAULT_WORK_ITEM_TRANSITIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-class WorkItem(ObjectType):
+class WorkItem(OntologyObject):
     """Canonical M2 collaboration, delegation, and approval queue record."""
 
     __primary_key__: ClassVar[str] = "item_id"
@@ -222,16 +223,14 @@ def register_work_item_primitives(
 ) -> OntologySpec:
     """Register a canonical M2 ``WorkItem`` lifecycle, mutex, SoD, and escalation suite onto ``target_spec``."""
     ot_name = item_cls.__name__
-    pk_field = item_cls.primary_key_name()
-    item_fields = set(item_cls.model_fields.keys())
-    raw_trans: Mapping[str, Sequence[str]] = (
-        getattr(item_cls, "__transitions__", None) or DEFAULT_WORK_ITEM_TRANSITIONS
-    )
-
     if bind_work_item_interface and WORK_ITEM_INTERFACE_NAME not in target_spec.interfaces:
         target_spec.add_interface(WORK_ITEM_INTERFACE)
     if ot_name not in target_spec.object_types:
         target_spec.object_type(item_cls)
+    tdef = target_spec.get_object_type_def(ot_name)
+    pk_field = tdef.primary_key
+    item_fields = set(item_cls.model_fields.keys())
+    raw_trans: Mapping[str, Sequence[str]] = tdef.transitions or DEFAULT_WORK_ITEM_TRANSITIONS
     if bind_work_item_interface:
         register_work_item_interface(target_spec, bind_object_types=(ot_name,))
 
@@ -826,7 +825,7 @@ def discover_work_item_types(spec: OntologySpec) -> list[type[ObjectType]]:
     explicit: list[type[ObjectType]] = []
     seen_names: set[str] = set()
     for ot_name, cls in spec.object_types.items():
-        if WORK_ITEM_INTERFACE_NAME in (getattr(cls, "__interfaces__", ()) or ()):
+        if WORK_ITEM_INTERFACE_NAME in spec.get_object_type_def(ot_name).interfaces:
             explicit.append(cls)
             seen_names.add(ot_name)
 
@@ -895,11 +894,12 @@ def infer_work_item_descriptor(
         return None
 
     for cls in candidates:
-        ot_name = cls.__name__
+        tdef = spec.get_object_type_def(cls.__name__)
+        ot_name = tdef.name
         fnames = set(cls.model_fields.keys())
-        pk_name = cls.primary_key_name()
+        pk_name = tdef.primary_key
 
-        raw_trans = getattr(cls, "__transitions__", None) or {}
+        raw_trans = tdef.transitions
         if raw_trans:
             inferred_active = tuple(
                 str(st)

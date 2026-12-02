@@ -244,8 +244,9 @@ class SnapshotIngestionDriver:
         每个源只贡献同一批主键的部分列；后到的源在重叠列上胜出。
         overlay 重放与普通重索引完全一致。
         """
-        cls = self.spec.get_object_type(object_type)
-        primary_key = cls.primary_key_name()
+        tdef = self.spec.get_object_type_def(object_type)
+        cls = tdef.model_cls
+        primary_key = tdef.primary_key
         merged: dict[str, dict[str, Any]] = {}
         stats: list[dict[str, Any]] = []
 
@@ -299,13 +300,14 @@ class SnapshotIngestionDriver:
         seen: set[tuple[str, str]] = set()
 
         for type_name, rows in objects.items():
-            cls = self.spec.get_object_type(type_name)
-            if cls.is_fully_owned():
+            tdef = self.spec.get_object_type_def(type_name)
+            cls = tdef.model_cls
+            if tdef.is_fully_owned:
                 raise GovernanceViolationError(
                     f"object type {type_name!r} is fully ontology-owned; "
                     "a source snapshot may not supply it"
                 )
-            owned_fields = set(cls.owned_field_defaults())
+            owned_fields = set(tdef.owned_field_defaults())
 
             for index, row in enumerate(rows):
                 if not isinstance(row, dict):
@@ -325,7 +327,7 @@ class SnapshotIngestionDriver:
                         f"snapshot row {type_name}[{index}] does not match "
                         f"the object type: {exc}"
                     ) from exc
-                object_id = obj.primary_key_value()
+                object_id = tdef.primary_key_value(obj)
                 key = (type_name, object_id)
                 if key in seen:
                     raise GovernanceViolationError(
@@ -446,8 +448,8 @@ class SnapshotIngestionDriver:
                 (decl.name,),
             )
         for type_name in supplied_types:
-            cls = self.spec.get_object_type(type_name)
-            for decl in (getattr(cls, "__object_properties__", None) or {}).values():
+            tdef = self.spec.get_object_type_def(type_name)
+            for decl in tdef.object_properties.values():
                 conn.execute(
                     "DELETE FROM ontology_links WHERE link_type = ? AND source_type = ?",
                     (decl.name, type_name),
@@ -469,7 +471,8 @@ class SnapshotIngestionDriver:
         now: str,
     ) -> None:
         """写入一行「底表 + overlay」合并后的对象。"""
-        object_id = obj.primary_key_value()
+        tdef = self.spec.get_object_type_def(type_name)
+        object_id = tdef.primary_key_value(obj)
         patch = overlays.get((type_name, object_id), {})
         merged = {**base_properties, **patch}
         try:
@@ -498,10 +501,10 @@ class SnapshotIngestionDriver:
             (
                 type_name,
                 object_id,
-                merged_obj.title_value(),
+                tdef.title_value(merged_obj),
                 _dumps(properties),
                 version,
-                _dumps(merged_obj.security_tags()),
+                _dumps(tdef.security_tags(merged_obj)),
                 _content_hash(properties),
                 now,
             ),

@@ -68,14 +68,20 @@ MASKED_STRING = "***MASKED***"
 # ---------------------------------------------------------------------------
 # 1. ColumnMaskingAspect —— 读出口列级脱敏
 # ---------------------------------------------------------------------------
-def mask_value(cls: type[Any], field_name: str, current: Any) -> Any:
+def mask_value(
+    cls: type[Any],
+    field_name: str,
+    current: Any,
+    *,
+    mask_defaults: dict[str, Any] | None = None,
+) -> Any:
     """为某个敏感列挑一个掩码值。
 
     优先用类型上显式声明的 ``__mask_defaults__``；否则按字段注解推断
     （``Optional`` → ``None``、``bool`` → ``False``、数值 → ``0``、
     字符串 → ``***MASKED***``），注解不可用时退回按现值推断。
     """
-    defaults = getattr(cls, "__mask_defaults__", None) or {}
+    defaults = mask_defaults if mask_defaults is not None else (getattr(cls, "__mask_defaults__", None) or {})
     if field_name in defaults:
         return defaults[field_name]
 
@@ -108,12 +114,19 @@ class ColumnMaskingAspect:
     """读出口脱敏切面：存储行永不改动，脱敏是读时投影。"""
 
     @staticmethod
-    def apply_masking(obj: ObjectType, actor: Actor) -> ObjectType:
+    def apply_masking(
+        obj: ObjectType,
+        actor: Actor,
+        *,
+        spec: Any = None,
+    ) -> ObjectType:
         """当 ``actor`` 无权看某列时返回一个脱敏副本。
 
         ``role == "system"`` 绕过脱敏（内核内部读取）。
         """
-        masked = getattr(type(obj), "__masked_fields__", None) or {}
+        tdef = spec.get_object_type_def(type(obj)) if spec is not None else None
+        masked = tdef.masked_fields if tdef is not None else (getattr(type(obj), "__masked_fields__", None) or {})
+        mask_defaults = tdef.mask_defaults if tdef is not None else None
         if not masked or actor.role == "system":
             return obj
         updates: dict[str, Any] = {}
@@ -123,7 +136,10 @@ class ColumnMaskingAspect:
             if actor.role in allowed_roles:
                 continue
             updates[field_name] = mask_value(
-                type(obj), field_name, getattr(obj, field_name, None)
+                type(obj),
+                field_name,
+                getattr(obj, field_name, None),
+                mask_defaults=mask_defaults,
             )
         if not updates:
             return obj
@@ -146,9 +162,9 @@ class SecurityAndAuthorityAspect:
             )
 
     @staticmethod
-    def _field_side(obj_cls: Any, before: dict[str, Any], after: dict[str, Any]) -> str | None:
+    def _field_side(tdef: Any, before: dict[str, Any], after: dict[str, Any]) -> str | None:
         """同一对象上字段级增量的主权平面：source / ontology / mixed / None。"""
-        owned_fields = set(obj_cls.owned_field_defaults())
+        owned_fields = set(tdef.owned_field_defaults())
         changed = {
             key
             for key in set(before) | set(after)
@@ -167,23 +183,23 @@ class SecurityAndAuthorityAspect:
     @classmethod
     def object_change_side(cls, spec: Any, change: Any) -> str | None:
         """判断一次对象变更落在 source 侧、ontology 侧，还是混写。"""
-        cls_ = spec.get_object_type(change.object_type)
-        if cls_.is_fully_owned():
+        tdef = spec.get_object_type_def(change.object_type)
+        if tdef.is_fully_owned:
             return "ontology"
 
         if change.kind != "update":
             # 创建或删除底表行属于 source 侧行为
             return "source"
 
-        return cls._field_side(cls_, change.before or {}, change.after or {})
+        return cls._field_side(tdef, change.before or {}, change.after or {})
 
     @staticmethod
     def _assert_source_object_writable(
         spec: Any, action: ActionDef, object_type: str, object_id: str
     ) -> None:
         """禁止任何动作写入声明为外部只读源的对象或源平面。"""
-        obj_cls = spec.get_object_type(object_type)
-        if getattr(spec, "read_only_source", False) or obj_cls.is_read_only_source():
+        tdef = spec.get_object_type_def(object_type)
+        if getattr(spec, "read_only_source", False) or tdef.read_only_source:
             raise InvariantError(
                 f"action {action.name!r} cannot write read-only external source "
                 f"state of {object_type}:{object_id}",
@@ -195,8 +211,8 @@ class SecurityAndAuthorityAspect:
         spec: Any, action: ActionDef, change: Any
     ) -> None:
         """禁止任何动作修改或删除声明为 ``__append_only__=True`` 的不可变对象。"""
-        obj_cls = spec.get_object_type(change.object_type)
-        if obj_cls.is_append_only() and change.kind in ("update", "delete"):
+        tdef = spec.get_object_type_def(change.object_type)
+        if tdef.append_only and change.kind in ("update", "delete"):
             raise InvariantError(
                 f"action {action.name!r} cannot {change.kind} append-only object "
                 f"{change.object_type}:{change.object_id}",
@@ -220,7 +236,7 @@ class SecurityAndAuthorityAspect:
             )
         for type_name in (decl.domain, decl.range, source_type, target_type):
             if type_name and type_name in spec.object_types:
-                if spec.object_types[type_name].is_read_only_source():
+                if spec.get_object_type_def(type_name).read_only_source:
                     raise InvariantError(
                         f"action {action.name!r} cannot modify external source "
                         f"link {decl.name!r} involving read-only source type "
@@ -292,12 +308,11 @@ class SecurityAndAuthorityAspect:
         if decl.owned:
             return True
         if decl.field and decl.domain in spec.object_types:
-            dom_cls = spec.object_types[decl.domain]
-            dom_owned = getattr(dom_cls, "__owned__", False)
-            if dom_owned is True:
+            dom_def = spec.get_object_type_def(decl.domain)
+            if dom_def.is_fully_owned:
                 return True
-            if isinstance(dom_owned, dict):
-                return bool(dom_owned.get(decl.field, False))
+            if isinstance(dom_def.owned, dict):
+                return bool(dom_def.owned.get(decl.field, False))
         return False
 
     # -- field-level ownership persistence --------------------------------
@@ -310,8 +325,8 @@ class SecurityAndAuthorityAspect:
         properties: dict[str, Any],
     ) -> None:
         """把自有字段的偏离写进 ``ontology_overlay``；回归默认值时清除。"""
-        cls = runtime.spec.get_object_type(object_type)
-        defaults = cls.owned_field_defaults()
+        tdef = runtime.spec.get_object_type_def(object_type)
+        defaults = tdef.owned_field_defaults()
         if not defaults:
             return
         patch = {
@@ -381,23 +396,24 @@ class SecurityAndAuthorityAspect:
             security_tags = list(json.loads(row["security_tags_json"]))
             if not actor.has_access(security_tags):
                 continue
-            cls = runtime.spec.get_object_type(type_name)
+            tdef = runtime.spec.get_object_type_def(type_name)
+            cls = tdef.model_cls
             raw_props = json.loads(row["properties_json"])
             masked_obj = runtime._apply_masking(cls(**raw_props), actor)
             merged_props = masked_obj.to_properties()
             patch_raw = overlays.get((type_name, obj_id), {})
-            if cls.is_fully_owned():
+            if tdef.is_fully_owned:
                 source_plane: dict[str, Any] = {}
                 overlay_plane: dict[str, Any] = dict(merged_props)
                 has_overlay = True
                 owned_mode = "fully_owned"
             else:
-                source_plane = masked_obj.source_properties()
+                source_plane = tdef.source_properties(masked_obj)
                 overlay_plane = {
                     k: merged_props.get(k, v) for k, v in patch_raw.items()
                 }
                 has_overlay = bool(overlay_plane)
-                owned_mode = "hybrid" if cls.owned_field_defaults() else "source_only"
+                owned_mode = "hybrid" if tdef.owned_field_defaults() else "source_only"
             entries.append(
                 {
                     "object_type": type_name,
@@ -470,7 +486,7 @@ class SecurityAndAuthorityAspect:
 
         reported_dangling_edges: set[tuple[str, str, str, str, str]] = set()
         for cls, oid, raw in valid_rows:
-            prop_map = getattr(cls, "__object_properties__", None) or {}
+            prop_map = runtime.spec.get_object_type_def(cls).object_properties
             for field_name, decl in prop_map.items():
                 if decl.range not in runtime.spec.object_types:
                     continue
@@ -657,10 +673,9 @@ class IdempotencyAndOCCAspect:
             if (obj_type, obj_id) in visited:
                 continue
             visited.add((obj_type, obj_id))
-            cls = runtime.spec.object_types.get(obj_type)
             if (
-                cls is not None
-                and cls.is_aggregate_root()
+                obj_type in runtime.spec.object_types
+                and runtime.spec.get_object_type_def(obj_type).aggregate_root
                 and (obj_type, obj_id) not in direct_changed
             ):
                 touched_roots.add((obj_type, obj_id))

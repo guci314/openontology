@@ -267,7 +267,7 @@ class OntologyRuntime:
     def _sync_registry(self) -> None:
         rows: list[tuple[str, str, dict[str, Any]]] = []
         for name, cls in self.spec.object_types.items():
-            meta = cls.type_metadata()
+            meta = self.spec.get_object_type_def(name).type_metadata()
             meta["schema"] = cls.model_json_schema()
             rows.append(("object_type", name, meta))
         for name, decl in self.spec.object_properties.items():
@@ -358,13 +358,14 @@ class OntologyRuntime:
         changed state is updated and increments ``version``.  With
         ``auto_trigger=True`` every armed automation is evaluated afterwards.
         """
-        cls = self.spec.get_object_type(type(obj))
-        object_type = cls.__name__
-        object_id = obj.primary_key_value()
+        tdef = self.spec.get_object_type_def(type(obj))
+        cls = tdef.model_cls
+        object_type = tdef.name
+        object_id = tdef.primary_key_value(obj)
         properties = obj.to_properties()
         content_hash = _content_hash(properties)
-        security_tags = obj.security_tags()
-        title = obj.title_value()
+        security_tags = tdef.security_tags(obj)
+        title = tdef.title_value(obj)
         now = _utcnow()
 
         existing = self._store.get_object_version_and_hash(object_type, object_id)
@@ -434,10 +435,11 @@ class OntologyRuntime:
         object_id: str,
         properties: dict[str, Any],
     ) -> None:
-        prop_map = getattr(cls, "__object_properties__", None) or {}
+        tdef = self.spec.get_object_type_def(cls)
+        prop_map = tdef.object_properties
         if not prop_map:
             return
-        source_type = cls.__name__
+        source_type = tdef.name
         for field_name, decl in prop_map.items():
             targets = list(EditBatch._extract_field_targets(properties.get(field_name)))
             self._store.replace_object_property_links(
@@ -476,7 +478,7 @@ class OntologyRuntime:
     # -- column level security / masking (ColumnMaskingAspect) -------------
     def _apply_masking(self, obj: ObjectType, actor: Actor) -> ObjectType:
         """读出口脱敏：委托给 :class:`ColumnMaskingAspect`。"""
-        return ColumnMaskingAspect.apply_masking(obj, actor)
+        return ColumnMaskingAspect.apply_masking(obj, actor, spec=self.spec)
 
     # -- automations (AutomationReflexAspect) ------------------------------
     def evaluate_automations(
@@ -590,10 +592,11 @@ class OntologyRuntime:
         actor: Actor,
         filters: dict[str, Any] | Callable[[ObjectType], bool] | None = None,
     ) -> list[ObjectType]:
-        object_type = self.spec.get_object_type(cls).__name__
-        model_cls = self.spec.get_object_type(object_type)
+        tdef = self.spec.get_object_type_def(cls)
+        object_type = tdef.name
+        model_cls = tdef.model_cls
         pushdown_eq = (
-            safe_pushdown_filters(model_cls, filters)
+            safe_pushdown_filters(model_cls, filters, masked_fields=tdef.masked_fields)
             if isinstance(filters, dict)
             else None
         )

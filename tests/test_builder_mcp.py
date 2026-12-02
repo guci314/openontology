@@ -5780,8 +5780,8 @@ def test_add_link_security_tag_fail_closed_unassigned_and_static_check(tmp_path)
             )["content"][0]["text"]
         )["ok"]
 
-        assert "doctor" in (getattr(svc.runtime.spec.get_object_type("Appt"), "__security_tag_fields__", ()) or ())
-        assert "__security_tag_fields__" in svc.builder_workspace.export_python_code()
+        assert "doctor" in svc.runtime.spec.get_object_type_def("Appt").security_tag_fields
+        assert "security_tag_fields" in svc.builder_workspace.export_python_code()
 
         # Give doctor actors wildcard `['*']` first -> static check must catch ROW_ISOLATION_NOT_ENFORCED!
         assert json.loads(

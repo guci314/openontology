@@ -1863,16 +1863,17 @@ class ConsoleService:
                     fname = fld["name"]
                     flabel = field_overrides.get(f"{ot_name}.{fname}") or field_labels.get(fname) or fname
                     fields_out.append({**fld, "display_label": flabel})
+                tdef = self.runtime.spec.get_object_type_def(ot_name)
                 enriched_types.append(
                     {
                         **ot,
                         "display_label": obj_labels.get(ot_name) or ot_name,
                         "fields": fields_out,
-                        "status_field": getattr(cls, "__status_field__", None),
-                        "initial_statuses": list(getattr(cls, "__initial_statuses__", ()) or ()),
+                        "status_field": tdef.status_field,
+                        "initial_statuses": list(tdef.initial_statuses or ()),
                         "transitions": {
                             str(k): list(v)
-                            for k, v in (getattr(cls, "__transitions__", {}) or {}).items()
+                            for k, v in tdef.transitions.items()
                         },
                         "in_role_scope": ot_name in scoped_type_names,
                         "visible_count": visible_count,
@@ -2099,17 +2100,18 @@ class ConsoleService:
 
         for ot in sorted(tbox["object_types"], key=lambda o: str(o["name"])):
             ot_name = str(ot["name"])
-            cls = target_spec.get_object_type(ot_name)
+            tdef = target_spec.get_object_type_def(ot_name)
+            cls = tdef.model_cls
             if ot_name in self.runtime.spec.object_types:
                 live_cls = self.runtime.spec.get_object_type(ot_name)
                 visible_count = len(self.runtime.query_objects(live_cls, actor))
             else:
                 visible_count = 0
-            status_field = getattr(cls, "__status_field__", None)
+            status_field = tdef.status_field
             initial_statuses = [
-                str(s) for s in (getattr(cls, "__initial_statuses__", ()) or ())
+                str(s) for s in (tdef.initial_statuses or ())
             ]
-            raw_transitions = getattr(cls, "__transitions__", {}) or {}
+            raw_transitions = tdef.transitions
             transitions: dict[str, list[str]] = {
                 str(k): [str(dst) for dst in v]
                 for k, v in raw_transitions.items()
@@ -2383,8 +2385,10 @@ class ConsoleService:
                         "detail": f"{ot_name} dropped parent fields: {sorted(missing_fields)}",
                     }
                 )
-            p_nn = set(getattr(parent_cls, "__non_negative_fields__", ()) or ())
-            c_nn = set(getattr(cls, "__non_negative_fields__", ()) or ())
+            p_def = target_spec.get_object_type_def(parent_cls.__name__)
+            c_def = target_spec.get_object_type_def(ot_name)
+            p_nn = set(p_def.non_negative_fields)
+            c_nn = set(c_def.non_negative_fields)
             if not p_nn.issubset(c_nn):
                 lsp_issues.append(
                     {
@@ -2393,8 +2397,8 @@ class ConsoleService:
                         "detail": f"{ot_name} relaxed non-negative fields: {sorted(p_nn - c_nn)}",
                     }
                 )
-            p_trans = getattr(parent_cls, "__transitions__", None) or {}
-            c_trans = getattr(cls, "__transitions__", None) or {}
+            p_trans = p_def.transitions
+            c_trans = c_def.transitions
             if p_trans and c_trans:
                 for src_st, dsts in c_trans.items():
                     if src_st not in p_trans:
@@ -2440,14 +2444,15 @@ class ConsoleService:
         fsm_live = 0
         fsm_details: list[dict[str, Any]] = []
         for ot_name, cls in sorted(ot_map.items()):
-            transitions = getattr(cls, "__transitions__", None) or {}
+            tdef = target_spec.get_object_type_def(ot_name)
+            transitions = tdef.transitions
             if not transitions:
                 continue
             fsm_checked += 1
             all_states = set(transitions.keys())
-            inits = tuple(getattr(cls, "__initial_statuses__", ()) or ())
+            inits = tuple(tdef.initial_statuses or ())
             if not inits:
-                st_field = getattr(cls, "__status_field__", None)
+                st_field = tdef.status_field
                 if st_field and st_field in cls.model_fields and isinstance(cls.model_fields[st_field].default, str):
                     inits = (cls.model_fields[st_field].default,)
             terminals = sorted(st for st, nxts in transitions.items() if not nxts)
@@ -2475,7 +2480,7 @@ class ConsoleService:
 
             parent_name = _resolve_parent_name(ot_name, cls)
             parent_states = (
-                set((getattr(ot_map[parent_name], "__transitions__", None) or {}).keys())
+                set(target_spec.get_object_type_def(parent_name).transitions.keys())
                 if parent_name and parent_name in ot_map
                 else set()
             )
@@ -2664,10 +2669,9 @@ class ConsoleService:
             if act_def is None:
                 continue
             ot_name = str(op_entry.get("object_type") or "")
-            cls = ot_map.get(ot_name)
-            if cls is None:
+            if ot_name not in ot_map:
                 continue
-            masked_map = getattr(cls, "__masked_fields__", None) or {}
+            masked_map = target_spec.get_object_type_def(ot_name).masked_fields
             if not masked_map:
                 continue
             act_roles = tuple(act_def.allowed_roles or ()) or tuple(
@@ -2715,8 +2719,9 @@ class ConsoleService:
         for ot_name, cls in sorted(ot_map.items()):
             if ot_name == "WorkItem":
                 continue
-            ot_trans = getattr(cls, "__transitions__", None) or {}
-            ot_inits = getattr(cls, "__initial_statuses__", None) or ()
+            tdef = target_spec.get_object_type_def(ot_name)
+            ot_trans = tdef.transitions
+            ot_inits = tdef.initial_statuses or ()
             seen_sts: list[str] = []
             for st in ot_inits:
                 if st and str(st) not in seen_sts:
@@ -2818,10 +2823,11 @@ class ConsoleService:
             items = [self._serialize_instance(rt, cls, obj) for obj in objs]
             if status:
                 s_val = status.strip()
+                st_field = rt.spec.get_object_type_def(cls).status_field or "status"
                 items = [
                     it
                     for it in items
-                    if str(it["properties"].get(getattr(cls, "__status_field__", "status") or "status", ""))
+                    if str(it["properties"].get(st_field, ""))
                     == s_val
                 ]
             if q:
@@ -3190,9 +3196,8 @@ class ConsoleService:
     def _blocked_fields_for_actor(self, object_type: str, actor: Actor) -> set[str]:
         """Return fields that must be redacted for ``actor`` on ``object_type``."""
         blocked: set[str] = set(_SENSITIVE_FIELDS)
-        cls = self.runtime.spec.object_types.get(object_type)
-        if cls is not None and actor.role != "system":
-            raw_masked = getattr(cls, "__masked_fields__", None) or {}
+        if object_type in self.runtime.spec.object_types and actor.role != "system":
+            raw_masked = self.runtime.spec.get_object_type_def(object_type).masked_fields
             for fname, allowed_roles in raw_masked.items():
                 if actor.role not in (allowed_roles or ()):
                     blocked.add(str(fname))
@@ -3208,10 +3213,10 @@ class ConsoleService:
         for ch in changes:
             item = dict(ch)
             ot = str(item.get("object_type") or "")
-            cls = self.runtime.spec.object_types.get(ot)
+            tdef = self.runtime.spec.get_object_type_def(ot) if ot in self.runtime.spec.object_types else None
             blocked = self._blocked_fields_for_actor(ot, actor)
-            if cls is not None and item.get("object_title"):
-                title_field = getattr(cls, "__title__", None)
+            if tdef is not None and item.get("object_title"):
+                title_field = tdef.title_field
                 if title_field and str(title_field) in blocked:
                     item["object_title"] = "***"
             for snap_key in ("before", "after"):
@@ -3301,10 +3306,10 @@ class ConsoleService:
                 if target_ot and target_oid
                 else ""
             )
-            target_cls = self.runtime.spec.object_types.get(target_ot) if target_ot else None
-            if target_cls is not None and actor.role != "system" and target_title:
-                title_field = getattr(target_cls, "__title__", None)
-                t_masked = getattr(target_cls, "__masked_fields__", None) or {}
+            target_tdef = self.runtime.spec.get_object_type_def(target_ot) if target_ot in self.runtime.spec.object_types else None
+            if target_tdef is not None and actor.role != "system" and target_title:
+                title_field = target_tdef.title_field
+                t_masked = target_tdef.masked_fields
                 if (
                     title_field
                     and title_field in t_masked
@@ -4101,11 +4106,16 @@ class ConsoleService:
 
     # -- pure-M2 audit / activity RLS filtering -----------------------------
     @staticmethod
-    def _tags_from_snapshot(cls: type[Any] | None, snap: Mapping[str, Any] | None) -> list[str]:
-        if cls is None or not isinstance(snap, Mapping):
+    def _tags_from_snapshot(cls_or_def: Any, snap: Mapping[str, Any] | None) -> list[str]:
+        if cls_or_def is None or not isinstance(snap, Mapping):
             return []
+        sec_fields = (
+            cls_or_def.security_tag_fields
+            if hasattr(cls_or_def, "security_tag_fields")
+            else (getattr(cls_or_def, "__security_tag_fields__", ()) or ())
+        )
         tags: list[str] = []
-        for fld in getattr(cls, "__security_tag_fields__", ()) or ():
+        for fld in sec_fields:
             val = snap.get(fld)
             if isinstance(val, str):
                 s = val.strip()
@@ -4195,8 +4205,8 @@ class ConsoleService:
                 for m in (before_m, after_m, loaded.data if loaded is not None else None)
                 if isinstance(m, Mapping)
             ]
-            if cls is not None:
-                prop_map = getattr(cls, "__object_properties__", None) or {}
+            if ot in self.runtime.spec.object_types:
+                prop_map = self.runtime.spec.get_object_type_def(ot).object_properties
                 for fname, decl in prop_map.items():
                     tgt_type = getattr(decl, "range", "")
                     if not tgt_type:
@@ -4219,13 +4229,13 @@ class ConsoleService:
 
         has_accessible_tagged = False
         for (ot, oid), (before_m, after_m) in items_by_key.items():
-            cls = self.runtime.spec.object_types.get(ot)
+            tdef = self.runtime.spec.get_object_type_def(ot) if ot in self.runtime.spec.object_types else None
             loaded = self.runtime.load_object(ot, oid)
             tag_sets: list[list[str]] = []
-            b_tags = self._tags_from_snapshot(cls, before_m)
+            b_tags = self._tags_from_snapshot(tdef, before_m)
             if b_tags:
                 tag_sets.append(b_tags)
-            a_tags = self._tags_from_snapshot(cls, after_m)
+            a_tags = self._tags_from_snapshot(tdef, after_m)
             if a_tags:
                 tag_sets.append(a_tags)
             if loaded is not None and loaded.security_tags:
@@ -4811,7 +4821,9 @@ class ConsoleService:
                     "primary_key": ot_desc.get("primary_key"),
                     "status_field": ot_desc.get("status_field"),
                     "transitions": (
-                        getattr(cls, "__transitions__", {}) if cls is not None else {}
+                        self.runtime.spec.get_object_type_def(ot_name).transitions
+                        if ot_name in self.runtime.spec.object_types
+                        else {}
                     ),
                     "fields": fields_brief,
                 }

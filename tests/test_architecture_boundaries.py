@@ -40,7 +40,7 @@ from open_ontology.blueprint import DeclarativeBlueprint, export_spec_blueprint
 from open_ontology.mcts import OntologyMCTSPlanner
 from open_ontology.model_views import describe_tbox
 from open_ontology.overlay import OverlayBuilder
-from open_ontology.spec import ObjectProperty, ObjectType
+from open_ontology.spec import ObjectProperty, ObjectType, OntologyObject
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG_ROOT = REPO_ROOT / "open_ontology"
@@ -326,22 +326,22 @@ def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() ->
                         )
                         if path.resolve() == inbox_path and node.name == "WorkItem":
                             continue
-                        assert base_name != "ObjectType", (
-                            f"M2 内核 {rel} 禁止夹带具体 ObjectType 子类 {node.name!r}"
+                        assert base_name not in ("OntologyObject", "ObjectType"), (
+                            f"M2 内核 {rel} 禁止夹带具体 OntologyObject/ObjectType 子类 {node.name!r}"
                         )
 
-    # 2c (Runtime). 在全新干净子进程动态导入全部 open_ontology.* 子模块并递归遍历 ObjectType.__subclasses__()（防同进程先前 compile_blueprint 动态模型污染）
+    # 2c (Runtime). 在全新干净子进程动态导入全部 open_ontology.* 子模块并递归遍历 OntologyObject.__subclasses__()（防同进程先前动态模型污染）
     import subprocess
     import sys
 
     sub_probe = (
         "import importlib, pkgutil, open_ontology\n"
-        "from open_ontology.spec import ObjectType\n"
+        "from open_ontology.spec import OntologyObject\n"
         f"meta_mods = set({sorted(meta_ontology_modules)!r})\n"
         "for pkg_info in pkgutil.walk_packages(open_ontology.__path__, open_ontology.__name__ + '.'):\n"
         "    importlib.import_module(pkg_info.name)\n"
         "seen = set()\n"
-        "stack = list(ObjectType.__subclasses__())\n"
+        "stack = list(OntologyObject.__subclasses__())\n"
         "bad = []\n"
         "while stack:\n"
         "    cls = stack.pop()\n"
@@ -353,7 +353,7 @@ def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() ->
         "        continue\n"
         "    if cls.__module__.startswith('open_ontology') and cls.__module__ not in meta_mods:\n"
         "        bad.append((cls.__module__, cls.__qualname__))\n"
-        "assert bad == [], f'M2 运行时检测到非法 ObjectType 间接/直接子类：{sorted(bad)}'\n"
+        "assert bad == [], f'M2 运行时检测到非法 OntologyObject 间接/直接子类：{sorted(bad)}'\n"
     )
     rt_proc = subprocess.run(
         [sys.executable, "-c", sub_probe],
@@ -363,6 +363,28 @@ def test_gate2_m2_zero_reverse_example_imports_no_business_objects_clean_io() ->
         check=False,
     )
     assert rt_proc.returncode == 0, rt_proc.stderr or rt_proc.stdout
+
+    # 2d. 共享 OntologyObject 子类跨 Spec 注册与添加 ObjectProperty 严禁原地篡改 cls.__dict__
+    class SharedProbeNode(OntologyObject):
+        node_id: str
+
+    s1 = OntologySpec()
+    s1.object_type(SharedProbeNode)
+    before_keys = set(SharedProbeNode.__dict__.keys())
+    before_props = dict(getattr(SharedProbeNode, "__object_properties__", {}) or {})
+    s2 = OntologySpec(extends=(s1,))
+    s2.add_object_property(
+        ObjectProperty(
+            name="SharedProbeNode.peer",
+            domain="SharedProbeNode",
+            range="SharedProbeNode",
+            field="peer",
+        )
+    )
+    assert set(SharedProbeNode.__dict__.keys()) == before_keys
+    assert dict(getattr(SharedProbeNode, "__object_properties__", {}) or {}) == before_props
+    assert "peer" in s2.get_object_type_def("SharedProbeNode").object_properties
+    assert "peer" not in s1.get_object_type_def("SharedProbeNode").object_properties
 
 
 # ---------------------------------------------------------------------------
@@ -471,16 +493,16 @@ def test_gate3_dynamic_m1_vocabulary_reverse_scan() -> None:
 def test_gate4_fictional_domain_blind_m2_contract() -> None:
     """用虚构星舰领域（Starship / WarpCore）盲测 Runtime、MCTS、TBox 与 Crucible。"""
 
-    class WarpCore(ObjectType):
-        __primary_key__ = "core_id"
-        __title__ = "label"
+    blind_spec = OntologySpec()
+
+    @blind_spec.object_type(primary_key="core_id", title_field="label")
+    class WarpCore(OntologyObject):
         core_id: str
         label: str
         output_gw: int = 100
 
-    class Starship(ObjectType):
-        __primary_key__ = "ship_id"
-        __title__ = "callsign"
+    @blind_spec.object_type(primary_key="ship_id", title_field="callsign", aggregate_root=True)
+    class Starship(OntologyObject):
         ship_id: str
         callsign: str
         sector: str = "alpha"
@@ -494,10 +516,6 @@ def test_gate4_fictional_domain_blind_m2_contract() -> None:
 
     class ScoreParams(BaseModel):
         label: str = "score"
-
-    blind_spec = OntologySpec()
-    blind_spec.object_type(WarpCore)
-    blind_spec.object_type(Starship)
 
     @blind_spec.edit_function("jump_sector", JumpParams)
     def jump_sector(ctx, params: JumpParams) -> None:

@@ -1166,10 +1166,15 @@ class _VirtualTable:
     masked_columns: frozenset[str]
 
 
-def _active_masked_fields(cls: type[ObjectType], actor: Actor) -> frozenset[str]:
+def _active_masked_fields(
+    cls: type[ObjectType],
+    actor: Actor,
+    *,
+    masked_fields: Mapping[str, Sequence[str]] | None = None,
+) -> frozenset[str]:
     if actor.role == "system":
         return frozenset()
-    masked = getattr(cls, "__masked_fields__", None) or {}
+    masked = masked_fields if masked_fields is not None else (getattr(cls, "__masked_fields__", None) or {})
     return frozenset(
         fname
         for fname, allowed_roles in masked.items()
@@ -1464,6 +1469,8 @@ def _extract_top_level_and_conjuncts(expr: _Expr | None) -> list[_Expr]:
 def _extract_safe_pushdown_by_alias(
     stmt: _SelectStmt,
     sources_by_alias: Mapping[str, _BoundSource],
+    *,
+    spec: OntologySpec,
 ) -> dict[str, dict[str, Any]]:
     """Extract provably safe ``col = literal`` equality predicates per alias.
 
@@ -1512,7 +1519,11 @@ def _extract_safe_pushdown_by_alias(
     for alias, cand in raw_by_alias.items():
         src = sources_by_alias[alias]
         assert src.model_cls is not None
-        filtered = safe_pushdown_filters(src.model_cls, cand)
+        filtered = safe_pushdown_filters(
+            src.model_cls,
+            cand,
+            masked_fields=spec.get_object_type_def(src.canonical_name).masked_fields,
+        )
         if filtered:
             safe_map[alias] = filtered
     return safe_map
@@ -1784,17 +1795,18 @@ class OntologySqlShell:
                     raise PermissionDeniedError(
                         f"object type {canonical!r} is outside the active scoped view"
                     )
-                cls = self.runtime.spec.get_object_type(canonical)
+                tdef = self.runtime.spec.get_object_type_def(canonical)
+                cls = tdef.model_cls
                 fields = tuple(cls.model_fields.keys())
                 sources_by_alias[tref.alias] = _BoundSource(
                     alias=tref.alias,
                     kind="object_type",
                     canonical_name=canonical,
                     model_cls=cls,
-                    pk_field=cls.primary_key_name(),
+                    pk_field=tdef.primary_key,
                     fields=fields,
                     field_lookup=_build_field_lookup(fields),
-                    masked_fields=_active_masked_fields(cls, actor),
+                    masked_fields=_active_masked_fields(cls, actor, masked_fields=tdef.masked_fields),
                 )
                 telemetry["referenced_object_types"].append(canonical)
 
@@ -1961,7 +1973,9 @@ class OntologySqlShell:
             )
 
         # Safe predicate pushdown extraction
-        pushdowns_by_alias = _extract_safe_pushdown_by_alias(stmt, sources_by_alias)
+        pushdowns_by_alias = _extract_safe_pushdown_by_alias(
+            stmt, sources_by_alias, spec=self.runtime.spec
+        )
         for alias, filt in pushdowns_by_alias.items():
             src = sources_by_alias[alias]
             telemetry["pushdown_predicates"][src.canonical_name] = dict(filt)
@@ -2979,17 +2993,18 @@ def describe_sql_schema(
     for name, cls in spec.object_types.items():
         if name not in visible:
             continue
+        tdef = spec.get_object_type_def(name)
         active_masked = (
-            _active_masked_fields(cls, actor)
+            _active_masked_fields(cls, actor, masked_fields=tdef.masked_fields)
             if actor is not None
-            else frozenset((getattr(cls, "__masked_fields__", None) or {}).keys())
+            else frozenset(tdef.masked_fields.keys())
         )
-        obj_props = getattr(cls, "__object_properties__", None) or {}
+        obj_props = tdef.object_properties
         cols: list[dict[str, Any]] = []
         for fname, finfo in cls.model_fields.items():
             col_entry: dict[str, Any] = {
                 "name": fname,
-                "primary_key": fname == cls.primary_key_name(),
+                "primary_key": fname == tdef.primary_key,
                 "masked_for_actor": fname in active_masked,
             }
             if fname in obj_props:
@@ -2999,8 +3014,8 @@ def describe_sql_schema(
         tables.append(
             {
                 "table": name,
-                "primary_key": cls.primary_key_name(),
-                "indexed_fields": list(getattr(cls, "__indexed_fields__", ()) or ()),
+                "primary_key": tdef.primary_key,
+                "indexed_fields": list(tdef.indexed_fields),
                 "columns": cols,
             }
         )

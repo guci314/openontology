@@ -10,7 +10,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -48,7 +48,8 @@ osv2_spec = OntologySpec()
 osv2_spec.interface("PricedAsset", ("asset_id", "unit_price_ton"), "可计价资产")
 
 
-class SteelCoil(ObjectType):
+@osv2_spec.object_type
+class SteelCoil(OntologyObject):
     __primary_key__ = "asset_id"
     __title__ = "grade"
     __security_tag_fields__ = ("region",)
@@ -71,7 +72,8 @@ class SteelCoil(ObjectType):
     quality_grade: str = "UNSET"
 
 
-class ScrapLot(ObjectType):
+@osv2_spec.object_type
+class ScrapLot(OntologyObject):
     __primary_key__ = "asset_id"
     __title__ = "grade"
     __security_tag_fields__ = ("region",)
@@ -85,8 +87,7 @@ class ScrapLot(ObjectType):
     stock_tons: float = 0.0
 
 
-for _cls in (SteelCoil, ScrapLot):
-    osv2_spec.object_type(_cls)
+
 FEEDS = ObjectProperty(
     name="feeds", domain="ScrapLot", range="SteelCoil", cardinality="many-to-many"
 )

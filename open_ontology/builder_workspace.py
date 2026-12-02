@@ -40,6 +40,8 @@ from .spec import (
     ObjectNotFoundError,
     ObjectProperty,
     ObjectType,
+    ObjectTypeDef,
+    OntologyObject,
     OntologySpec,
     OpenOntologyError,
     PermissionDeniedError,
@@ -525,6 +527,8 @@ _SAFE_OO_ROOT_NS = types.SimpleNamespace(
     ObjectNotFoundError=ObjectNotFoundError,
     ObjectProperty=ObjectProperty,
     ObjectType=ObjectType,
+    ObjectTypeDef=ObjectTypeDef,
+    OntologyObject=OntologyObject,
     OntologySpec=OntologySpec,
     OverlayBuilder=OverlayBuilder,
     PermissionDeniedError=PermissionDeniedError,
@@ -709,9 +713,9 @@ def validate_custom_logic_ast(code: str) -> ast.Module | None:
                     if isinstance(base, ast.Name)
                     else (base.attr if isinstance(base, ast.Attribute) else "")
                 )
-                if bname == "ObjectType":
+                if bname in ("OntologyObject", "ObjectType"):
                     raise InvariantError(
-                        f"ObjectType {node.name!r} must be declared via add_object_type (custom_logic.py is for BaseModel params, edit_functions, invariants, and preconditions)",
+                        f"{bname} {node.name!r} must be declared via add_object_type (custom_logic.py is for BaseModel params, edit_functions, invariants, and preconditions)",
                         code="CUSTOM_LOGIC_OBJECT_TYPE_FORBIDDEN",
                     )
 
@@ -985,6 +989,9 @@ def _execute_custom_logic_overlay(ov: OverlayBuilder, code: str) -> CustomLogicO
         "Actor": Actor,
         "InvariantError": InvariantError,
         "ObjectNotFoundError": ObjectNotFoundError,
+        "ObjectType": ObjectType,
+        "ObjectTypeDef": ObjectTypeDef,
+        "OntologyObject": OntologyObject,
         "PermissionDeniedError": PermissionDeniedError,
         "OverlayBuilder": OverlayBuilder,
     }
@@ -1034,13 +1041,14 @@ def _apply_linked_effects_in_batch(
                 le.get("message") or f"执行联动前需指定关联的「{tgt_zh}」",
                 code=le.get("error_code") or "INVALID_PARAMETER",
             )
-        tgt_cls = ctx.spec.get_object_type(tot)
+        tgt_def = ctx.spec.get_object_type_def(tot)
+        tgt_cls = tgt_def.model_cls
         lkind = le["kind"]
         if lkind == "transition_linked":
             tgt_sf = le["target_status_field"]
             to_st = le["to_status"]
             afrom = le.get("allowed_from_statuses") or ()
-            tgt_trans = getattr(tgt_cls, "__transitions__", None) or {}
+            tgt_trans = tgt_def.transitions
             for tid in ref_ids:
                 tgt_obj = ctx.require(tgt_cls, tid)
                 cur_tgt_st = str(getattr(tgt_obj, tgt_sf, "") or "")
@@ -1072,7 +1080,7 @@ def _apply_linked_effects_in_batch(
                 delta = float(le["constant_value"])
             mode = le.get("mode") or "decrement"
             is_int = bool(le.get("target_is_int", False))
-            non_neg_fields = frozenset(getattr(tgt_cls, "__non_negative_fields__", ()) or ())
+            non_neg_fields = frozenset(tgt_def.non_negative_fields)
             is_non_neg = bool(le.get("target_non_negative", False)) or (tf in non_neg_fields)
             for tid in ref_ids:
                 tgt_obj = ctx.require(tgt_cls, tid)
@@ -1124,7 +1132,8 @@ def _compile_linked_effects(
                 code="INVALID_PARAMETER",
             )
         target_ot, _ = op_meta
-        tgt_cls = ov.get_object_type(target_ot)
+        tgt_def = ov._spec.get_object_type_def(target_ot)
+        tgt_cls = tgt_def.model_cls
         tgt_zh = str(obj_lbls.get(target_ot) or target_ot)
         if le.kind == "transition_linked":
             to_st = le.to_status.strip()
@@ -1133,7 +1142,7 @@ def _compile_linked_effects(
                     "transition_linked requires non-empty to_status",
                     code="INVALID_PARAMETER",
                 )
-            tgt_trans = dict(getattr(tgt_cls, "__transitions__", None) or {})
+            tgt_trans = dict(tgt_def.transitions)
             if not tgt_trans or to_st not in tgt_trans:
                 raise InvariantError(
                     f"status {to_st!r} is not declared on {target_ot}",
@@ -1147,7 +1156,7 @@ def _compile_linked_effects(
                     f"allowed_from_statuses {clean_afrom!r} not declared on {target_ot}",
                     code="INVALID_FSM_TRANSITION",
                 )
-            tgt_sf = str(getattr(tgt_cls, "__status_field__", None) or "status")
+            tgt_sf = str(tgt_def.status_field or "status")
             compiled.append(
                 {
                     "kind": "transition_linked",
@@ -1175,7 +1184,7 @@ def _compile_linked_effects(
                     code="INVALID_PARAMETER",
                 )
             target_is_int = tf_ann is int
-            target_non_neg = tf in frozenset(getattr(tgt_cls, "__non_negative_fields__", ()) or ())
+            target_non_neg = tf in frozenset(tgt_def.non_negative_fields)
             tf_zh = str(fld_ovs.get(f"{target_ot}.{tf}") or fld_lbls.get(f"{target_ot}.{tf}") or fld_lbls.get(tf) or tf)
             af = le.amount_field.strip()
             const_val: int | float | None = None
@@ -1937,14 +1946,15 @@ class BuilderWorkspace:
             label_zh = parsed.label_zh.strip()
             if not label_zh:
                 raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
-            if ot_name in ("ObjectType", "BaseModel") or not _PASCAL_IDENT_RE.match(ot_name):
+            if ot_name in ("OntologyObject", "ObjectType", "ObjectTypeDef", "BaseModel") or not _PASCAL_IDENT_RE.match(ot_name):
                 raise InvariantError(f"invalid object type name {ot_name!r}", code="INVALID_PARAMETER")
 
-            base_cls: type[ObjectType] = (
-                ov.get_object_type(parsed.extends) if parsed.extends else ObjectType
+            parent_def = ov._spec.get_object_type_def(parsed.extends) if parsed.extends else None
+            base_cls: type[OntologyObject] = (
+                parent_def.model_cls if parent_def is not None else OntologyObject
             )
-            if parsed.extends:
-                pk_name = base_cls.primary_key_name()
+            if parent_def is not None:
+                pk_name = parent_def.primary_key
             else:
                 pk_name = parsed.primary_key.strip() or "id"
                 if keyword.iskeyword(pk_name) or not _SNAKE_IDENT_RE.match(pk_name):
@@ -2048,10 +2058,10 @@ class BuilderWorkspace:
             new_cls.__owned__ = True
             new_cls.__aggregate_root__ = bool(parsed.aggregate_root)
             if non_neg_fields:
-                base_nn = tuple(getattr(base_cls, "__non_negative_fields__", ()) or ())
+                base_nn = parent_def.non_negative_fields if parent_def is not None else ()
                 new_cls.__non_negative_fields__ = tuple(dict.fromkeys([*base_nn, *non_neg_fields]))
             if clean_sec_fields:
-                base_st = tuple(getattr(base_cls, "__security_tag_fields__", ()) or ())
+                base_st = parent_def.security_tag_fields if parent_def is not None else ()
                 new_cls.__security_tag_fields__ = tuple(dict.fromkeys([*base_st, *clean_sec_fields]))
             if inits:
                 new_cls.__initial_statuses__ = tuple(inits)
@@ -2110,11 +2120,8 @@ class BuilderWorkspace:
                 parsed.object_type,
                 fields={fname: (ann, link_default)},
                 owned_fields=(fname,),
+                security_tag_fields=(fname,) if parsed.is_security_tag else (),
             )
-            if parsed.is_security_tag:
-                updated_cls = ov.get_object_type(parsed.object_type)
-                prev_st = tuple(getattr(updated_cls, "__security_tag_fields__", ()) or ())
-                updated_cls.__security_tag_fields__ = tuple(dict.fromkeys([*prev_st, fname]))
             existing_global_fields = spec_now.display.get("fields") or {}
             all_pks = {c.primary_key_name() for c in spec_now.object_types.values()}
             link_fields_disp: dict[str, str] = {f"{parsed.object_type}.{fname}": label_zh}
@@ -2376,8 +2383,9 @@ class BuilderWorkspace:
                     else ()
                 )
 
-            inits = tuple(getattr(cur_cls, "__initial_statuses__", ()) or ())
-            status_field = getattr(cur_cls, "__status_field__", None) or ("status" if inits else None)
+            cur_def = ov._spec.get_object_type_def(parsed.object_type)
+            inits = tuple(cur_def.initial_statuses or ())
+            status_field = cur_def.status_field or ("status" if inits else None)
             if parsed.initial_status is not None and parsed.initial_status.strip():
                 req_init = parsed.initial_status.strip()
                 if inits and req_init not in inits:
@@ -2394,7 +2402,7 @@ class BuilderWorkspace:
             param_defs: dict[str, tuple[Any, Any]] = {pk_name: (str, "")}
             param_field_specs: list[dict[str, Any]] = []
             multi_links: set[str] = set()
-            non_neg_set = frozenset(getattr(cur_cls, "__non_negative_fields__", ()) or ())
+            non_neg_set = frozenset(cur_def.non_negative_fields)
             explicit_create_fields = [
                 str(f).strip()
                 for f in (parsed.write_fields or ())
@@ -2563,7 +2571,8 @@ class BuilderWorkspace:
             param_defs = {pk_name: (str, ...)}
             write_field_specs: list[dict[str, Any]] = []
             multi_links = set()
-            non_neg_set = frozenset(getattr(cur_cls, "__non_negative_fields__", ()) or ())
+            cur_def = ov._spec.get_object_type_def(parsed.object_type)
+            non_neg_set = frozenset(cur_def.non_negative_fields)
             for wf in clean_wfields:
                 if wf in (pk_name, status_field) or wf not in cur_cls.model_fields:
                     raise InvariantError(
@@ -2619,9 +2628,9 @@ class BuilderWorkspace:
                     if op_meta is None:
                         raise InvariantError(f"{lf!r} is not an ObjectProperty link", code="INVALID_PARAMETER")
                     op_target, _ = op_meta
-                    tgt_cls = ov.get_object_type(op_target)
+                    tgt_def = ov._spec.get_object_type_def(op_target)
                     tgt_zh = str(obj_labels.get(op_target) or op_target)
-                    tgt_trans = dict(getattr(tgt_cls, "__transitions__", None) or {})
+                    tgt_trans = dict(tgt_def.transitions)
                     req_st = list(dict.fromkeys(str(s).strip() for s in gd.required_statuses if str(s).strip()))
                     if not req_st:
                         raise InvariantError("linked_status guard requires non-empty required_statuses", code="INVALID_PARAMETER")
@@ -2635,7 +2644,7 @@ class BuilderWorkspace:
                             "kind": "linked_status",
                             "link_field": lf,
                             "target_object_type": op_target,
-                            "target_status_field": str(getattr(tgt_cls, "__status_field__", None) or "status"),
+                            "target_status_field": str(tgt_def.status_field or "status"),
                             "required_statuses": req_st,
                             "error_code": raw_code or "PRECONDITION_LINKED_STATUS_UNMET",
                             "message": gd.message.strip()
@@ -2751,8 +2760,9 @@ class BuilderWorkspace:
             label_zh = parsed.label_zh.strip()
             if not label_zh:
                 raise InvariantError("label_zh must not be empty", code="INVALID_PARAMETER")
-            cur_cls = ov.get_object_type(parsed.object_type)
-            pk_name = cur_cls.primary_key_name()
+            cur_def = ov._spec.get_object_type_def(parsed.object_type)
+            cur_cls = cur_def.model_cls
+            pk_name = cur_def.primary_key
             act_name = (
                 _normalize_ascii_snake(parsed.action_name)
                 if parsed.action_name.strip()
@@ -2763,9 +2773,9 @@ class BuilderWorkspace:
             if act_name in spec_now.actions or act_name in spec_now.edit_functions:
                 raise InvariantError(f"action {act_name!r} already exists", code="OVERLAY_ACTION_COLLISION")
 
-            trans_map: dict[str, tuple[str, ...]] = dict(getattr(cur_cls, "__transitions__", None) or {})
+            trans_map: dict[str, tuple[str, ...]] = dict(cur_def.transitions)
             status_field: str | None = (
-                str(getattr(cur_cls, "__status_field__", None) or "status") if trans_map else None
+                str(cur_def.status_field or "status") if trans_map else None
             )
             clean_allowed_sts = list(
                 dict.fromkeys(str(s).strip() for s in parsed.allowed_statuses if str(s).strip())
@@ -2806,7 +2816,8 @@ class BuilderWorkspace:
             param_defs = {pk_name: (str, ...)}
             write_field_specs: list[dict[str, Any]] = []
             multi_links = set()
-            non_neg_set = frozenset(getattr(cur_cls, "__non_negative_fields__", ()) or ())
+            cur_def = ov._spec.get_object_type_def(parsed.object_type)
+            non_neg_set = frozenset(cur_def.non_negative_fields)
             for wf in clean_wfields:
                 if wf == pk_name or (status_field and wf == status_field) or wf not in cur_cls.model_fields:
                     raise InvariantError(
@@ -2862,9 +2873,9 @@ class BuilderWorkspace:
                     if op_meta is None:
                         raise InvariantError(f"{lf!r} is not an ObjectProperty link", code="INVALID_PARAMETER")
                     op_target, _ = op_meta
-                    tgt_cls = ov.get_object_type(op_target)
+                    tgt_def = ov._spec.get_object_type_def(op_target)
                     tgt_zh = str(obj_labels.get(op_target) or op_target)
-                    tgt_trans = dict(getattr(tgt_cls, "__transitions__", None) or {})
+                    tgt_trans = dict(tgt_def.transitions)
                     req_st = list(dict.fromkeys(str(s).strip() for s in gd.required_statuses if str(s).strip()))
                     if not req_st:
                         raise InvariantError(
@@ -2881,7 +2892,7 @@ class BuilderWorkspace:
                             "kind": "linked_status",
                             "link_field": lf,
                             "target_object_type": op_target,
-                            "target_status_field": str(getattr(tgt_cls, "__status_field__", None) or "status"),
+                            "target_status_field": str(tgt_def.status_field or "status"),
                             "required_statuses": req_st,
                             "error_code": raw_code or "PRECONDITION_LINKED_STATUS_UNMET",
                             "message": gd.message.strip()
@@ -3791,8 +3802,8 @@ class BuilderWorkspace:
             if prev_cls is None:
                 continue
             dropped = set(prev_cls.model_fields.keys()) - set(new_cls.model_fields.keys())
-            prev_sec = set(getattr(prev_cls, "__security_tag_fields__", ()) or ())
-            new_sec = set(getattr(new_cls, "__security_tag_fields__", ()) or ())
+            prev_sec = set(prev_spec.get_object_type_def(ot_name).security_tag_fields)
+            new_sec = set(new_spec.get_object_type_def(ot_name).security_tag_fields)
             if not dropped and prev_sec == new_sec:
                 continue
             for loaded in rt.load_all(ot_name):
@@ -4182,14 +4193,14 @@ class BuilderWorkspace:
                 )
                 def_expr = "()" if multiple else "''"
                 label_zh = op["label_zh"]
-                lines.append(
-                    f"    ov.extend_object({ot_name!r}, fields={{{fname!r}: ({ann_expr}, {def_expr})}}, owned_fields=({fname!r},))"
+                sec_arg = (
+                    f", security_tag_fields=({fname!r},)"
+                    if op.get("is_security_tag")
+                    else ""
                 )
-                if op.get("is_security_tag"):
-                    lines.append(
-                        f"    _st_cls_{idx} = ov.get_object_type({ot_name!r})\n"
-                        f"    _st_cls_{idx}.__security_tag_fields__ = tuple(dict.fromkeys([*tuple(getattr(_st_cls_{idx}, '__security_tag_fields__', ()) or ()), {fname!r}]))"
-                    )
+                lines.append(
+                    f"    ov.extend_object({ot_name!r}, fields={{{fname!r}: ({ann_expr}, {def_expr})}}, owned_fields=({fname!r},){sec_arg})"
+                )
                 lines.append(
                     "    ov.update_display({"
                     f"'fields': {{{f'{ot_name}.{fname}'!r}: {label_zh!r}}}, "

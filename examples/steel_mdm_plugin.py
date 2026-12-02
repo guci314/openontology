@@ -30,19 +30,19 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
 try:
-    from .business_ontology import MasterEntity, ProcessDocument, WorkCard
+    from .business_ontology import BalanceLedger, MasterEntity, ProcessDocument, WorkCard
     from .std_core_ontology import (
         BusinessParty,
         TradeResource,
         spec as std_core_spec,
     )
 except ImportError:  # pragma: no cover - script execution fallback
-    from examples.business_ontology import MasterEntity, ProcessDocument, WorkCard
+    from examples.business_ontology import BalanceLedger, MasterEntity, ProcessDocument, WorkCard
     from examples.std_core_ontology import (
         BusinessParty,
         TradeResource,
@@ -102,6 +102,7 @@ _COST_PERIOD_TRANSITIONS: dict[str, tuple[str, ...]] = {
 }
 
 spec = OntologySpec(extends=(std_core_spec,))
+spec.role("buyer", accepts_external=True, allowed_delegate_roles=("steward", "mdm_steward"))
 spec.role("mdm_steward", "钢厂主数据管理员：负责物理规格核准、散码归并与临时批次转正")
 spec.role("weighbridge", "地磅司磅员：负责过磅入仓卸料，不阻断旁路散码车队")
 spec.role("mes_operator", "生产报工员：负责按料仓或按品牌记录投料消耗")
@@ -174,7 +175,7 @@ class SteelStorageBin(MasterEntity):
 
 
 @spec.object_type
-class SteelMaterialLot(ObjectType):
+class SteelMaterialLot(BalanceLedger):
     """高维进厂批次桶：锚死散码 × 品牌 × 料仓 × 可选物理规格，显式区分 GOVERNED / PROVISIONAL。"""
 
     __primary_key__: ClassVar[str] = "lot_id"
@@ -197,7 +198,7 @@ class SteelMaterialLot(ObjectType):
 
 
 @spec.object_type
-class SteelConsumptionEntry(ObjectType):
+class SteelConsumptionEntry(OntologyObject):
     """报工消耗账目：显式分离 BIN_EXACT 物理精确溯源与 BRAND_FIFO 财务估算分摊。"""
 
     __primary_key__: ClassVar[str] = "entry_id"

@@ -71,12 +71,12 @@ _CONSTRAINT_KEYS = (
 )
 
 
-def _owned_field_names(cls: type[ObjectType]) -> list[str]:
-    owned = cls.owned_spec()
+def _owned_field_names(tdef: Any) -> list[str]:
+    owned = tdef.owned_spec()
     if isinstance(owned, dict):
         return sorted(owned)
     if owned is True:
-        return sorted(cls.model_fields)
+        return sorted(tdef.model_cls.model_fields)
     return []
 
 
@@ -143,6 +143,8 @@ def _describe_field(
     info: FieldInfo,
     masked: dict[str, Any],
     cls: type[ObjectType] | None = None,
+    *,
+    object_properties: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "name": field_name,
@@ -154,7 +156,8 @@ def _describe_field(
         "required": info.is_required(),
         "constraints": _field_constraints(info),
     }
-    obj_prop = (getattr(cls, "__object_properties__", None) or {}).get(field_name) if cls else None
+    prop_source = object_properties if object_properties is not None else ((getattr(cls, "__object_properties__", None) or {}) if cls else {})
+    obj_prop = prop_source.get(field_name)
     if obj_prop is not None:
         row["property_kind"] = "object"
         row["range"] = obj_prop.range
@@ -248,8 +251,8 @@ def resolve_scoped_names(
         seed_types |= set(view_spec.object_types) & set(spec.object_types)
         explicit_obj_scope = True
     if eff_tags:
-        for ot_name, cls in spec.object_types.items():
-            if set(getattr(cls, "__view_tags__", ()) or ()) & eff_tags:
+        for ot_name in spec.object_types:
+            if set(spec.get_object_type_def(ot_name).view_tags) & eff_tags:
                 seed_types.add(ot_name)
         explicit_obj_scope = True
 
@@ -312,33 +315,38 @@ def describe_tbox(
     for name, cls in spec.object_types.items():  # declaration order
         if name not in scoped_types:
             continue
-        owned_fields = _owned_field_names(cls)
-        masked = getattr(cls, "__masked_fields__", {}) or {}
+        tdef = spec.get_object_type_def(name)
+        owned_fields = _owned_field_names(tdef)
+        masked = tdef.masked_fields
         fields = []
         for field_name, info in cls.model_fields.items():
-            row = _describe_field(field_name, info, masked, cls=cls)
+            row = _describe_field(
+                field_name,
+                info,
+                masked,
+                cls=cls,
+                object_properties=tdef.object_properties,
+            )
             row["owned"] = field_name in owned_fields
             fields.append(row)
         object_types.append(
             {
                 "name": name,
-                "primary_key": cls.primary_key_name(),
-                "title": getattr(cls, "__title__", None),
+                "primary_key": tdef.primary_key,
+                "title": tdef.title_field,
                 "fields": fields,
-                "interfaces": list(getattr(cls, "__interfaces__", ()) or ()),
-                "owned": bool(cls.owned_spec()),
+                "interfaces": list(tdef.interfaces),
+                "owned": bool(tdef.owned_spec()),
                 "owned_fields": owned_fields,
-                "security_tag_fields": list(
-                    getattr(cls, "__security_tag_fields__", ()) or ()
-                ),
-                "aggregate_root": cls.is_aggregate_root(),
-                "append_only": cls.is_append_only(),
-                "superclasses": cls.ontology_superclasses(),
+                "security_tag_fields": list(tdef.security_tag_fields),
+                "aggregate_root": tdef.aggregate_root,
+                "append_only": tdef.append_only,
+                "superclasses": list(tdef.superclasses),
                 "read_only_source": (
-                    cls.is_read_only_source()
+                    tdef.read_only_source
                     or (
                         bool(getattr(spec, "read_only_source", False))
-                        and not cls.is_fully_owned()
+                        and not tdef.is_fully_owned
                     )
                 ),
             }

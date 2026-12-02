@@ -195,12 +195,12 @@ def _extract_model_params(params_cls: type[BaseModel] | None) -> list[FieldSpec]
     return out
 
 
-def _resolve_extends(ot_name: str, cls: type[ObjectType], ot_map: dict[str, type[ObjectType]]) -> str | None:
-    explicit = getattr(cls, "__extends_type__", None)
-    if explicit and explicit != ot_name and explicit in ot_map:
+def _resolve_extends(tdef: Any, ot_map: dict[str, type[ObjectType]]) -> str | None:
+    explicit = tdef.extends_type
+    if explicit and explicit != tdef.name and explicit in ot_map:
         return str(explicit)
-    for base in cls.__mro__[1:]:
-        if base.__name__ in ot_map and base.__name__ != ot_name:
+    for base in tdef.model_cls.__mro__[1:]:
+        if base.__name__ in ot_map and base.__name__ != tdef.name:
             return base.__name__
     return None
 
@@ -223,13 +223,14 @@ def export_spec_blueprint(
 
     object_types: list[ObjectTypeBlueprint] = []
     for ot_name in sorted(ot_map):
-        cls = ot_map[ot_name]
-        pk_name = cls.primary_key_name()
-        owned_defaults = cls.owned_field_defaults()
-        fully_owned = cls.is_fully_owned()
-        non_neg = set(getattr(cls, "__non_negative_fields__", ()) or ())
-        prop_map = getattr(cls, "__object_properties__", None) or {}
-        raw_trans = getattr(cls, "__transitions__", None) or {}
+        tdef = spec.get_object_type_def(ot_name)
+        cls = tdef.model_cls
+        pk_name = tdef.primary_key
+        owned_defaults = tdef.owned_field_defaults()
+        fully_owned = tdef.is_fully_owned
+        non_neg = set(tdef.non_negative_fields)
+        prop_map = tdef.object_properties
+        raw_trans = tdef.transitions
 
         fields: list[FieldSpec] = []
         relations: list[RelationSpec] = []
@@ -266,22 +267,22 @@ def export_spec_blueprint(
                 )
             )
 
-        status_field = getattr(cls, "__status_field__", None)
+        status_field = tdef.status_field
         if not raw_trans and status_field == "status" and "status" not in cls.model_fields:
             status_field = None
         doc_first = str(getattr(cls, "__doc__", "") or "").strip().splitlines()
         object_types.append(
             ObjectTypeBlueprint(
                 name=ot_name,
-                extends=_resolve_extends(ot_name, cls, ot_map),
+                extends=_resolve_extends(tdef, ot_map),
                 primary_key=pk_name,
-                title_field=getattr(cls, "__title__", None),
-                aggregate_root=cls.is_aggregate_root(),
-                append_only=cls.is_append_only(),
-                read_only_source=cls.is_read_only_source(),
+                title_field=tdef.title_field,
+                aggregate_root=tdef.aggregate_root,
+                append_only=tdef.append_only,
+                read_only_source=tdef.read_only_source,
                 owned=fully_owned,
                 status_field=status_field,
-                initial_statuses=[str(s) for s in (getattr(cls, "__initial_statuses__", ()) or ())],
+                initial_statuses=[str(s) for s in (tdef.initial_statuses or ())],
                 transitions={str(k): [str(d) for d in v] for k, v in raw_trans.items()},
                 fields=fields,
                 relations=relations,

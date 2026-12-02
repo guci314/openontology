@@ -10,9 +10,9 @@ import copy
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel
 
-from .spec import ActionDef, InvariantError, ObjectProperty, ObjectType, OntologySpec, extract_object_property_meta
+from .spec import ActionDef, InvariantError, ObjectProperty, ObjectType, ObjectTypeDef, OntologySpec, extract_object_property_meta
 
 __all__ = ["OverlayBuilder"]
 
@@ -22,53 +22,6 @@ _CARD_SUPERSETS: dict[str, frozenset[str]] = {
     "one-to-many": frozenset({"one-to-many", "one-to-one"}),
     "one-to-one": frozenset({"one-to-one"}),
 }
-
-
-def _clone_object_type(
-    base_cls: type[ObjectType],
-    *,
-    extra_fields: Mapping[str, tuple[Any, Any]] | None = None,
-    extra_non_negative: Sequence[str] = (),
-    extra_security_tags: Sequence[str] = (),
-    extra_owned_fields: Sequence[str] = (),
-    extra_masked_fields: Mapping[str, Sequence[str]] | None = None,
-    extra_indexed_fields: Sequence[str] = (),
-    initial_statuses: tuple[str, ...] | None = None,
-    transitions: dict[str, tuple[str, ...]] | None = None,
-) -> type[ObjectType]:
-    cloned: type[ObjectType] = create_model(
-        base_cls.__name__, __base__=base_cls, __module__="open_ontology_overlay", **dict(extra_fields or {})
-    )
-    cloned.__primary_key__ = base_cls.primary_key_name()
-    cloned.__aggregate_root__ = base_cls.is_aggregate_root()
-    cloned.__append_only__ = base_cls.is_append_only()
-    cloned.__read_only_source__ = base_cls.is_read_only_source()
-    if base_cls.is_fully_owned():
-        cloned.__owned__ = True
-    else:
-        owned = dict(base_cls.owned_field_defaults())
-        for fn in extra_owned_fields:
-            raw_def = extra_fields[fn][1] if (extra_fields and fn in extra_fields) else cloned.model_fields[fn].default
-            owned[fn] = None if raw_def is ... else raw_def
-        cloned.__owned__ = owned if owned else False
-    for attr, default in (("__title__", None), ("__status_field__", None), ("__deletable_statuses__", None)):
-        setattr(cloned, attr, getattr(base_cls, attr, default))
-    if getattr(base_cls, "__extends_type__", None):
-        cloned.__extends_type__ = getattr(base_cls, "__extends_type__")
-    for d_attr in ("__masked_fields__", "__mask_defaults__", "__voucher_delta_rules__", "__object_properties__"):
-        setattr(cloned, d_attr, dict(getattr(base_cls, d_attr, {}) or {}))
-    cloned.__interfaces__ = tuple(getattr(base_cls, "__interfaces__", ()) or ())
-    cloned.__view_tags__ = tuple(getattr(base_cls, "__view_tags__", ()) or ())
-    cloned.__initial_statuses__ = initial_statuses if initial_statuses is not None else getattr(base_cls, "__initial_statuses__", None)
-    cloned.__transitions__ = dict(transitions) if transitions is not None else dict(getattr(base_cls, "__transitions__", {}) or {})
-    cloned.__non_negative_fields__ = tuple(dict.fromkeys([*(getattr(base_cls, "__non_negative_fields__", ()) or ()), *extra_non_negative]))
-    cloned.__security_tag_fields__ = tuple(dict.fromkeys([*(getattr(base_cls, "__security_tag_fields__", ()) or ()), *extra_security_tags]))
-    if extra_masked_fields:
-        cloned.__masked_fields__.update({k: tuple(v) for k, v in extra_masked_fields.items()})
-    cloned.__indexed_fields__ = tuple(dict.fromkeys([*(getattr(base_cls, "__indexed_fields__", ()) or ()), *extra_indexed_fields]))
-    if set(cloned.__indexed_fields__) & set(cloned.__masked_fields__):
-        raise InvariantError(f"{base_cls.__name__} masked fields cannot be indexed: {sorted(set(cloned.__indexed_fields__) & set(cloned.__masked_fields__))}", code="MASKED_FIELD_INDEX_FORBIDDEN")
-    return cloned
 
 
 def _validate_fsm_liveness(
@@ -141,7 +94,8 @@ class OverlayBuilder:
             raise InvariantError(f"object type {ot_name!r} already exists in spec", code="OVERLAY_TYPE_COLLISION")
         parent_cls = next((self._spec.object_types[b.__name__] for b in cls.__mro__[1:] if b.__name__ in self._spec.object_types), None)
         if parent_cls is not None:
-            if cls.primary_key_name() != parent_cls.primary_key_name():
+            parent_def = self._spec.get_object_type_def(parent_cls.__name__)
+            if cls.primary_key_name() != parent_def.primary_key:
                 raise InvariantError(f"{ot_name} cannot change parent primary key", code="OVERLAY_LSP_VIOLATION")
             missing = set(parent_cls.model_fields) - set(cls.model_fields)
             if missing:
@@ -149,23 +103,27 @@ class OverlayBuilder:
             for fname, pf in parent_cls.model_fields.items():
                 if pf.is_required() and not cls.model_fields[fname].is_required():
                     raise InvariantError(f"{ot_name}.{fname} relaxed required parent field", code="OVERLAY_LSP_VIOLATION")
-            if not set(getattr(parent_cls, "__non_negative_fields__", ()) or ()).issubset(set(getattr(cls, "__non_negative_fields__", ()) or ())):
+            if "__non_negative_fields__" in cls.__dict__ and not set(parent_def.non_negative_fields).issubset(
+                set(cls.__dict__.get("__non_negative_fields__", ()) or ())
+            ):
                 raise InvariantError(f"{ot_name} relaxed non-negative fields", code="OVERLAY_LSP_VIOLATION")
-            if parent_cls.is_append_only() and not cls.is_append_only():
+            if parent_def.append_only and not cls.is_append_only():
                 raise InvariantError(f"{ot_name} cannot relax __append_only__", code="OVERLAY_LSP_VIOLATION")
-            if parent_cls.is_fully_owned() and not cls.is_fully_owned():
+            if parent_def.is_fully_owned and not cls.is_fully_owned():
                 raise InvariantError(f"{ot_name} cannot relax __owned__", code="OVERLAY_LSP_VIOLATION")
-            if not cls.is_fully_owned() and not set(parent_cls.owned_field_defaults()).issubset(set(cls.owned_field_defaults())):
+            if not cls.is_fully_owned() and not set(parent_def.owned_field_defaults()).issubset(set(cls.owned_field_defaults())):
                 raise InvariantError(f"{ot_name} relaxed parent owned fields", code="OVERLAY_LSP_VIOLATION")
-            p_trans, c_trans = getattr(parent_cls, "__transitions__", None) or {}, getattr(cls, "__transitions__", None) or {}
+            p_trans, c_trans = parent_def.transitions, getattr(cls, "__transitions__", None) or {}
             if p_trans and c_trans:
                 for src, dsts in c_trans.items():
                     if src not in p_trans or not set(dsts).issubset(set(p_trans[src])):
                         raise InvariantError(f"{ot_name} widened parent FSM on {src!r}", code="OVERLAY_FSM_WIDENING")
-                inits = getattr(cls, "__initial_statuses__", None) or getattr(parent_cls, "__initial_statuses__", ()) or ()
+                inits = getattr(cls, "__initial_statuses__", None) or parent_def.initial_statuses or ()
                 if inits:
                     _validate_fsm_liveness(ot_name, inits, c_trans, require_terminal=any(not d for d in p_trans.values()))
-            cls.__extends_type__ = parent_cls.__name__
+            cls.__extends_type__ = parent_def.name
+            self._spec.object_type(cls, extends_type=parent_def.name)
+            return cls
         self._spec.object_type(cls)
         return cls
 
@@ -197,7 +155,8 @@ class OverlayBuilder:
         require_x_prefix: bool | None = None,
     ) -> type[ObjectType]:
         ot_name = self._ot_name(base_cls_or_name)
-        cur_cls = self._spec.get_object_type(ot_name)
+        cur_def = self._spec.get_object_type_def(ot_name)
+        cur_cls = cur_def.model_cls
         enforce_x = self.require_x_prefix if require_x_prefix is None else bool(require_x_prefix)
         extra_fields = dict(fields or {})
         for fname in extra_fields:
@@ -205,16 +164,27 @@ class OverlayBuilder:
                 raise InvariantError(f"{ot_name}.{fname} already exists", code="OVERLAY_FIELD_COLLISION")
             if enforce_x and not fname.startswith("x_"):
                 raise InvariantError(f"{ot_name}.{fname!r} must start with 'x_'", code="OVERLAY_FIELD_PREFIX_REQUIRED")
-        extended = _clone_object_type(
-            cur_cls,
-            extra_fields=extra_fields,
-            extra_non_negative=non_negative_fields,
-            extra_security_tags=security_tag_fields,
-            extra_owned_fields=owned_fields,
-            extra_masked_fields=masked_fields,
-            extra_indexed_fields=indexed_fields,
+        if cur_def.is_fully_owned:
+            next_owned: bool | dict[str, Any] = True
+        else:
+            owned_map = cur_def.owned_field_defaults()
+            for fn in owned_fields:
+                raw_def = extra_fields[fn][1] if fn in extra_fields else cur_cls.model_fields[fn].default
+                owned_map[fn] = None if raw_def is ... else raw_def
+            next_owned = owned_map if owned_map else False
+        merged_masked = dict(cur_def.masked_fields)
+        if masked_fields:
+            merged_masked.update({k: tuple(v) for k, v in masked_fields.items()})
+        evolved = cur_def.evolve(
+            owned=next_owned,
+            non_negative_fields=tuple(dict.fromkeys([*cur_def.non_negative_fields, *non_negative_fields])),
+            security_tag_fields=tuple(dict.fromkeys([*cur_def.security_tag_fields, *security_tag_fields])),
+            masked_fields=merged_masked,
+            indexed_fields=tuple(dict.fromkeys([*cur_def.indexed_fields, *indexed_fields])),
         )
-        self._spec.object_types[ot_name] = extended
+        extended = evolved.derive_subclass(extra_fields=extra_fields)
+        final_def = evolved.model_copy(update={"model_cls": extended})
+        self._spec.register_object_type_def(final_def)
         owned_set = set(owned_fields)
         for fname in extra_fields:
             meta = extract_object_property_meta(extended.model_fields[fname])
@@ -226,7 +196,7 @@ class OverlayBuilder:
                         domain=ot_name,
                         range=target_range,
                         cardinality="many-to-many" if multiple else "many-to-one",
-                        owned=fname in owned_set or extended.is_fully_owned(),
+                        owned=fname in owned_set or final_def.is_fully_owned,
                         field=fname,
                     )
                 )
@@ -242,13 +212,11 @@ class OverlayBuilder:
         max_cardinality: int | None = None,
     ) -> "OverlayBuilder":
         ot_name = self._ot_name(obj_cls_or_name)
-        cls = self._spec.get_object_type(ot_name)
         prop = self._spec.get_object_property(f"{ot_name}.{field}", domain=ot_name)
         if cardinality is not None:
             norm = str(cardinality).replace("_", "-")
             if norm not in _CARD_SUPERSETS.get(prop.cardinality, frozenset()):
                 raise InvariantError(f"cannot widen {ot_name}.{field} from {prop.cardinality!r} to {norm!r}", code="OVERLAY_RELATION_WIDENING")
-            self._spec.object_types[ot_name] = _clone_object_type(cls)
             self._spec.add_object_property(prop.model_copy(update={"cardinality": norm}))
         if min_cardinality is not None or max_cardinality is not None:
             prev_min, prev_max = self._relation_bounds.get((ot_name, field), (0, None))
@@ -277,11 +245,11 @@ class OverlayBuilder:
         transitions: Mapping[str, Sequence[str]] | None = None,
     ) -> type[ObjectType]:
         ot_name = self._ot_name(obj_cls_or_name)
-        cur_cls = self._spec.get_object_type(ot_name)
-        base_trans = dict(getattr(cur_cls, "__transitions__", None) or {})
+        cur_def = self._spec.get_object_type_def(ot_name)
+        base_trans = dict(cur_def.transitions)
         if not base_trans:
             raise InvariantError(f"{ot_name} has no FSM transitions", code="OVERLAY_FSM_WIDENING")
-        base_inits = tuple(getattr(cur_cls, "__initial_statuses__", ()) or ())
+        base_inits = tuple(cur_def.initial_statuses or ())
         new_inits = tuple(initial_statuses) if initial_statuses is not None else base_inits
         if initial_statuses is not None and base_inits and (not new_inits or not set(new_inits).issubset(set(base_inits))):
             raise InvariantError(f"{ot_name}: initial_statuses {new_inits!r} widens {base_inits!r}", code="OVERLAY_FSM_WIDENING")
@@ -291,8 +259,9 @@ class OverlayBuilder:
                 raise InvariantError(f"{ot_name}: FSM edge {src!r}->{list(dsts)!r} widens base", code="OVERLAY_FSM_WIDENING")
         if new_inits:
             _validate_fsm_liveness(ot_name, new_inits, new_trans, require_terminal=any(not d for d in base_trans.values()))
-        narrowed = _clone_object_type(cur_cls, initial_statuses=new_inits, transitions=new_trans)
-        self._spec.object_types[ot_name] = narrowed
+        evolved = cur_def.evolve(initial_statuses=new_inits, transitions=new_trans)
+        narrowed = evolved.derive_subclass()
+        self._spec.register_object_type_def(evolved.model_copy(update={"model_cls": narrowed}))
         return narrowed
 
     def invariant(self, name: str, *, code: str, description: str = "") -> Callable[[Callable[..., Any]], Callable[..., Any]]:

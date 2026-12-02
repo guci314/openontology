@@ -25,7 +25,7 @@ from open_ontology.spec import (
     AutoID,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -142,9 +142,23 @@ _FIXED_FLOW_EDGES: tuple[tuple[str, str, str], ...] = (
 
 
 # ---------------------------------------------------------------------------
-# 业务对象（TBox）
+# Spec 与展示词条 / 业务对象（TBox）
 # ---------------------------------------------------------------------------
-class Board(ObjectType):
+spec = OntologySpec(read_only_source=True)
+for _role_name, _role_desc in (
+    ("board_manager", "看板管理员：建板、建卡、维护成员与升级处理"),
+    ("admin", "系统管理员：具备看板全量管理权限"),
+    ("system", "系统角色：供内部调度与运维编排使用"),
+    ("developer", "开发者：认领并交付开发类卡片"),
+    ("reviewer", "评审员：认领并开展评审类卡片"),
+    ("tester", "测试员：认领并执行测试验证卡片"),
+    ("coordinator", "统筹：协调评论同步与阻塞沟通"),
+):
+    spec.role(_role_name, _role_desc)
+
+
+@spec.object_type
+class Board(OntologyObject):
     """看板聚合根：承载租户边界与看板标识。"""
 
     __primary_key__ = "board_key"
@@ -160,7 +174,8 @@ class Board(ObjectType):
     description: str = ""
 
 
-class Member(ObjectType):
+@spec.object_type
+class Member(OntologyObject):
     """看板成员：角色与在办上限（忙闲状态由当前 doing 卡片数实时派生）。"""
 
     __primary_key__ = "member_id"
@@ -174,7 +189,8 @@ class Member(ObjectType):
     completed_cards: int = 0
 
 
-class Card(ObjectType):
+@spec.object_type
+class Card(OntologyObject):
     """任务卡片。"""
 
     __primary_key__ = "card_id"
@@ -200,7 +216,8 @@ class Card(ObjectType):
     max_retries: int = 3
 
 
-class CardComment(ObjectType):
+@spec.object_type
+class CardComment(OntologyObject):
     """卡片评论。"""
 
     __primary_key__ = "comment_id"
@@ -215,22 +232,7 @@ class CardComment(ObjectType):
     created_at: int = 0
 
 
-# ---------------------------------------------------------------------------
-# Spec 与展示词条
-# ---------------------------------------------------------------------------
-spec = OntologySpec(read_only_source=True)
-for _role_name, _role_desc in (
-    ("board_manager", "看板管理员：建板、建卡、维护成员与升级处理"),
-    ("admin", "系统管理员：具备看板全量管理权限"),
-    ("system", "系统角色：供内部调度与运维编排使用"),
-    ("developer", "开发者：认领并交付开发类卡片"),
-    ("reviewer", "评审员：认领并开展评审类卡片"),
-    ("tester", "测试员：认领并执行测试验证卡片"),
-    ("coordinator", "统筹：协调评论同步与阻塞沟通"),
-):
-    spec.role(_role_name, _role_desc)
-for _cls in (Board, Member, Card, CardComment):
-    spec.object_type(_cls)
+
 
 spec.display = {
     "ontologies": {"task_board": "任务看板"},

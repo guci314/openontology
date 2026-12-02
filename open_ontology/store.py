@@ -82,7 +82,12 @@ class ObjectIndexPlan:
     excluded_masked_fields: tuple[str, ...]
 
 
-def validate_index_field_allowed(cls: type[ObjectType], field_name: str) -> str:
+def validate_index_field_allowed(
+    cls: type[ObjectType],
+    field_name: str,
+    *,
+    masked_fields: Mapping[str, Any] | None = None,
+) -> str:
     """Validate that ``field_name`` is a real, non-masked, SQL-safe field on ``cls``."""
     fname = str(field_name).strip()
     if not _SAFE_FIELD_IDENT_RE.fullmatch(fname) or fname not in cls.model_fields:
@@ -90,7 +95,7 @@ def validate_index_field_allowed(cls: type[ObjectType], field_name: str) -> str:
             f"{cls.__name__}.{field_name!r} is not a valid indexable field",
             code="UNKNOWN_INDEXED_FIELD",
         )
-    masked = getattr(cls, "__masked_fields__", {}) or {}
+    masked = masked_fields if masked_fields is not None else (getattr(cls, "__masked_fields__", {}) or {})
     if fname in masked:
         raise InvariantError(
             f"{cls.__name__}.{fname!r} is masked and cannot be indexed "
@@ -103,11 +108,13 @@ def validate_index_field_allowed(cls: type[ObjectType], field_name: str) -> str:
 def safe_pushdown_filters(
     model_cls: type[ObjectType],
     filters: Mapping[str, Any] | None,
+    *,
+    masked_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Extract SQL-pushable equality predicates while enforcing ``masked_fields ⊥ pushdown``."""
     if not isinstance(filters, Mapping) or not filters:
         return None
-    masked = getattr(model_cls, "__masked_fields__", {}) or {}
+    masked = masked_fields if masked_fields is not None else (getattr(model_cls, "__masked_fields__", {}) or {})
     pushdown = {
         k: v
         for k, v in filters.items()
@@ -133,25 +140,26 @@ def plan_spec_indexes(spec: OntologySpec) -> dict[str, ObjectIndexPlan]:
     """
     plans: dict[str, ObjectIndexPlan] = {}
     for ot_name, cls in sorted(spec.object_types.items()):
-        masked = set((getattr(cls, "__masked_fields__", {}) or {}).keys())
-        pk_name = cls.primary_key_name()
+        tdef = spec.get_object_type_def(ot_name)
+        masked = set(tdef.masked_fields.keys())
+        pk_name = tdef.primary_key
         chosen: list[str] = []
 
         # 1. Explicit __indexed_fields__ — fail closed if any overlaps masked_fields
-        for fname in getattr(cls, "__indexed_fields__", ()) or ():
-            safe = validate_index_field_allowed(cls, fname)
+        for fname in tdef.indexed_fields:
+            safe = validate_index_field_allowed(cls, fname, masked_fields=tdef.masked_fields)
             if safe != pk_name and safe not in chosen:
                 chosen.append(safe)
 
         # 2. Automatic high-selectivity non-masked candidates (status, FK, RLS tag fields)
         auto_candidates: list[str] = []
-        status_field = getattr(cls, "__status_field__", None)
+        status_field = tdef.status_field
         if status_field and isinstance(status_field, str):
             auto_candidates.append(status_field)
-        for fname, prop in (getattr(cls, "__object_properties__", None) or {}).items():
+        for fname, prop in tdef.object_properties.items():
             if prop.cardinality in ("many-to-one", "one-to-one"):
                 auto_candidates.append(fname)
-        for fname in getattr(cls, "__security_tag_fields__", ()) or ():
+        for fname in tdef.security_tag_fields:
             auto_candidates.append(str(fname))
 
         excluded_masked: list[str] = []
@@ -171,7 +179,7 @@ def plan_spec_indexes(spec: OntologySpec) -> dict[str, ObjectIndexPlan]:
             if mfield not in excluded_masked:
                 excluded_masked.append(mfield)
 
-        sec_tags = tuple(getattr(cls, "__security_tag_fields__", ()) or ())
+        sec_tags = tuple(tdef.security_tag_fields)
         plans[ot_name] = ObjectIndexPlan(
             object_type=ot_name,
             expression_fields=tuple(chosen),

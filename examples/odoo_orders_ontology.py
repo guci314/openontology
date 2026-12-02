@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from open_ontology.spec import Actor, InvariantError, ObjectProperty, ObjectType, OntologySpec
+from open_ontology.spec import Actor, InvariantError, ObjectProperty, OntologyObject, OntologySpec
 
 try:
     from .business_ontology import (
@@ -30,7 +30,11 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Object types
 # ---------------------------------------------------------------------------
-class Customer(ObjectType):
+spec = OntologySpec()
+
+
+@spec.object_type
+class Customer(OntologyObject):
     """客户主数据（source-backed）。"""
 
     __primary_key__ = "customer_id"
@@ -42,7 +46,8 @@ class Customer(ObjectType):
     region: str  # "north" | "south"
 
 
-class Order(ObjectType):
+@spec.object_type
+class Order(OntologyObject):
     """订单（混合主权：业务字段来自源系统，指派人与运营备注归 Ontology）。"""
 
     __primary_key__ = "order_id"
@@ -59,7 +64,8 @@ class Order(ObjectType):
     ops_note: str | None = None
 
 
-class OrderNote(ObjectType):
+@spec.object_type
+class OrderNote(OntologyObject):
     """运营备注单（完全由 Ontology 自有）。"""
 
     __primary_key__ = "note_id"
@@ -96,9 +102,6 @@ ORDER_NOTES = ObjectProperty(
 # ---------------------------------------------------------------------------
 # Spec registration
 # ---------------------------------------------------------------------------
-spec = OntologySpec()
-for _cls in (Customer, Order, OrderNote):
-    spec.object_type(_cls)
 for _prop in (CUSTOMER_ORDERS, ORDER_NOTES):
     spec.add_object_property(_prop)
 register_work_card_primitives(

@@ -168,12 +168,20 @@ class DifferentialFalsificationReport:
         }
 
 
-def _status_field(cls: type[ObjectType] | None) -> str:
-    return str(getattr(cls, "__status_field__", "status") or "status") if cls is not None else "status"
+def _status_field(cls: type[ObjectType] | None, spec: OntologySpec | None = None) -> str:
+    if cls is None:
+        return "status"
+    if spec is not None and cls.__name__ in spec.object_types:
+        return str(spec.get_object_type_def(cls.__name__).status_field or "status")
+    return str(getattr(cls, "__status_field__", "status") or "status")
 
 
-def _transitions(cls: type[ObjectType] | None) -> Mapping[str, Sequence[str]]:
-    return (getattr(cls, "__transitions__", None) or {}) if cls is not None else {}
+def _transitions(cls: type[ObjectType] | None, spec: OntologySpec | None = None) -> Mapping[str, Sequence[str]]:
+    if cls is None:
+        return {}
+    if spec is not None and cls.__name__ in spec.object_types:
+        return spec.get_object_type_def(cls.__name__).transitions
+    return getattr(cls, "__transitions__", None) or {}
 
 
 def _snapshot_digest(m0_objects: Sequence[dict[str, Any]]) -> str:
@@ -225,7 +233,7 @@ def _m0_state_signature(
     for entry in m0_objects:
         tname = str(entry.get("object_type") or "")
         oid = str(entry.get("object_id") or "")
-        sf = _status_field(spec.object_types.get(tname))
+        sf = _status_field(spec.object_types.get(tname), spec)
         st = str((entry.get("data") or {}).get(sf, ""))
         items.append((tname, oid, st))
     return tuple(sorted(items))
@@ -864,10 +872,10 @@ class DifferentialFalsifier:
             if subj_type is None or subj_type not in spec.object_types:
                 continue
             cls = spec.object_types[subj_type]
-            trans = _transitions(cls)
+            trans = _transitions(cls, spec)
             if not trans or not m0_by_type.get(subj_type):
                 continue
-            sf = _status_field(cls)
+            sf = _status_field(cls, spec)
             pk = cls.primary_key_name()
             oid, odata = next(iter(sorted(m0_by_type[subj_type].items())))
             params = _candidate_param_dicts(act, oid, id_param, odata)[0]
@@ -1095,9 +1103,9 @@ class DifferentialFalsifier:
             if ch.kind != "update":
                 continue
             cls = spec.object_types.get(ch.object_type)
-            if cls is None or not _transitions(cls):
+            if cls is None or not _transitions(cls, spec):
                 continue
-            sf = _status_field(cls)
+            sf = _status_field(cls, spec)
             b = (ch.before or {}).get(sf)
             a = (ch.after or {}).get(sf)
             if b is not None and a is not None and b != a:

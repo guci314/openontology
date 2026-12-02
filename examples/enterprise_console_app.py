@@ -38,7 +38,7 @@ from open_ontology import (
     AutoID,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologyRuntime,
     OntologySpec,
     PermissionDeniedError,
@@ -1923,7 +1923,7 @@ def build_starship_console(
 ) -> ConsoleService:
     """Pure fictional M2 blind-test ontology with WorkItem, RoleInbox, and two Role Agents."""
 
-    class WarpCore(ObjectType):
+    class WarpCore(OntologyObject):
         __primary_key__: ClassVar[str] = "core_id"
         __title__: ClassVar[str] = "label"
         __owned__: ClassVar[bool] = True
@@ -1939,7 +1939,7 @@ def build_starship_console(
         calibration_code: str = "CAL-MK4-991"
         status: str = "active"
 
-    class Starship(ObjectType):
+    class Starship(OntologyObject):
         __primary_key__: ClassVar[str] = "ship_id"
         __title__: ClassVar[str] = "callsign"
         __aggregate_root__: ClassVar[bool] = True
@@ -1962,7 +1962,7 @@ def build_starship_console(
         status: str = "active"
         core: ObjectProperty[WarpCore]
 
-    class FuelDepot(ObjectType):
+    class FuelDepot(OntologyObject):
         __primary_key__: ClassVar[str] = "depot_id"
         __title__: ClassVar[str] = "name"
         __owned__: ClassVar[bool] = True
@@ -1981,7 +1981,7 @@ def build_starship_console(
         reserve_cells: int = 30
         status: str = "online"
 
-    class MissionOrder(ObjectType):
+    class MissionOrder(OntologyObject):
         __interfaces__: ClassVar[tuple[str, ...]] = ("WorkItem",)
         __primary_key__: ClassVar[str] = "order_id"
         __title__: ClassVar[str] = "title"
@@ -2023,7 +2023,7 @@ def build_starship_console(
         external_ref: str = ""
         sector: str = "alpha"
 
-    class TelemetryLog(ObjectType):
+    class TelemetryLog(OntologyObject):
         __primary_key__: ClassVar[str] = "log_id"
         __title__: ClassVar[str] = "summary"
         __owned__: ClassVar[bool] = True

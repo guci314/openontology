@@ -82,16 +82,17 @@ def test_ontology_spec_extends_and_abstract_isolation():
 
     child.object_type(Store)
 
-    assert Store.is_abstract() is False
-    assert Store.is_aggregate_root() is True
-    assert Store.ontology_superclasses() == ["BaseNode"]
-    assert Store.__interfaces__ == ("Named", "Regional")
-    assert Store.__owned__ == {"internal_note": None, "extra_flag": False}
-    assert Store.__masked_fields__ == {
+    store_def = child.get_object_type_def("Store")
+    assert store_def.abstract is False
+    assert store_def.aggregate_root is True
+    assert store_def.superclasses == ("BaseNode",)
+    assert store_def.interfaces == ("Named", "Regional")
+    assert store_def.owned == {"internal_note": None, "extra_flag": False}
+    assert store_def.masked_fields == {
         "secret_tag": ("admin",),
         "region_pin": ("admin", "auditor"),
     }
-    assert Store.__mask_defaults__ == {"secret_tag": "***"}
+    assert store_def.mask_defaults == {"secret_tag": "***"}
 
     # Abstract type cannot be instantiated or looked up as a concrete table
     with pytest.raises(GovernanceViolationError):

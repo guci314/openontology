@@ -22,7 +22,7 @@
 | **External World & Phenomenon / 外部世界与现象** | 独立于系统运转的客观业务现场与异构源系统（**External World**），经设备驱动与只读观测（`observe_fn` / `SnapshotIngestionDriver`）投射为边界上的观测快照（**Phenomenon / Observation**） | 客观世界不等于观测现象；系统只能通过现象刷新内部世界状态，通过受控动作干预外部世界 |
 | **World Model / 世界模型**（符号实现：**Symbolic World Model / 符号世界模型**） | 主体对世界存在结构（Schema）与因果演化律（Dynamics）的内部生成模型，是所有内部状态的**元模型**；在 OpenOntology 中由 `Model`（世界法则） + `Runtime`（确定性转移引擎）承载，并与 `World` 状态实例协作构成完整的 **Symbolic World Model** | 世界模型只负责客观**事实演化判断**（`s_{t+1} = F(s_t, a_t)`），本身不含特定时刻的业务实例数据（联结主义中突触权重是世界模型，神经元瞬时激活向量才是世界状态） |
 | **Model / 领域模型** | 以 `model_id` 标识的可复用世界模型定义包：结构（TBox）+ 因果转移法则（Behavior） | 不因启动执行而变成事实；不是数据库 |
-| **TBox** | 类型侧结构投影：`ObjectType`、字段（含 `AutoID` 与 `DatatypeProperty`）、`InterfaceType`、`ObjectProperty`、声明式约束、类型元数据（含 `aggregate_root`） | 不是知识流转阶段，也不是运行时实例值 |
+| **TBox** | 类型侧结构投影：`ObjectTypeDef`（M2 不可变类型描述符，登记自 M0/M1 实例载体基类 `OntologyObject`）、字段（含 `AutoID` 与 `DatatypeProperty`）、`InterfaceType`、`ObjectProperty`、声明式约束、类型元数据（含 `aggregate_root`） | 不是知识流转阶段，也不是运行时实例值；不在共享 Python 类上做跨 Spec 原地改写 |
 | **`ObjectProperty` / 对象属性** | OWL 跨对象关系原语：以 `ObjectProperty[Target]` / `ObjectProperty[tuple[Target, ...]]` 或 `spec.object_property(...)` 声明 `domain`、`range`、`cardinality` 与连边主权；写入时自动同步 `ontology_links` 三元组并强制引用完整性（`TARGET_NOT_FOUND`） | 替代关系表外键命名与旧版独立连边原语；不是可任意手填的标量文本字段 |
 | **`AutoID` / 系统自动编号** | 主键/动作编号注解：在 TBox 与 Behavior 契约投影 `auto_generated: True`，用于生成只读系统编号表单控件并由动作自动分配序号 | 不是手填外键，也不跳过唯一性与不变量校验 |
 | **Behavior** | 受控因果变化与动力学三分法契约：`FunctionDef`（`@spec.function` 只读计算）、`EditFunctionDef`（`@spec.edit_function` 纯变更内核）、`ActionDef`（`spec.declare_action` 治理外壳，含 RBAC 与冲正角色）、`AutomationDef`、`InvariantDef`、`TransitionInvariantDef` | 不能全部塞进静态结构 TBox，也不是第二套执行引擎；不设 M2 异步审批挂起态 |
@@ -84,11 +84,12 @@ Object     <workspace_id> / <object_type> / <object_id>
 | `instance_id` / `?instance=` | 早期工作空间 / 业务世界身份 / HTTP 查询参数 | 与 `workspace_id` / `?workspace=` 双栈兼容；冲突参数显式 400 |
 | `register_instance` / `get_instance` | 工作空间 / 业务世界登记 / 查找 | 与 `register_workspace` / `get_workspace` 指向同一份底层条目 |
 | `#tab-ontology` / `#tab-instance` | 兼容期 DOM ID | 界面展示为 `Model · 领域模型` / `World · 世界状态`（曾用名 `World · 业务世界`、`Workspace · 工作空间`） |
+| `ObjectType` | M0/M1 实例载体基类 `OntologyObject` 的零成本直指兼容别名（`ObjectType is OntologyObject`，不拆出空子类） | 类型元语义统一归属每个 `OntologySpec` 持有的不可变 M2 `ObjectTypeDef` |
 | `OntologyRuntime` | 绑定单个模型与单个存储的执行引擎 | 不因术语收敛而重写 |
 
 ## 5. 聚合根与可用性
 
-* **聚合根（aggregate root）**：`ObjectType.__aggregate_root__` 显式声明的**类型级元数据**（默认 `False`），用于业务世界导航与入口暴露。严禁按图入度、类型名或主键命名自动猜测；它不改变动作级事务边界。
+* **聚合根（aggregate root）**：`ObjectTypeDef.aggregate_root` 显式承载的**类型级元数据**（默认 `False`，声明入口为 `@spec.object_type(aggregate_root=True)` 或 `OntologyObject.__aggregate_root__`），用于业务世界导航与入口暴露。严禁按图入度、类型名或主键命名自动猜测；它不改变动作级事务边界。
 * **业务世界可用性（`availability`）与根状态（`root_status`）**：
   * `available`：已装配 Runtime，可受控查询（此时 `root_status` 区分 `roots` 有可见根、`empty` 已声明根但当前无可见根、`no_declared_roots` 模型未声明根类型）；
   * `not_loaded`：仅在目录清单登记，尚未打开（`aggregate_roots` 为 `None`，不是空世界）；

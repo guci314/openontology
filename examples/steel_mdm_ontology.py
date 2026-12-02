@@ -13,7 +13,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -67,9 +67,13 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# Object types
+# Spec & Object types
 # ---------------------------------------------------------------------------
-class MaterialSpec(ObjectType):
+spec = OntologySpec()
+
+
+@spec.object_type
+class MaterialSpec(OntologyObject):
     """物理规格型号（采购比价 / 报产口径，完全由 Ontology 拥有）。"""
 
     __primary_key__ = "spec_id"
@@ -82,7 +86,8 @@ class MaterialSpec(ObjectType):
     sulfur_max_pct: float
 
 
-class Manufacturer(ObjectType):
+@spec.object_type
+class Manufacturer(OntologyObject):
     """生产厂家品牌（领料 / 成本核算口径，source-backed）。"""
 
     __primary_key__ = "brand_id"
@@ -93,7 +98,8 @@ class Manufacturer(ObjectType):
     name: str
 
 
-class ContractSKU(ObjectType):
+@spec.object_type
+class ContractSKU(OntologyObject):
     """采购开票散码（源字段来自外部系统，归并字段归 Ontology 自有）。"""
 
     __primary_key__ = "sku_id"
@@ -110,7 +116,8 @@ class ContractSKU(ObjectType):
     mapped_by: str | None = None
 
 
-class MaterialLot(ObjectType):
+@spec.object_type
+class MaterialLot(OntologyObject):
     """进厂原料批次桶：连接散码、物理规格、厂家品牌的高维锚点。"""
 
     __primary_key__ = "lot_id"
@@ -160,12 +167,7 @@ LOT_BILLED_AS = ObjectProperty(
 )
 
 
-# ---------------------------------------------------------------------------
-# Spec
-# ---------------------------------------------------------------------------
-spec = OntologySpec()
-for _cls in (MaterialSpec, Manufacturer, ContractSKU, MaterialLot):
-    spec.object_type(_cls)
+
 for _prop in (SKU_MAPS_TO_SPEC, LOT_HAS_SPEC, LOT_PRODUCED_BY, LOT_BILLED_AS):
     spec.add_object_property(_prop)
 

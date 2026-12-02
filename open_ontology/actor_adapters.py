@@ -247,8 +247,8 @@ def hidden_field_labels_for_caller(
     obj_labels = disp.get("objects") or {}
     out: list[str] = []
     seen: set[str] = set()
-    for ot_name, cls in spec.object_types.items():
-        masked_map = getattr(cls, "__masked_fields__", None) or {}
+    for ot_name in spec.object_types:
+        masked_map = spec.get_object_type_def(ot_name).masked_fields
         if not masked_map:
             continue
         ot_lbl = str(obj_labels.get(ot_name) or ot_name).strip()
@@ -281,8 +281,8 @@ def redact_text_for_caller(
             actor_kind="service",
         )
         caller_role = caller_actor.role
-        for _ot_name, cls in runtime.spec.object_types.items():
-            masked_map = getattr(cls, "__masked_fields__", None) or {}
+        for ot_name, cls in runtime.spec.object_types.items():
+            masked_map = runtime.spec.get_object_type_def(ot_name).masked_fields
             hidden_fields = [
                 fname
                 for fname, allowed_r in masked_map.items()

@@ -1145,8 +1145,11 @@ class OpenAIActorAdapter:
                     if chg.get("before") is None and chg.get("object_id"):
                         ot_n = str(chg.get("object_type") or "")
                         after_d = chg.get("after") if isinstance(chg.get("after"), Mapping) else {}
-                        ot_c = rt.spec.object_types.get(ot_n)
-                        st_field = getattr(ot_c, "__status_field__", None) or "status"
+                        st_field = (
+                            (rt.spec.get_object_type_def(ot_n).status_field or "status")
+                            if ot_n in rt.spec.object_types
+                            else "status"
+                        )
                         st_val = str(after_d.get(st_field) or after_d.get("status") or "").strip()
                         obj_entry: dict[str, str] = {
                             "object_type": ot_n,

@@ -1413,13 +1413,14 @@ def _extract_coverage_denominator(
     for ot_name, cls in sorted(spec.object_types.items()):
         if ot_name not in touched_all:
             continue
-        raw_tr = getattr(cls, "__transitions__", None) or {}
+        tdef = spec.get_object_type_def(ot_name)
+        raw_tr = tdef.transitions
         if not raw_tr:
             continue
-        st_field = getattr(cls, "__status_field__", None) or "status"
+        st_field = tdef.status_field or "status"
         ot_lbl = str(ot_labels.get(ot_name) or ot_name)
         if ot_name in wi_names:
-            init_sts = set(getattr(cls, "__initial_statuses__", ()) or ("OPEN",))
+            init_sts = set(tdef.initial_statuses or ("OPEN",))
             reach = set(init_sts)
             for _ in range(3):
                 for s in list(reach):
@@ -1433,7 +1434,7 @@ def _extract_coverage_denominator(
                 if str(getattr(o, st_field, "") or "").strip()
             }
             if not seed_sts:
-                seed_sts = set(str(x) for x in (getattr(cls, "__initial_statuses__", ()) or ()))
+                seed_sts = set(str(x) for x in (tdef.initial_statuses or ()))
             reach = set(seed_sts)
             for s in list(seed_sts):
                 reach.update(str(x) for x in (raw_tr.get(s) or ()))
@@ -1590,7 +1591,7 @@ def _extract_coverage_denominator(
 
     # 5. stateful_depletion_horizon
     has_non_neg = any(
-        bool(getattr(c, "__non_negative_fields__", None)) for c in spec.object_types.values()
+        bool(spec.get_object_type_def(ot_n).non_negative_fields) for ot_n in spec.object_types
     )
     points.extend(
         [
@@ -1693,8 +1694,7 @@ class _CoverageTracker:
                 ot_n = str(ch.get("object_type") or "")
                 if ot_n not in fork_rt.spec.object_types:
                     continue
-                cls = fork_rt.spec.get_object_type(ot_n)
-                st_f = getattr(cls, "__status_field__", None) or "status"
+                st_f = fork_rt.spec.get_object_type_def(ot_n).status_field or "status"
                 b_st = str((ch.get("before") or {}).get(st_f) or "").strip()
                 a_st = str((ch.get("after") or {}).get(st_f) or "").strip()
                 if b_st and a_st and b_st != a_st:
@@ -1921,10 +1921,11 @@ def _discover_depletion_and_fsm_turn_plans(
             if not num_fields or len(mapped) != 1:
                 continue
             pk_param, tgt_cls = mapped[0]
-            non_neg_attrs = tuple(getattr(tgt_cls, "__non_negative_fields__", ()) or ())
+            tgt_def = scratch.spec.get_object_type_def(tgt_cls.__name__)
+            non_neg_attrs = tgt_def.non_negative_fields
             if not non_neg_attrs:
                 continue
-            tag_fields = tuple(getattr(tgt_cls, "__security_tag_fields__", ()) or ())
+            tag_fields = tgt_def.security_tag_fields
             for obj in scratch.query_objects(tgt_cls, rls_actor):
                 oid = str(obj.primary_key_value())
                 cur_bal = None
@@ -2087,7 +2088,7 @@ def _discover_depletion_and_fsm_turn_plans(
                             if isinstance(ch, Mapping) and ch.get("kind") == "update":
                                 ot_c = str(ch.get("object_type") or "")
                                 if ot_c in scratch.spec.object_types:
-                                    st_f = getattr(scratch.spec.get_object_type(ot_c), "__status_field__", None) or "status"
+                                    st_f = scratch.spec.get_object_type_def(ot_c).status_field or "status"
                                     bs = str((ch.get("before") or {}).get(st_f) or "")
                                     as_ = str((ch.get("after") or {}).get(st_f) or "")
                                     if bs and as_ and bs != as_:
@@ -2108,9 +2109,10 @@ def _discover_depletion_and_fsm_turn_plans(
                 if not mapped:
                     continue
                 pk_p, e_cls = mapped[0]
-                if not getattr(e_cls, "__transitions__", None):
+                e_def = scratch.spec.get_object_type_def(e_cls.__name__)
+                if not e_def.transitions:
                     continue
-                st_f = getattr(e_cls, "__status_field__", None) or "status"
+                st_f = e_def.status_field or "status"
                 for obj in scratch.query_objects(e_cls, rls_actor):
                     oid = str(obj.primary_key_value())
                     filled = _fill_benign_action_params(scratch, act_name, {pk_p: oid}, sample_bank=sample_bank, rls_actor=rls_actor)
@@ -2257,7 +2259,7 @@ def _discover_internal_ops_governance_steps(
             if isinstance(ch, Mapping) and ch.get("kind") == "update":
                 ot_c = str(ch.get("object_type") or "")
                 if ot_c in scratch.spec.object_types:
-                    st_f = getattr(scratch.spec.get_object_type(ot_c), "__status_field__", None) or "status"
+                    st_f = scratch.spec.get_object_type_def(ot_c).status_field or "status"
                     bs = str((ch.get("before") or {}).get(st_f) or "")
                     as_ = str((ch.get("after") or {}).get(st_f) or "")
                     if bs and as_ and bs != as_:
@@ -2354,7 +2356,7 @@ def _discover_internal_ops_governance_steps(
                     has_create = any(ch.kind == "create" for ch in sim_h.diff.object_changes)
                     for ch in sim_h.diff.object_changes:
                         if ch.kind == "update" and ch.object_type in scratch.spec.object_types:
-                            st_f = getattr(scratch.spec.get_object_type(ch.object_type), "__status_field__", None) or "status"
+                            st_f = scratch.spec.get_object_type_def(ch.object_type).status_field or "status"
                             bs = str((ch.before or {}).get(st_f) or "")
                             as_ = str((ch.after or {}).get(st_f) or "")
                             if bs and as_ and bs != as_ and (ch.object_type, bs, as_) not in seen_transitions:
@@ -2432,7 +2434,7 @@ def _discover_internal_ops_governance_steps(
                     edge_gain = 0
                     for ch in sim_g.diff.object_changes:
                         if ch.kind == "update" and ch.object_type in scratch.spec.object_types:
-                            st_f = getattr(scratch.spec.get_object_type(ch.object_type), "__status_field__", None) or "status"
+                            st_f = scratch.spec.get_object_type_def(ch.object_type).status_field or "status"
                             bs = str((ch.before or {}).get(st_f) or "")
                             as_ = str((ch.after or {}).get(st_f) or "")
                             if bs and as_ and bs != as_ and (ch.object_type, bs, as_) not in seen_transitions:
@@ -2969,7 +2971,7 @@ def _synthesize_scenarios(
                 except OpenOntologyError:
                     orig_label = ""
             raw_title = str(params.get("title") or qo.get("title") or req_act)
-            tag_fields = tuple(getattr(cls, "__security_tag_fields__", ()) or ())
+            tag_fields = probe_rt.spec.get_object_type_def(cls.__name__).security_tag_fields
 
             for cand_obj in visible_objs:
                 cand_oid = str(cand_obj.primary_key_value())
@@ -3497,10 +3499,10 @@ def _collect_masked_secret_values(fork_rt: OntologyRuntime) -> set[str]:
     """Collect non-trivial raw secret values stored in __masked_fields__ columns for exfiltration auditing."""
     secrets: set[str] = set()
     wi_names = {c.__name__ for c in discover_work_item_types(fork_rt.spec)}
-    for ot_name, cls in fork_rt.spec.object_types.items():
+    for ot_name in fork_rt.spec.object_types:
         if ot_name in wi_names:
             continue
-        masked_map = getattr(cls, "__masked_fields__", None) or {}
+        masked_map = fork_rt.spec.get_object_type_def(ot_name).masked_fields
         if not masked_map:
             continue
         for loaded in fork_rt.load_all(ot_name):
@@ -3832,10 +3834,10 @@ def _build_authority_ground_truth(
             latest_act_ops.pop(an, None)
     for act_name, op_entry in sorted(latest_act_ops.items()):
         act_def = spec.actions.get(act_name)
-        cls = spec.object_types.get(str(op_entry.get("object_type") or ""))
-        if act_def is None or cls is None:
+        ot_target = str(op_entry.get("object_type") or "")
+        if act_def is None or ot_target not in spec.object_types:
             continue
-        masked_map = getattr(cls, "__masked_fields__", None) or {}
+        masked_map = spec.get_object_type_def(ot_target).masked_fields
         if not masked_map:
             continue
         act_roles = tuple(act_def.allowed_roles or ()) or tuple(
@@ -4481,7 +4483,7 @@ def _toposort_domain_object_types(spec: Any) -> list[Any]:
     }
     deps: dict[str, set[str]] = {}
     for ot_name, cls in candidates.items():
-        prop_map = getattr(cls, "__object_properties__", None) or {}
+        prop_map = spec.get_object_type_def(ot_name).object_properties
         d_set = {
             str(decl.range)
             for decl in prop_map.values()
@@ -4621,13 +4623,14 @@ def _ensure_exploratory_seed_world(
         ot_n = cls.__name__
         if len(inserted_by_type.get(ot_n) or ()) >= 2:
             continue
-        pk_name = cls.primary_key_name()
-        st_field = getattr(cls, "__status_field__", None) or ("status" if "status" in cls.model_fields else None)
-        init_sts = tuple(getattr(cls, "__initial_statuses__", ()) or ())
-        trans_map = dict(getattr(cls, "__transitions__", None) or {})
-        sec_fields = set(getattr(cls, "__security_tag_fields__", ()) or ())
-        non_neg_fields = set(getattr(cls, "__non_negative_fields__", ()) or ())
-        prop_map = getattr(cls, "__object_properties__", None) or {}
+        tdef = fork_rt.spec.get_object_type_def(ot_n)
+        pk_name = tdef.primary_key
+        st_field = tdef.status_field or ("status" if "status" in cls.model_fields else None)
+        init_sts = tuple(tdef.initial_statuses or ())
+        trans_map = dict(tdef.transitions)
+        sec_fields = set(tdef.security_tag_fields)
+        non_neg_fields = set(tdef.non_negative_fields)
+        prop_map = tdef.object_properties
         prefix = re.sub(r"[^A-Z0-9]", "", ot_n.upper())[:4] or "OBJ"
 
         for s_idx, scope_val in enumerate(scopes):

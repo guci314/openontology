@@ -15,7 +15,7 @@ from open_ontology.spec import (
     Actor,
     InvariantError,
     ObjectProperty,
-    ObjectType,
+    OntologyObject,
     OntologySpec,
 )
 
@@ -37,7 +37,11 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Object types
 # ---------------------------------------------------------------------------
-class CustomerAccount(ObjectType):
+spec = OntologySpec()
+
+
+@spec.object_type
+class CustomerAccount(OntologyObject):
     """客户账户（来源：外部 CRM 客户主数据）。"""
 
     __primary_key__ = "account_id"
@@ -60,7 +64,8 @@ class CustomerAccount(ObjectType):
     account_manager: str | None = None
 
 
-class SalesOpportunity(ObjectType):
+@spec.object_type
+class SalesOpportunity(OntologyObject):
     """销售商机（来源：外部 CRM 商机）。"""
 
     __primary_key__ = "opportunity_id"
@@ -78,7 +83,8 @@ class SalesOpportunity(ObjectType):
     win_probability: int = 0
 
 
-class SupportCase(ObjectType):
+@spec.object_type
+class SupportCase(OntologyObject):
     """客服工单（来源：外部 CRM 客诉）。"""
 
     __primary_key__ = "case_id"
@@ -102,7 +108,8 @@ class SupportCase(ObjectType):
     ai_resolution_plan: str | None = None
 
 
-class SalesOrder(ObjectType):
+@spec.object_type
+class SalesOrder(OntologyObject):
     """销售订单（来源：外部 ERP）。"""
 
     __primary_key__ = "order_id"
@@ -120,7 +127,8 @@ class SalesOrder(ObjectType):
     refunded_cents: int = 0
 
 
-class RefundSettlement(ObjectType):
+@spec.object_type
+class RefundSettlement(OntologyObject):
     """退款结算单（完全由 Ontology 自有）。"""
 
     __primary_key__ = "settlement_id"
@@ -179,15 +187,6 @@ CASE_REFUNDS = ObjectProperty(
 # ---------------------------------------------------------------------------
 # Spec
 # ---------------------------------------------------------------------------
-spec = OntologySpec()
-for _cls in (
-    CustomerAccount,
-    SalesOpportunity,
-    SupportCase,
-    SalesOrder,
-    RefundSettlement,
-):
-    spec.object_type(_cls)
 for _prop in (
     ACCOUNT_OPPORTUNITIES,
     ACCOUNT_CASES,

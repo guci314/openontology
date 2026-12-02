@@ -29,7 +29,7 @@
 flowchart TB
     subgraph MODEL["1. Model / 领域模型（M1 世界法则与结构定义）"]
         direction LR
-        TBOX["TBox 结构定义｜ObjectType / InterfaceType / ObjectProperty · AutoID / 主键 / __aggregate_root__ / 脱敏与安全标签"]
+        TBOX["TBox 结构定义｜ObjectTypeDef / OntologyObject / InterfaceType / ObjectProperty · AutoID / 主键 / aggregate_root / 脱敏与安全标签"]
         BEHAVIOR["Behavior 受控行为｜ActionDef / FunctionDef / AutomationDef · RBAC 授权 / InvariantError 不变量"]
         DISPLAY["spec.display｜领域自治中文词条"]
     end
@@ -67,7 +67,7 @@ flowchart TB
 
 ```text
 Model <model_id>（M1 可复用领域定义 / 世界法则）
-├─ TBox：ObjectType、DatatypeProperty/AutoID、InterfaceType、ObjectProperty、声明式约束与类型元数据
+├─ TBox：ObjectTypeDef（M2 类型描述符，登记自 OntologyObject 实例载体）、DatatypeProperty/AutoID、InterfaceType、ObjectProperty、声明式约束与类型元数据
 └─ Behavior：ActionDef、FunctionDef、AutomationDef、角色授权与操作契约
 
 World <world_id / workspace_id>（M0 隔离业务世界）
@@ -84,27 +84,27 @@ World <world_id / workspace_id>（M0 隔离业务世界）
 * 当前 `OntologyRuntime(spec, db_path)` 绑定单个模型与单个存储。同一模型复用于多个业务世界（工作空间）是核心能力；单个引擎同时装载多个不同模型不属于现阶段承诺。
 * 模型随 Python 代码模块发布即可；现阶段不建设独立模型发布服务、不引入外部 RDF/OWL 存储，也不因逻辑分层拆分底层业务表。
 
-#### 1.1.1 Ontology 核心原语规范（ObjectType · ObjectProperty · AutoID · InterfaceType · FunctionDef · EditFunctionDef · ActionDef · AutomationDef）
+#### 1.1.1 Ontology 核心原语规范（OntologyObject / ObjectTypeDef · ObjectProperty · AutoID · InterfaceType · FunctionDef · EditFunctionDef · ActionDef · AutomationDef）
 
 在 OpenOntology（`open_ontology/spec.py`、`sandbox.py`、`query.py`）中，一个领域本体模型由以下 M2 核心原语共同构成：
 
 | 层次分类 | 核心原语 | 声明入口 / 载体 | 核心职责与 M2 治理约束 |
 |---|---|---|---|
-| **模型容器** | **`OntologySpec`** | `spec = OntologySpec(extends=(...))` | 模型定义注册表（目标别名 `model_id`），支持通过 `extends` 导入继承抽象父本体的 `abstract_types`、接口、角色、不变量、跃迁不变量及 `spec.display` 展示词条。 |
-| **TBox 结构** | **`ObjectType`** | 继承 `ObjectType` 并用 `@spec.object_type` 登记 | Pydantic 强类型领域实体基类（`extra="forbid"`），声明业务字段（含 `AutoID` 系统生成主键）与类型级元数据（含 `__abstract__` 抽象基类标记与 `__append_only__` 不可变追加门禁）；具体类型实例化后作为带版本号的节点存入工作空间 ABox。 |
-| **TBox 结构** | **`InterfaceType`** | `spec.interface(name, required_fields=...)` | 跨对象类型的多态接口契约；实现该接口的 `ObjectType` 必须在 `__interfaces__` 中显式声明，并在注册时强校验 `required_fields` 齐全。 |
+| **模型容器** | **`OntologySpec`** | `spec = OntologySpec(extends=(...))` | 模型定义注册表（目标别名 `model_id`），持有按类型隔离的不可变 `object_type_defs` / `abstract_type_defs`，支持通过 `extends` 导入继承抽象父本体的原型、接口、角色、不变量、跃迁不变量及 `spec.display` 展示词条。 |
+| **TBox 结构** | **`OntologyObject` & `ObjectTypeDef`** | 业务域继承 M1 原型（独立/元模型直接继承 `OntologyObject`），并用 `@spec.object_type(...)` 登记 | `OntologyObject`（历史兼容直指别名 `ObjectType`）是 Pydantic 强类型 M0/M1 实例载体基类（`extra="forbid"`）；`@spec.object_type(...)` 将类字段（含 `AutoID` 系统生成主键）与类型级元数据冻结为归属当前 `OntologySpec` 的不可变 M2 描述符 `ObjectTypeDef`（含 `abstract` 抽象标记与 `append_only` 不可变追加门禁），严禁原地改写共享 Python 类 `__dict__`；具体类型实例化后作为带版本号的节点存入工作空间 ABox。 |
+| **TBox 结构** | **`InterfaceType`** | `spec.interface(name, required_fields=...)` | 跨对象类型的多态接口契约；实现该接口的 `OntologyObject`（及其登记后的 `ObjectTypeDef`）必须在 `__interfaces__` / `interfaces` 中显式声明，并在注册时强校验 `required_fields` 齐全。 |
 | **TBox 结构** | **`ObjectProperty`** | 字段注解 `ObjectProperty[Target]` / `ObjectProperty[tuple[Target, ...]]` 或 `spec.object_property(...)` | OWL 对象属性：声明有向强类型关系 `domain` → `range`、基数 `cardinality`（`one-to-one` / `one-to-many` / `many-to-one` / `many-to-many`）及 `owned` 连边主权标记；动作提交时自动同步关系三元组并强制引用完整性（`TARGET_NOT_FOUND`）。 |
 | **Behavior 行为** | **`FunctionDef`** | `@spec.function(name, params=...)` | 严格只读计算（`read_only=True`）：接收强类型 Pydantic `params`，在注入列级脱敏的沙箱内执行查询/聚合，任何暂存写变更一律丢弃。 |
 | **Behavior 行为** | **`EditFunctionDef`** | `@spec.edit_function(name, params=..., touched_object_types=...)` | **纯图灵完备变更内核**：只承载纯状态变更逻辑，在 `EditBatch` 沙箱内读写多个对象并校验业务规则抛 `InvariantError`；严禁耦合 RBAC、审批流或外部设备策略，可被多个治理外壳复用。 |
 | **Behavior 行为** | **`ActionDef`** | `spec.declare_action(..., edit_function=...)` | **唯一合法的写治理外壳与入口**：绑定原生 Python `EditFunctionDef`，统一承载同步 RBAC 授权（`allowed_roles` / `revert_roles`）、`affects_source` 主权声明与可见性（协同审批由 M1 领域实体如 `WorkCard` 显式建模）。 |
 | **Behavior 行为** | **`InvariantDef` / `TransitionInvariantDef`** | `@spec.invariant` / `@spec.transition_invariant` | 声明式公理门禁：前者校验后置快照终态，后者校验单次 `ObjectDiff` 状态跃迁合法性与守恒律；在模拟与同步提交时统一强制。 |
-| **Behavior 行为** | **`AutomationDef`** | `@spec.automation(name, watch_object_type=..., condition=...)` | 提交后事件驱动条件反射：监听目标 `ObjectType` 变更，满足 `condition(obj)` 时由 `AutomationReflexAspect` 按对象版本号去重触发 `handler(runtime, obj, actor)`。 |
+| **Behavior 行为** | **`AutomationDef`** | `@spec.automation(name, watch_object_type=..., condition=...)` | 提交后事件驱动条件反射：监听目标对象类型（`ObjectTypeDef`）变更，满足 `condition(obj)` 时由 `AutomationReflexAspect` 按对象版本号去重触发 `handler(runtime, obj, actor)`。 |
 | **安全与沙箱** | **`Actor`** | `Actor(actor_id, role, clearance_tags)` | 显式零信任调用方身份：`role` 参与 RBAC 与列级脱敏判断，`clearance_tags`（或通配符 `"*"`）驱动 RLS 行级可见性过滤。 |
 | **集合代数** | **`ObjectSet`** | `query.py`（`ObjectSet` / `AggregationResult`） | 按主键去重、保持源顺序的只读对象集合容器，支撑集合检索、链式遍历与聚合计算。 |
 | **内存沙箱** | **`EditBatch` / `ObjectDiff`** | `sandbox.py`（`EditBatch` / `ObjectDiff`） | 动作与函数执行的内存叠加沙箱（支持 read-your-own-writes 与读版本追踪 `read_versions`）；执行后编译生成精确可逆的 `ObjectDiff`（`ObjectChange` + `LinkChange`），支撑预演、原子提交与时光机冲正。 |
 
 **各核心原语的关键契约约束**：
-1. **`ObjectType` 的类级元数据**：`__primary_key__`（主键字段，默认 `"id"`）、`__title__`（标题字段）、`__abstract__`（仅看当前类自身 `__dict__` 的抽象基类标记，不沿 MRO 自动传递）、`__append_only__`（只追加不可变事实标记，禁止 `Action` 对存量行执行改/删）、`__aggregate_root__`（显式聚合根标记，默认 `False`）、`__owned__`（字段主权标记：`bool | dict[str, Any]`）、`__interfaces__`（实现的接口名元组）、`__security_tag_fields__`（自动派生 `field:value` 行级安全标签的字段元组）与 `__masked_fields__` / `__mask_defaults__`（列级脱敏白名单 `{字段名: (明文角色, ...)}` 与自定义掩码值）；其中 `__interfaces__`、`__masked_fields__`、`__mask_defaults__` 与 `__owned__` 沿继承链自动合并。
+1. **`OntologyObject` 声明与 `ObjectTypeDef` 冻结元数据**：支持在 `@spec.object_type(...)` 参数或 `OntologyObject` 类属性声明 `primary_key` / `__primary_key__`（默认 `"id"`）、`title` / `__title__`、`abstract` / `__abstract__`（仅看当前类显式声明，不沿 MRO 自动传递）、`append_only` / `__append_only__`（只追加不可变事实标记）、`aggregate_root` / `__aggregate_root__`（显式聚合根标记，默认 `False`）、`owned` / `__owned__`（字段主权标记：`bool | dict[str, Any]`）、`interfaces` / `__interfaces__`（实现的接口名元组）、`security_tag_fields` / `__security_tag_fields__`（自动派生 `field:value` 与缺失 `__unassigned__` 行级安全标签的字段元组）与 `masked_fields` / `__masked_fields__` / `mask_defaults` / `__mask_defaults__`（列级脱敏白名单 `{字段名: (明文角色, ...)}` 与自定义掩码值）；所有元语义与关系边界按每个 `OntologySpec` 编译为不可变 `ObjectTypeDef`（`ObjectTypeDef.evolve` / `derive_subclass`），其中 `__interfaces__`、`__masked_fields__`、`__mask_defaults__`、`__owned__` 与 `__meta_extension_attrs__` 沿继承链合成，不反向篡改共享 Python 类。
 2. **Code-First 动力学三分法与单调覆层（`FunctionDef` / `EditFunctionDef` / `ActionDef` + `OverlayBuilder`）**：所有只读查询与计算封装在 `FunctionDef`（读出口脱敏开启、物理表零变更）；纯变更算法以原生 Python 编写并下沉至 `EditFunctionDef`；所有外部可调用写入封装在 `ActionDef`（读出口脱敏关闭、进入 `EditBatch` 与 `InvariantError` 校验并编译 `ObjectDiff`，禁止跳过 `ActionDef` 直接执行裸 CRUD）。标准领域模型以 Python `OntologySpec` 为唯一源码，经极薄只读 `open_ontology/blueprint.py`（`export_spec_blueprint`）导出只读 JSON 蓝图供前端与 AI 阅读，并经 `open_ontology/overlay.py`（`OverlayBuilder`）提供只增不破的原生 Python 扩展（冻结基座、`x_` 字段前缀防撞名、LSP/基数/FSM 收窄与前置守卫追加，走 Git PR + CI 治理）。
 3. **同步提交与自动化闭环**：`ActionDef` 为纯同步确定性状态转移（不存在任何 M2 异步挂起态，协同审批或异常升级由 M1 实体状态机显式承载）；每次 `COMMITTED` 落库后，内核自动委托 `evaluate_automations` 评估匹配的 `AutomationDef`。
 
@@ -113,7 +113,7 @@ flowchart LR
     subgraph SPEC["OntologySpec（M1 领域模型注册表）"]
         direction TB
         subgraph TBOX_BOX["TBox 结构原语"]
-            OT["ObjectType｜Pydantic 实体 · 主键 · 聚合根 · 安全标签 · 脱敏 · __owned__"]
+            OT["ObjectTypeDef / OntologyObject｜M2 不可变描述符与 Pydantic 实例载体 · 主键 · 聚合根 · 安全标签 · 脱敏 · __owned__"]
             IT["InterfaceType｜required_fields 多态接口契约"]
             LT["ObjectProperty｜OWL 对象属性 · domain/range · cardinality · owned 主权"]
             OT -.->|"__interfaces__ 强校验"| IT
@@ -153,7 +153,7 @@ flowchart LR
 * 不同业务世界允许存在相同的 `object_id`；跨世界按对象寻址出现多命中歧义时，必须显式返回候选并拒绝盲取第一个命中。
 * 代码中的文件系统路径参数（如 `workdir` 或历史命名的 `workspace_root`）仅表示本地代码工作目录，不等于业务世界身份 `workspace_id`（`world_id`）。
 
-`ObjectType.__aggregate_root__` 是默认 `False` 的显式**类型级元数据**，由各 M1 模型作者按领域语义显式声明：
+`ObjectTypeDef.aggregate_root`（声明自 `@spec.object_type(aggregate_root=True)` 或 `OntologyObject.__aggregate_root__`）是默认 `False` 的显式**类型级元数据**，由各 M1 模型作者按领域语义显式声明：
 * 严禁按图入度、类型名称、主键命名或是否存在连边自动猜测聚合根；
 * 该标记用于世界导航与入口暴露，不因此自动改变或扩张动作级事务边界。
 
@@ -216,7 +216,7 @@ sequenceDiagram
 │   __init__.py (142行)  纯运行时符号导出（零 __getattr__ 延迟后门）    │
 │   spec.py              M2 元模型原语（Object/Property/Action/Invariant）│
 │   sandbox.py           EditBatch 内存叠加沙箱与可逆 ObjectDiff         │
-│   runtime.py (1,328行) 系统调用主干：write_gate / OCC / fork / 切面委托│
+│   runtime.py (1,175行) 系统调用主干：write_gate / OCC / fork / 切面委托│
 │   query.py             ObjectSet 集合代数与聚合                        │
 │   schema.sql           5 张纯业务治理表 + 1 张写门禁表（:memory:同构） │
 ├──────────────────────────────────────────────────────────────────────┤
@@ -286,7 +286,7 @@ sequenceDiagram
 * **外部 AI-FDE 与只读裁判沙盒**：设计期由工程师或外部独立编码代理（如 `agy` CLI 依据 `skills/openontology-fde/SKILL.md`）以原生 Python 编写领域适配器与 `OverlayBuilder` 扩展，绝不修改只读目标契约与样本源库；随后由零 LLM 的确定性命令行裁判 **`python -m open_ontology.design check | verify`** 在临时沙箱副本上执行静态对齐校验与 `DifferentialFalsifier`（直连 `OntologySpec` + `:memory:` 4 步黑盒 BFS）波普尔差分证伪（仅当 `verdict == "CORROBORATED"` 且退出码为 `0` 时方允许签发进入 Runtime）。
 
 **微内核行数预算与依赖方向约束**：
-* **微内核行数预算**：`open_ontology/runtime.py` 不得超过 **1,335 行**（抽出 `store.py` `OntologyStore` SPI 后现行 **1,172 行**，`test_runtime_line_budget` 与 Gate 8 硬门禁）。超出预算时必须审视逻辑是否属于 `store.py`、`aspects.py`、驱动层、可插拔生产运行壳或外围扩展层，严禁放宽预算阈值。
+* **微内核行数预算**：`open_ontology/runtime.py` 不得超过 **1,335 行**（抽出 `store.py` `OntologyStore` SPI 后现行 **1,175 行**，`test_runtime_line_budget` 与 Gate 8 硬门禁）。超出预算时必须审视逻辑是否属于 `store.py`、`aspects.py`、驱动层、可插拔生产运行壳或外围扩展层，严禁放宽预算阈值。
 * **单向依赖铁律**：切面（`aspects.py`）与设备驱动只能通过微内核既定入口（`spec` / `_write_gate()` / `_apply_diff()` / `get_action_run()` / `load_snapshot` / `submit_action`）工作，严禁反向 `import` `runtime.py`（`test_aspects_module_is_self_contained`），也不得绕过治理管线直改底层表。具体行业 `ObjectType` 子类（元数据治理本体除外）严禁进入内核导出表。
 
 ### 2.3 可插拔生产运行壳层契约（MCP · SQL Semantic Shell · Autonomy · Saga · PostgreSQL · MDM Sidecar）
@@ -304,8 +304,8 @@ sequenceDiagram
 ## 3. 认知降维与虚拟现实沙盘推演的四大支柱 (Core Pillars)
 
 ### 3.1 语义层（Semantic Layer）：结构化长期记忆与字段主权
-* **OWL 三位一体 TBox 原语（`ObjectType`、`DatatypeProperty / AutoID`、`ObjectProperty` & `InterfaceType`）**：
-  * **`ObjectType`**：基于 Pydantic 声明主键（`__primary_key__`）、标题（`__title__`）、聚合根（`__aggregate_root__`）、安全标签（`__security_tag_fields__`）与列脱敏白名单（`__masked_fields__`）；实例属性值属于工作空间 ABox。
+* **OWL 三位一体 TBox 原语（`ObjectTypeDef` / `OntologyObject`、`DatatypeProperty / AutoID`、`ObjectProperty` & `InterfaceType`）**：
+  * **`OntologyObject` & `ObjectTypeDef`**：`OntologyObject`（兼容别名 `ObjectType`）作为强类型 Pydantic 实例载体基类；`@spec.object_type(...)` 将主键（`primary_key`）、标题（`title`）、聚合根（`aggregate_root`）、安全标签（`security_tag_fields`）与列脱敏白名单（`masked_fields`）冻结为 `OntologySpec` 作用域内不可变的 M2 `ObjectTypeDef`，实例属性值属于工作空间 ABox。
   * **`DatatypeProperty` 与 `AutoID`**：标量值属性与系统自动生成主键注解；`AutoID` 在模型投影（`describe_tbox` / `describe_behavior`）中导出 `auto_generated: True`，驱动界面生成只读系统编号控件，避免人工手填主键。
   * **`ObjectProperty`**：统一替代关系数据库外键命名（严禁使用跨对象 `_id` / `_key` 外键字段）与早期独立连边类型声明，通过 `ObjectProperty[Target]`、`ObjectProperty[Target] | None`、`ObjectProperty[tuple[Target, ...]]` 或独立 `spec.object_property(...)` 显式声明 `domain` → `range` 与基数；动作提交时，`EditBatch` / `OntologyRuntime` 自动同步 `ontology_links` 中的 `(source_id, property_name, target_id)` 三元组并在 `simulate_action` 与 `submit_action` 两路径强制执行参照完整性校验（目标缺失即抛 `InvariantError(code="TARGET_NOT_FOUND")`），同时在 Schema 投影中导出 `property_kind: "object"`、`range` 与 `multiple`，直接推导出界面单选/多选下拉列表。
 * **属性主权边界（Ownership & Authority Boundary）**：
@@ -376,7 +376,7 @@ sequenceDiagram
 6. **Gate 6（零例外 Runtime 对 Design-Time、可插拔运行壳与扩展层完全不可知）**：**0 例外** 校验全部核心 Runtime 模块（`spec.py`、`sandbox.py`、`store.py`、`runtime.py`、`aspects.py`、`settlement.py`、`drivers.py`、`ingestion.py`、`query.py`、`osdk.py`）与 `open_ontology/__init__.py`（严禁 `__getattr__`），断言其静态依赖闭包与干净子进程 `import open_ontology` 实测的 `sys.modules` **严格收口于 11 模块 Pure Runtime 白名单**，确保 `design`、`induction`、`overlay`、`blueprint`、`mcp_server`、`autonomy`、`reconciliation`、`postgres_backend`、`mdm_plugin`、`psycopg`、`workshop`、`workshop_ui`、`console_server`、`meta_admin`、`workspaces`、`model_views`、`http_server`、`webhooks`、`mcts`、`mpc` 与 `subprocess` 完全未加载（`test_gate6_runtime_oblivious_to_design_time`）。
 7. **Gate 7（标准领域模块常识细腰隔离与零横向互耦门禁）**：自动发现全部标准领域模型模块，强制不同行业标准本体只能依赖共性核心常识原语，严禁各标准域之间产生任何静态或动态交叉导入，并通过负向自测验证跨领域泄漏可被静态拦截（`test_gate7_standard_domain_modules_zero_cross_imports`）。
 8. **Gate 8（Code-First 动力学三分法与已退役元语言封杀铁笼）**：全仓静态 AST 扫描禁止混用旧版单一动作装饰器入口及已退役声明式规则入口，强制所有动作均通过原生 Python `EditFunctionDef`（`@spec.edit_function`）+ `ActionDef`（`spec.declare_action`）正交隔离；永久封杀已退役 DOAL/Z3/M2.5 模块与符号回流内核，并锁死 `open_ontology/blueprint.py <= 550` 行纯只读投影、`open_ontology/overlay.py <= 350` 行单调扩展与 `open_ontology/runtime.py <= 1,335` 行体积上限（`test_gate8_anti_xtuml_and_spec_action_retired`）。
-9. **配套微内核预算与展示/文档门禁**：`open_ontology/runtime.py <= 1,335` 行（现 `1,172` 行，全部存储访问经 `store.py` `OntologyStore` SPI 委托）；`aspects.py` 零反向导入 `runtime.py`；`ui_display.json` 零业务词膨胀、`workshop`/`workshop_ui` 零领域字段泄漏；`tests/test_docs_consistency.py` 锁定 Archify 架构图与活文档零退役符号漂移。
+9. **配套微内核预算与展示/文档门禁**：`open_ontology/runtime.py <= 1,335` 行（现 `1,175` 行，全部存储访问经 `store.py` `OntologyStore` SPI 委托）；`aspects.py` 零反向导入 `runtime.py`；`ui_display.json` 零业务词膨胀、`workshop`/`workshop_ui` 零领域字段泄漏；`tests/test_docs_consistency.py` 锁定 Archify 架构图与活文档零退役符号漂移。
 
 ---
 

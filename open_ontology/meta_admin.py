@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, create_model
 
 from .http_server import _fetch_device_rows
 from .runtime import OntologyRuntime
-from .spec import Actor, InvariantError, ObjectType, OntologySpec
+from .spec import Actor, InvariantError, ObjectType, OntologyObject, OntologySpec
 
 if TYPE_CHECKING:
     from .workshop import CommandCenterRegistry
@@ -50,7 +50,7 @@ _FIELD_TYPE_MAP: dict[str, type[Any]] = {
 # ---------------------------------------------------------------------------
 # M2 元对象（与指挥台四大视角对应）
 # ---------------------------------------------------------------------------
-class PlatformModel(ObjectType):
+class PlatformModel(OntologyObject):
     id: str
     name: str
     object_types_json: str = "[]"
@@ -59,7 +59,7 @@ class PlatformModel(ObjectType):
     dynamic: bool = False
 
 
-class PlatformRuntime(ObjectType):
+class PlatformRuntime(OntologyObject):
     id: str
     label: str
     storage_kind: str = "memory"
@@ -67,7 +67,7 @@ class PlatformRuntime(ObjectType):
     description: str = ""
 
 
-class PlatformWorld(ObjectType):
+class PlatformWorld(OntologyObject):
     id: str
     model_id: str
     runtime_id: str = "rt-default-memory"
@@ -76,7 +76,7 @@ class PlatformWorld(ObjectType):
     source_world_id: str = ""
 
 
-class PlatformDevice(ObjectType):
+class PlatformDevice(OntologyObject):
     id: str
     kind: str = "symbolic"  # "symbolic" | "agent_card"
     name: str
@@ -85,7 +85,7 @@ class PlatformDevice(ObjectType):
     status: str = "CONNECTED"
 
 
-class PlatformSyncRecord(ObjectType):
+class PlatformSyncRecord(OntologyObject):
     id: str
     device_id: str
     world_id: str
@@ -95,7 +95,7 @@ class PlatformSyncRecord(ObjectType):
     row_count: int = 0
 
 
-class PlatformAdapter(ObjectType):
+class PlatformAdapter(OntologyObject):
     id: str
     device_id: str
     world_id: str
@@ -258,7 +258,7 @@ def build_declarative_spec(
             default_val: Any = 0 if py_type in (int, float) else (False if py_type is bool else "")
             field_defs[str(fname)] = (py_type, default_val)
 
-        cls = create_model(cls_name, __base__=ObjectType, **field_defs)
+        cls = create_model(cls_name, __base__=OntologyObject, **field_defs)
         spec.add_object_type(cls)
         created_classes[cls_name] = cls
         if od.get("display"):

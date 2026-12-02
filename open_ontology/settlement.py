@@ -112,8 +112,8 @@ def _content_hash(dumps: Callable[[Any], str], properties: dict[str, Any]) -> st
     return hashlib.sha256(dumps(properties).encode("utf-8")).hexdigest()
 
 
-def _inline_link_names(cls: type[Any]) -> set[str]:
-    prop_map = getattr(cls, "__object_properties__", None) or {}
+def _inline_link_names(spec: OntologySpec, domain_name: str) -> set[str]:
+    prop_map = spec.get_object_type_def(domain_name).object_properties
     return {decl.name for decl in prop_map.values()}
 
 
@@ -219,9 +219,10 @@ def normalize_readback(
     inline_edges: dict[str, set[tuple[str, str, str, str]]] = {}
 
     for type_name, cls, obj, props in normalized_objs:
-        object_id = obj.primary_key_value()
+        tdef = runtime.spec.get_object_type_def(type_name)
+        object_id = tdef.primary_key_value(obj)
         readback_by_type.setdefault(type_name, {})[object_id] = props
-        prop_map = getattr(cls, "__object_properties__", None) or {}
+        prop_map = tdef.object_properties
         for field_name, decl in prop_map.items():
             edge_bucket = inline_edges.setdefault(decl.name, set())
             for target_id in EditBatch._extract_field_targets(props.get(field_name)):
@@ -249,11 +250,11 @@ def verify_readback_matches_diff(
     mismatches: list[str] = []
 
     for change in diff.object_changes:
-        cls = spec.get_object_type(change.object_type)
-        if cls.is_fully_owned():
+        tdef = spec.get_object_type_def(change.object_type)
+        if tdef.is_fully_owned:
             continue
-        owned_fields = set(cls.owned_field_defaults())
-        pk = cls.primary_key_name()
+        owned_fields = set(tdef.owned_field_defaults())
+        pk = tdef.primary_key
 
         if change.kind == "create":
             expected = change.after or {}
@@ -310,9 +311,9 @@ def verify_readback_matches_diff(
         decl = spec.get_object_property(lc.link_type)
         if SecurityAndAuthorityAspect._property_is_owned(spec, decl):
             continue
-        domain_cls = spec.object_types.get(decl.domain)
-        is_inline = domain_cls is not None and decl.name in _inline_link_names(
-            domain_cls
+        is_inline = (
+            decl.domain in spec.object_types
+            and decl.name in _inline_link_names(spec, decl.domain)
         )
         if is_inline and decl.name not in standalone_edges:
             if decl.domain not in readback_by_type:
@@ -460,13 +461,14 @@ def _apply_create_converged(
         )
         return True
 
-    if cls.is_fully_owned():
+    tdef = runtime.spec.get_object_type_def(change.object_type)
+    if tdef.is_fully_owned:
         raise _ConvergenceConflictError(
             f"owned object {change.object_type}:{change.object_id} already exists"
         )
 
     existing_props = json.loads(row["properties_json"])
-    owned_defaults = cls.owned_field_defaults()
+    owned_defaults = tdef.owned_field_defaults()
     owned_fields = set(owned_defaults)
     for field_name in set(change.after) - owned_fields:
         if existing_props.get(field_name) != change.after.get(field_name):
@@ -491,10 +493,10 @@ def _apply_create_converged(
             "security_tags_json = ?, content_hash = ?, updated_at = ? "
             "WHERE object_type = ? AND object_id = ?",
             (
-                merged_obj.title_value(),
+                tdef.title_value(merged_obj),
                 dumps(props_out),
                 int(row["version"]) + 1,
-                dumps(merged_obj.security_tags()),
+                dumps(tdef.security_tags(merged_obj)),
                 _content_hash(dumps, props_out),
                 now,
                 change.object_type,
@@ -550,8 +552,9 @@ def _apply_update_converged(
         )
         return True
 
-    owned_fields = set(cls.owned_field_defaults())
-    pk = cls.primary_key_name()
+    tdef = runtime.spec.get_object_type_def(change.object_type)
+    owned_fields = set(tdef.owned_field_defaults())
+    pk = tdef.primary_key
     before = change.before or {}
     after = change.after
 
@@ -595,10 +598,10 @@ def _apply_update_converged(
             "security_tags_json = ?, content_hash = ?, updated_at = ? "
             "WHERE object_type = ? AND object_id = ?",
             (
-                merged_obj.title_value(),
+                tdef.title_value(merged_obj),
                 dumps(props_out),
                 cur_ver + 1,
-                dumps(merged_obj.security_tags()),
+                dumps(tdef.security_tags(merged_obj)),
                 _content_hash(dumps, props_out),
                 now,
                 change.object_type,
@@ -629,7 +632,7 @@ def _apply_delete_converged(
     cur_ver = int(row["version"])
     if change.before_version is not None and cur_ver != change.before_version:
         existing_props = json.loads(row["properties_json"])
-        owned_fields = set(cls.owned_field_defaults())
+        owned_fields = set(runtime.spec.get_object_type_def(change.object_type).owned_field_defaults())
         before = change.before or {}
         for field_name in set(before) - owned_fields:
             if existing_props.get(field_name) != before.get(field_name):

@@ -15,14 +15,14 @@ from pydantic import BaseModel, Field
 
 from open_ontology import (
     Actor,
-    ObjectType,
+    OntologyObject,
     OntologyRuntime,
     OntologySpec,
 )
 from open_ontology.workshop import start_workshop_server
 
 
-class IntegerValue(ObjectType):
+class IntegerValue(OntologyObject):
     """整数对象：仅维护一个数值属性。"""
 
     id: str

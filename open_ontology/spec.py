@@ -3,7 +3,8 @@
 This module contains the *declaration* layer only:
 
 * :class:`Actor`          -- caller identity + row level security predicate
-* :class:`ObjectType`     -- pydantic base class for domain entities
+* :class:`OntologyObject` -- pydantic base class for domain entities (alias :class:`ObjectType`)
+* :class:`ObjectTypeDef`  -- immutable M2 descriptor for a registered object type
 * :data:`AutoID`          -- system-generated identifier annotation
 * :class:`ObjectProperty` -- OWL object property annotation & descriptor
 * :class:`FunctionDef`    -- read-only computation
@@ -16,6 +17,7 @@ No SQL and no mutation lives here.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import types as _types
 from typing import (
@@ -25,6 +27,7 @@ from typing import (
     ClassVar,
     Iterable,
     Literal,
+    Mapping,
     Sequence,
     Union,
     get_args,
@@ -36,6 +39,7 @@ from pydantic import (
     ConfigDict,
     Field,
     WithJsonSchema,
+    create_model,
     field_validator,
     model_validator,
 )
@@ -44,7 +48,9 @@ from pydantic.fields import FieldInfo
 __all__ = [
     "Actor",
     "AutoID",
+    "OntologyObject",
     "ObjectType",
+    "ObjectTypeDef",
     "ObjectProperty",
     "InterfaceType",
     "RoleDef",
@@ -192,12 +198,36 @@ class Actor(BaseModel):
 # ---------------------------------------------------------------------------
 # Object / link declarations
 # ---------------------------------------------------------------------------
-class ObjectType(BaseModel):
-    """Base class for every ontology object type.
+_UNSET = object()
 
-    Subclasses declare three class attributes::
 
-        class Warehouse(ObjectType):
+def _compute_security_tags(obj: Any, security_tag_fields: Sequence[str]) -> list[str]:
+    """Derive ``field:value`` security tags from configured fields (fail-closed on unassigned)."""
+    tags: list[str] = []
+    for field_name in security_tag_fields or ():
+        value = getattr(obj, field_name, None)
+        if value is None or value == "":
+            tags.append(f"{field_name}:__unassigned__")
+            continue
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        added = False
+        for item in values:
+            if item is None or item == "":
+                continue
+            tags.append(f"{field_name}:{item}")
+            added = True
+        if not added:
+            tags.append(f"{field_name}:__unassigned__")
+    return sorted(dict.fromkeys(tags))
+
+
+class OntologyObject(BaseModel):
+    """Pydantic host base class for ontology entity instances (M0/M1).
+
+    Subclasses declare class metadata attributes or pass them to
+    ``@spec.object_type(...)``::
+
+        class Warehouse(OntologyObject):
             __primary_key__ = "warehouse_id"
             __title__ = "name"
             __security_tag_fields__ = ("region",)
@@ -240,6 +270,20 @@ class ObjectType(BaseModel):
     __view_tags__: ClassVar[tuple[str, ...]] = ()
     #: 从字段 ``ObjectProperty[...]`` 注解自动提取的关系索引（按类型隔离）。
     __object_properties__: ClassVar[dict[str, "ObjectProperty"]] = {}
+    #: 跨领域声明式约束默认值（由 ObjectTypeDef 正式收编）。
+    __status_field__: ClassVar[str | None] = None
+    __initial_statuses__: ClassVar[tuple[str, ...] | None] = None
+    __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {}
+    __deletable_statuses__: ClassVar[tuple[str, ...] | None] = None
+    __non_negative_fields__: ClassVar[tuple[str, ...]] = ()
+    #: M1 上位原型自定义类元数据扩展属性名列表，注册时自动收口到 ObjectTypeDef.extensions。
+    __meta_extension_attrs__: ClassVar[tuple[str, ...]] = ()
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        if "__object_properties__" not in cls.__dict__:
+            cls.__object_properties__ = {}
 
     # -- identity ----------------------------------------------------------
     @classmethod
@@ -288,13 +332,13 @@ class ObjectType(BaseModel):
 
     @classmethod
     def ontology_superclasses(cls) -> list[str]:
-        """沿 MRO 返回继承的上位 ``ObjectType`` 类名列表（不含 ``ObjectType`` 自身）。"""
+        """沿 MRO 返回继承的上位 ``OntologyObject`` 类名列表（不含 ``OntologyObject`` 自身）。"""
         return [
             base.__name__
             for base in cls.__mro__[1:]
             if isinstance(base, type)
-            and issubclass(base, ObjectType)
-            and base is not ObjectType
+            and issubclass(base, OntologyObject)
+            and base is not OntologyObject
         ]
 
     @classmethod
@@ -330,23 +374,9 @@ class ObjectType(BaseModel):
 
     def security_tags(self) -> list[str]:
         """Derive ``field:value`` security tags from configured fields (fail-closed on unassigned)."""
-        tags: list[str] = []
-        for field_name in getattr(type(self), "__security_tag_fields__", ()) or ():
-            value = getattr(self, field_name, None)
-            if value is None or value == "":
-                tags.append(f"{field_name}:__unassigned__")
-                continue
-            values = value if isinstance(value, (list, tuple, set)) else [value]
-            added = False
-            for item in values:
-                if item is None or item == "":
-                    continue
-                tags.append(f"{field_name}:{item}")
-                added = True
-            if not added:
-                tags.append(f"{field_name}:__unassigned__")
-        # deterministic order, no duplicates
-        return sorted(dict.fromkeys(tags))
+        return _compute_security_tags(
+            self, tuple(getattr(type(self), "__security_tag_fields__", ()) or ())
+        )
 
     # -- serialization -----------------------------------------------------
     def to_properties(self) -> dict[str, Any]:
@@ -358,6 +388,174 @@ class ObjectType(BaseModel):
         for field_name in self.owned_field_defaults():
             data.pop(field_name, None)
         return data
+
+
+# 向后兼容别名：指向同一个类对象（绝不建空子类，守住 Gate 2c）。
+ObjectType = OntologyObject
+
+
+class ObjectTypeDef(BaseModel):
+    """Immutable M2 descriptor for one registered OntologyObject class inside an OntologySpec."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    name: str
+    model_cls: type[OntologyObject]
+    abstract: bool = False
+    superclasses: tuple[str, ...] = ()
+    extends_type: str | None = None
+
+    primary_key: str = "id"
+    title_field: str | None = None
+    aggregate_root: bool = False
+    view_tags: tuple[str, ...] = ()
+
+    owned: bool | dict[str, Any] = False
+    read_only_source: bool = False
+    append_only: bool = False
+    interfaces: tuple[str, ...] = ()
+    security_tag_fields: tuple[str, ...] = ()
+    masked_fields: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    mask_defaults: dict[str, Any] = Field(default_factory=dict)
+    indexed_fields: tuple[str, ...] = ()
+
+    object_properties: dict[str, "ObjectProperty"] = Field(default_factory=dict)
+
+    status_field: str | None = None
+    initial_statuses: tuple[str, ...] | None = None
+    transitions: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    deletable_statuses: tuple[str, ...] | None = None
+    non_negative_fields: tuple[str, ...] = ()
+
+    extensions: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def is_fully_owned(self) -> bool:
+        return self.owned is True
+
+    def owned_spec(self) -> bool | dict[str, Any]:
+        if isinstance(self.owned, dict):
+            return dict(self.owned)
+        return self.owned
+
+    def owned_field_defaults(self) -> dict[str, Any]:
+        if isinstance(self.owned, dict):
+            return dict(self.owned)
+        return {}
+
+    def type_metadata(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "primary_key": self.primary_key,
+            "title": self.title_field,
+            "security_tag_fields": list(self.security_tag_fields),
+            "aggregate_root": self.aggregate_root,
+            "append_only": self.append_only,
+        }
+
+    def primary_key_value(self, obj: OntologyObject) -> str:
+        value = getattr(obj, self.primary_key, None)
+        if value is None or str(value) == "":
+            raise ValueError(
+                f"{self.name}.{self.primary_key} is empty; a primary key is required"
+            )
+        return str(value)
+
+    def title_value(self, obj: OntologyObject) -> str | None:
+        if not self.title_field:
+            return None
+        value = getattr(obj, self.title_field, None)
+        return None if value is None else str(value)
+
+    def security_tags(self, obj: OntologyObject) -> list[str]:
+        return _compute_security_tags(obj, self.security_tag_fields)
+
+    def source_properties(self, obj: OntologyObject) -> dict[str, Any]:
+        data = obj.to_properties()
+        for field_name in self.owned_field_defaults():
+            data.pop(field_name, None)
+        return data
+
+    def with_object_property(self, prop: "ObjectProperty") -> "ObjectTypeDef":
+        if not prop.field:
+            return self
+        new_props = dict(self.object_properties)
+        new_props[prop.field] = prop
+        return self.model_copy(update={"object_properties": new_props})
+
+    def evolve(self, **updates: Any) -> "ObjectTypeDef":
+        clean = dict(updates)
+        if "masked_fields" in clean and clean["masked_fields"] is not None:
+            clean["masked_fields"] = {
+                str(k): tuple(v or ()) for k, v in dict(clean["masked_fields"]).items()
+            }
+        if "mask_defaults" in clean and clean["mask_defaults"] is not None:
+            clean["mask_defaults"] = dict(clean["mask_defaults"])
+        if "owned" in clean and isinstance(clean["owned"], dict):
+            clean["owned"] = dict(clean["owned"])
+        if "transitions" in clean and clean["transitions"] is not None:
+            clean["transitions"] = {
+                str(k): tuple(v) for k, v in dict(clean["transitions"]).items()
+            }
+        if "object_properties" in clean and clean["object_properties"] is not None:
+            clean["object_properties"] = dict(clean["object_properties"])
+        if "extensions" in clean and clean["extensions"] is not None:
+            clean["extensions"] = copy.deepcopy(dict(clean["extensions"]))
+        nxt = self.model_copy(update=clean)
+        if nxt.read_only_source and nxt.is_fully_owned:
+            raise ValueError(
+                f"{nxt.name}: read_only_source=True cannot be combined "
+                "with owned=True (fully owned types have no external source)"
+            )
+        overlap = set(nxt.indexed_fields) & set(nxt.masked_fields)
+        if overlap:
+            raise InvariantError(
+                f"object type {nxt.name}.{sorted(overlap)[0]!r} is masked and cannot be indexed "
+                "(masked_fields ⊥ indexed_fields side-channel gate)",
+                code="MASKED_FIELD_INDEX_FORBIDDEN",
+            )
+        return nxt
+
+    def derive_subclass(
+        self,
+        *,
+        extra_fields: Mapping[str, tuple[Any, Any]] | None = None,
+        module: str = "open_ontology_overlay",
+    ) -> type[OntologyObject]:
+        cloned: type[OntologyObject] = create_model(
+            self.name,
+            __base__=self.model_cls,
+            __module__=module,
+            **dict(extra_fields or {}),
+        )
+        cloned.__primary_key__ = self.primary_key
+        cloned.__title__ = self.title_field
+        cloned.__aggregate_root__ = self.aggregate_root
+        cloned.__append_only__ = self.append_only
+        cloned.__read_only_source__ = self.read_only_source
+        cloned.__owned__ = copy.deepcopy(self.owned) if isinstance(self.owned, dict) else self.owned
+        cloned.__interfaces__ = tuple(self.interfaces)
+        cloned.__security_tag_fields__ = tuple(self.security_tag_fields)
+        cloned.__masked_fields__ = {k: tuple(v) for k, v in self.masked_fields.items()}
+        cloned.__mask_defaults__ = dict(self.mask_defaults)
+        cloned.__indexed_fields__ = tuple(self.indexed_fields)
+        cloned.__view_tags__ = tuple(self.view_tags)
+        cloned.__status_field__ = self.status_field
+        cloned.__initial_statuses__ = self.initial_statuses
+        cloned.__transitions__ = {k: tuple(v) for k, v in self.transitions.items()}
+        cloned.__deletable_statuses__ = self.deletable_statuses
+        cloned.__non_negative_fields__ = tuple(self.non_negative_fields)
+        cloned.__object_properties__ = dict(self.object_properties)
+        if self.abstract:
+            cloned.__abstract__ = True
+        if self.extends_type:
+            cloned.__extends_type__ = self.extends_type
+        meta_attrs = tuple(getattr(self.model_cls, "__meta_extension_attrs__", ()) or ())
+        for attr in meta_attrs:
+            ext_key = attr.strip("_") or attr
+            if ext_key in self.extensions:
+                setattr(cloned, attr, copy.deepcopy(self.extensions[ext_key]))
+        return cloned
 
 
 @dataclass(frozen=True)
@@ -716,11 +914,27 @@ class TransitionInvariantDef(BaseModel):
     description: str = ""
 
 
-_UNSET = object()
+def _object_mro_ancestors(cls: type[OntologyObject]) -> list[type[OntologyObject]]:
+    return [
+        base
+        for base in reversed(cls.__mro__)
+        if isinstance(base, type)
+        and issubclass(base, OntologyObject)
+        and base is not OntologyObject
+    ]
+
+
+def _merge_tuple_attr(ancestors: list[type[OntologyObject]], attr: str) -> tuple[str, ...]:
+    merged: list[str] = []
+    for base in ancestors:
+        for item in base.__dict__.get(attr, ()) or ():
+            if item not in merged:
+                merged.append(item)
+    return tuple(merged)
 
 
 def _merge_dict_attr(
-    ancestors: list[type[ObjectType]],
+    ancestors: list[type[OntologyObject]],
     attr: str,
     valid_fields: Any,
     *,
@@ -737,61 +951,27 @@ def _merge_dict_attr(
     return merged
 
 
-def _merge_inherited_object_metadata(cls: type[ObjectType]) -> None:
-    """Along MRO (base -> child), merge interfaces, masks, defaults, and ownership."""
-    ancestors = [
-        base
-        for base in reversed(cls.__mro__)
-        if isinstance(base, type)
-        and issubclass(base, ObjectType)
-        and base is not ObjectType
-    ]
-    if len(ancestors) <= 1:
-        return
-
-    merged_interfaces: list[str] = []
-    for base in ancestors:
-        for iface in base.__dict__.get("__interfaces__", ()) or ():
-            if iface not in merged_interfaces:
-                merged_interfaces.append(iface)
-    if merged_interfaces:
-        cls.__interfaces__ = tuple(merged_interfaces)
-
-    valid_fields = cls.model_fields
-    merged_masked = _merge_dict_attr(
-        ancestors, "__masked_fields__", valid_fields, coerce_value=lambda v: tuple(v or ())
-    )
-    if merged_masked:
-        cls.__masked_fields__ = merged_masked
-
-    merged_defaults = _merge_dict_attr(ancestors, "__mask_defaults__", valid_fields)
-    if merged_defaults:
-        cls.__mask_defaults__ = merged_defaults
-
-    merged_indexed: list[str] = []
-    for base in ancestors:
-        for fname in base.__dict__.get("__indexed_fields__", ()) or ():
-            if fname not in merged_indexed:
-                merged_indexed.append(fname)
-    if merged_indexed:
-        cls.__indexed_fields__ = tuple(merged_indexed)
-
+def _resolve_merged_owned(
+    ancestors: list[type[OntologyObject]],
+    valid_fields: Any,
+) -> Any:
+    if not ancestors:
+        return False
+    cls = ancestors[-1]
     own_local = cls.__dict__.get("__owned__", _UNSET)
     if isinstance(own_local, bool):
-        return
+        return own_local
     if isinstance(own_local, dict):
         merged_owned = _merge_dict_attr(ancestors[:-1], "__owned__", valid_fields)
         merged_owned.update(own_local)
-        cls.__owned__ = merged_owned
-        return
+        return merged_owned
 
     dict_ancestors: list[dict[str, Any]] = []
     for base in reversed(ancestors[:-1]):
         val = base.__dict__.get("__owned__", _UNSET)
         if isinstance(val, bool):
             if not dict_ancestors:
-                cls.__owned__ = val
-                return
+                return val
             break
         if isinstance(val, dict):
             dict_ancestors.append(val)
@@ -801,7 +981,221 @@ def _merge_inherited_object_metadata(cls: type[ObjectType]) -> None:
             for key, value in raw.items():
                 if key in valid_fields:
                     merged_owned[key] = value
-        cls.__owned__ = merged_owned
+        return merged_owned
+    return _UNSET
+
+
+def _merge_extension_attr(ancestors: list[type[OntologyObject]], attr: str) -> Any:
+    values = [base.__dict__.get(attr, _UNSET) for base in ancestors if attr in base.__dict__]
+    if not values:
+        return _UNSET
+    if all(isinstance(v, dict) for v in values):
+        merged_dict: dict[str, Any] = {}
+        for v in values:
+            merged_dict.update(copy.deepcopy(v))
+        return merged_dict
+    if all(isinstance(v, (tuple, list)) for v in values):
+        merged_list: list[Any] = []
+        for v in values:
+            for item in v:
+                if item not in merged_list:
+                    merged_list.append(item)
+        return tuple(merged_list)
+    return copy.deepcopy(values[-1])
+
+
+def _build_object_type_def(
+    cls: type[OntologyObject],
+    *,
+    existing_props: Mapping[str, ObjectProperty] | None = None,
+    registered_defs: Mapping[str, ObjectTypeDef] | None = None,
+    primary_key: str | Any = _UNSET,
+    title_field: str | None | Any = _UNSET,
+    aggregate_root: bool | Any = _UNSET,
+    abstract: bool | Any = _UNSET,
+    append_only: bool | Any = _UNSET,
+    read_only_source: bool | Any = _UNSET,
+    owned: bool | dict[str, Any] | Any = _UNSET,
+    interfaces: Sequence[str] | Any = _UNSET,
+    security_tag_fields: Sequence[str] | Any = _UNSET,
+    masked_fields: Mapping[str, Sequence[str]] | Any = _UNSET,
+    mask_defaults: Mapping[str, Any] | Any = _UNSET,
+    indexed_fields: Sequence[str] | Any = _UNSET,
+    view_tags: Sequence[str] | Any = _UNSET,
+    status_field: str | None | Any = _UNSET,
+    initial_statuses: Sequence[str] | None | Any = _UNSET,
+    transitions: Mapping[str, Sequence[str]] | Any = _UNSET,
+    deletable_statuses: Sequence[str] | None | Any = _UNSET,
+    non_negative_fields: Sequence[str] | Any = _UNSET,
+    extends_type: str | None | Any = _UNSET,
+    extensions: Mapping[str, Any] | Any = _UNSET,
+) -> ObjectTypeDef:
+    """Resolve an immutable ``ObjectTypeDef`` from ``cls`` MRO and explicit overrides without mutating ``cls``."""
+    ancestors = _object_mro_ancestors(cls)
+    valid_fields = cls.model_fields
+    reg_defs = registered_defs or {}
+
+    def _resolve_scalar(cls_attr: str, def_attr: str, default: Any) -> Any:
+        val = default
+        for base in ancestors:
+            if cls_attr in base.__dict__:
+                val = base.__dict__[cls_attr]
+            elif base is not cls and base.__name__ in reg_defs:
+                val = getattr(reg_defs[base.__name__], def_attr)
+        return val
+
+    def _merge_tuple_with_defs(cls_attr: str, def_attr: str) -> tuple[str, ...]:
+        merged: list[str] = []
+        for base in ancestors:
+            if base is not cls and base.__name__ in reg_defs:
+                for item in getattr(reg_defs[base.__name__], def_attr, ()) or ():
+                    if item not in merged:
+                        merged.append(item)
+            for item in base.__dict__.get(cls_attr, ()) or ():
+                if item not in merged:
+                    merged.append(item)
+        return tuple(merged)
+
+    def _merge_dict_with_defs(
+        cls_attr: str,
+        def_attr: str,
+        *,
+        filter_fields: bool = True,
+        coerce_value: Callable[[Any], Any] | None = None,
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        for base in ancestors:
+            if base is not cls and base.__name__ in reg_defs:
+                raw_def = getattr(reg_defs[base.__name__], def_attr, None)
+                if isinstance(raw_def, dict):
+                    for key, value in raw_def.items():
+                        if not filter_fields or key in valid_fields:
+                            merged[key] = coerce_value(value) if coerce_value else value
+            raw = base.__dict__.get(cls_attr)
+            if isinstance(raw, dict):
+                for key, value in raw.items():
+                    if not filter_fields or key in valid_fields:
+                        merged[key] = coerce_value(value) if coerce_value else value
+        return merged
+
+    if owned is not _UNSET:
+        eff_owned: bool | dict[str, Any] = copy.deepcopy(owned) if isinstance(owned, dict) else bool(owned)
+    else:
+        eff_owned = False
+        for base in ancestors:
+            if "__owned__" in base.__dict__:
+                bval = base.__dict__["__owned__"]
+            elif base is not cls and base.__name__ in reg_defs:
+                bval = reg_defs[base.__name__].owned
+            else:
+                continue
+            if isinstance(bval, bool):
+                eff_owned = bval
+            elif isinstance(bval, dict):
+                base_dict = dict(eff_owned) if isinstance(eff_owned, dict) else {}
+                for k, v in bval.items():
+                    if k in valid_fields:
+                        base_dict[k] = v
+                eff_owned = base_dict
+
+    eff_interfaces = (
+        tuple(interfaces)
+        if interfaces is not _UNSET
+        else _merge_tuple_with_defs("__interfaces__", "interfaces")
+    )
+    eff_masked = (
+        {str(k): tuple(v or ()) for k, v in dict(masked_fields).items()}
+        if masked_fields is not _UNSET
+        else _merge_dict_with_defs(
+            "__masked_fields__", "masked_fields", coerce_value=lambda v: tuple(v or ())
+        )
+    )
+    eff_mask_defaults = (
+        dict(mask_defaults)
+        if mask_defaults is not _UNSET
+        else _merge_dict_with_defs("__mask_defaults__", "mask_defaults")
+    )
+    eff_indexed = (
+        tuple(indexed_fields)
+        if indexed_fields is not _UNSET
+        else _merge_tuple_with_defs("__indexed_fields__", "indexed_fields")
+    )
+    eff_sec_tags = (
+        tuple(security_tag_fields)
+        if security_tag_fields is not _UNSET
+        else _merge_tuple_with_defs("__security_tag_fields__", "security_tag_fields")
+    )
+    eff_non_neg = (
+        tuple(non_negative_fields)
+        if non_negative_fields is not _UNSET
+        else _merge_tuple_with_defs("__non_negative_fields__", "non_negative_fields")
+    )
+    eff_view_tags = (
+        tuple(view_tags)
+        if view_tags is not _UNSET
+        else _merge_tuple_with_defs("__view_tags__", "view_tags")
+    )
+
+    raw_init = _resolve_scalar("__initial_statuses__", "initial_statuses", None)
+    eff_init = (
+        (tuple(initial_statuses) if initial_statuses is not None else None)
+        if initial_statuses is not _UNSET
+        else (tuple(raw_init) if raw_init is not None else None)
+    )
+    raw_del = _resolve_scalar("__deletable_statuses__", "deletable_statuses", None)
+    eff_del = (
+        (tuple(deletable_statuses) if deletable_statuses is not None else None)
+        if deletable_statuses is not _UNSET
+        else (tuple(raw_del) if raw_del is not None else None)
+    )
+    eff_trans = (
+        {str(k): tuple(v) for k, v in dict(transitions).items()}
+        if transitions is not _UNSET
+        else _merge_dict_with_defs(
+            "__transitions__", "transitions", filter_fields=False, coerce_value=lambda v: tuple(v)
+        )
+    )
+
+    eff_extensions: dict[str, Any] = {}
+    for base in ancestors:
+        if base is not cls and base.__name__ in reg_defs:
+            for k, v in reg_defs[base.__name__].extensions.items():
+                eff_extensions[k] = copy.deepcopy(v)
+    for attr in _merge_tuple_attr(ancestors, "__meta_extension_attrs__"):
+        ext_val = _merge_extension_attr(ancestors, attr)
+        if ext_val is not _UNSET:
+            ext_key = attr.strip("_") or attr
+            eff_extensions[ext_key] = ext_val
+    if extensions is not _UNSET and extensions is not None:
+        for k, v in dict(extensions).items():
+            eff_extensions[str(k)] = copy.deepcopy(v)
+
+    return ObjectTypeDef(
+        name=cls.__name__,
+        model_cls=cls,
+        abstract=cls.is_abstract() if abstract is _UNSET else bool(abstract),
+        superclasses=tuple(cls.ontology_superclasses()),
+        extends_type=_resolve_scalar("__extends_type__", "extends_type", None) if extends_type is _UNSET else extends_type,
+        primary_key=str(_resolve_scalar("__primary_key__", "primary_key", "id")) if primary_key is _UNSET else str(primary_key),
+        title_field=_resolve_scalar("__title__", "title_field", None) if title_field is _UNSET else title_field,
+        aggregate_root=bool(_resolve_scalar("__aggregate_root__", "aggregate_root", False)) if aggregate_root is _UNSET else bool(aggregate_root),
+        view_tags=eff_view_tags,
+        owned=eff_owned,
+        read_only_source=bool(_resolve_scalar("__read_only_source__", "read_only_source", False)) if read_only_source is _UNSET else bool(read_only_source),
+        append_only=bool(_resolve_scalar("__append_only__", "append_only", False)) if append_only is _UNSET else bool(append_only),
+        interfaces=eff_interfaces,
+        security_tag_fields=eff_sec_tags,
+        masked_fields=eff_masked,
+        mask_defaults=eff_mask_defaults,
+        indexed_fields=eff_indexed,
+        object_properties=dict(existing_props or {}),
+        status_field=_resolve_scalar("__status_field__", "status_field", None) if status_field is _UNSET else status_field,
+        initial_statuses=eff_init,
+        transitions=eff_trans,
+        deletable_statuses=eff_del,
+        non_negative_fields=eff_non_neg,
+        extensions=eff_extensions,
+    )
 
 
 def _merge_role_defs(
@@ -935,8 +1329,10 @@ class OntologySpec:
     ) -> None:
         self.read_only_source: bool = bool(read_only_source)
         self.parents: list[OntologySpec] = []
-        self.abstract_types: dict[str, type[ObjectType]] = {}
-        self.object_types: dict[str, type[ObjectType]] = {}
+        self.abstract_types: dict[str, type[OntologyObject]] = {}
+        self.object_types: dict[str, type[OntologyObject]] = {}
+        self.abstract_type_defs: dict[str, ObjectTypeDef] = {}
+        self.object_type_defs: dict[str, ObjectTypeDef] = {}
         self.object_properties: dict[str, ObjectProperty] = {}
         self.interfaces: dict[str, InterfaceType] = {}
         self.roles: dict[str, RoleDef] = {}
@@ -965,6 +1361,8 @@ class OntologySpec:
         self.parents.append(parent)
         _merge_spec_registry(self.abstract_types, parent.abstract_types, kind="abstract type", identity=True)
         _merge_spec_registry(self.object_types, parent.object_types, kind="object type", identity=True)
+        _merge_spec_registry(self.abstract_type_defs, parent.abstract_type_defs, kind="abstract type def")
+        _merge_spec_registry(self.object_type_defs, parent.object_type_defs, kind="object type def")
         _merge_spec_registry(self.object_properties, parent.object_properties, kind="object property")
         _merge_spec_registry(self.interfaces, parent.interfaces, kind="interface")
         _merge_spec_registry(self.roles, parent.roles, kind="role")
@@ -1002,50 +1400,106 @@ class OntologySpec:
                 **self.abstract_types,
                 **self.object_types,
             }
-            if issubclass(model_cls, ObjectType):
+            if issubclass(model_cls, OntologyObject):
                 ns[model_cls.__name__] = model_cls
             model_cls.model_rebuild(force=True, _types_namespace=ns)
 
     # -- object types ------------------------------------------------------
-    def object_type(self, cls: type[ObjectType]) -> type[ObjectType]:
-        if not (isinstance(cls, type) and issubclass(cls, ObjectType)):
-            raise TypeError("object_type() expects an ObjectType subclass")
-        self._rebuild_model(cls)
-        _merge_inherited_object_metadata(cls)
-        if cls.is_read_only_source() and cls.is_fully_owned():
-            raise ValueError(
-                f"{cls.__name__}: __read_only_source__=True cannot be combined "
-                "with __owned__=True (fully owned types have no external source)"
+    def object_type(
+        self,
+        cls: type[OntologyObject] | None = None,
+        *,
+        primary_key: str | Any = _UNSET,
+        title_field: str | None | Any = _UNSET,
+        aggregate_root: bool | Any = _UNSET,
+        abstract: bool | Any = _UNSET,
+        append_only: bool | Any = _UNSET,
+        read_only_source: bool | Any = _UNSET,
+        owned: bool | dict[str, Any] | Any = _UNSET,
+        interfaces: Sequence[str] | Any = _UNSET,
+        security_tag_fields: Sequence[str] | Any = _UNSET,
+        masked_fields: Mapping[str, Sequence[str]] | Any = _UNSET,
+        mask_defaults: Mapping[str, Any] | Any = _UNSET,
+        indexed_fields: Sequence[str] | Any = _UNSET,
+        view_tags: Sequence[str] | Any = _UNSET,
+        status_field: str | None | Any = _UNSET,
+        initial_statuses: Sequence[str] | None | Any = _UNSET,
+        transitions: Mapping[str, Sequence[str]] | Any = _UNSET,
+        deletable_statuses: Sequence[str] | None | Any = _UNSET,
+        non_negative_fields: Sequence[str] | Any = _UNSET,
+        extends_type: str | None | Any = _UNSET,
+        extensions: Mapping[str, Any] | Any = _UNSET,
+    ) -> Any:
+        def _register(target_cls: type[OntologyObject]) -> type[OntologyObject]:
+            if not (isinstance(target_cls, type) and issubclass(target_cls, OntologyObject)):
+                raise TypeError("object_type() expects an OntologyObject subclass")
+            self._rebuild_model(target_cls)
+            type_def = _build_object_type_def(
+                target_cls,
+                registered_defs={**self.abstract_type_defs, **self.object_type_defs},
+                primary_key=primary_key,
+                title_field=title_field,
+                aggregate_root=aggregate_root,
+                abstract=abstract,
+                append_only=append_only,
+                read_only_source=read_only_source,
+                owned=owned,
+                interfaces=interfaces,
+                security_tag_fields=security_tag_fields,
+                masked_fields=masked_fields,
+                mask_defaults=mask_defaults,
+                indexed_fields=indexed_fields,
+                view_tags=view_tags,
+                status_field=status_field,
+                initial_statuses=initial_statuses,
+                transitions=transitions,
+                deletable_statuses=deletable_statuses,
+                non_negative_fields=non_negative_fields,
+                extends_type=extends_type,
+                extensions=extensions,
             )
-        self._validate_interfaces(cls)
-        masked = getattr(cls, "__masked_fields__", {}) or {}
-        for field_name, allowed in masked.items():
-            self._validate_roles(
-                allowed or (),
-                context=f"object type {cls.__name__} masked field {field_name!r}",
-            )
-        indexed = tuple(getattr(cls, "__indexed_fields__", ()) or ())
-        for field_name in indexed:
-            if field_name not in cls.model_fields:
-                raise InvariantError(
-                    f"object type {cls.__name__} declares unknown __indexed_fields__ entry {field_name!r}",
-                    code="UNKNOWN_INDEXED_FIELD",
+            if type_def.read_only_source and type_def.is_fully_owned:
+                raise ValueError(
+                    f"{target_cls.__name__}: __read_only_source__=True cannot be combined "
+                    "with __owned__=True (fully owned types have no external source)"
                 )
-            if field_name in masked:
-                raise InvariantError(
-                    f"object type {cls.__name__}.{field_name!r} is masked and cannot be indexed "
-                    "(masked_fields ⊥ indexed_fields side-channel gate)",
-                    code="MASKED_FIELD_INDEX_FORBIDDEN",
+            self._validate_interfaces_def(type_def)
+            for field_name, allowed in type_def.masked_fields.items():
+                self._validate_roles(
+                    allowed or (),
+                    context=f"object type {target_cls.__name__} masked field {field_name!r}",
                 )
-        if cls.is_abstract():
-            self.abstract_types[cls.__name__] = cls
-            return cls
-        self.object_types[cls.__name__] = cls
-        self._register_field_object_properties(cls)
-        return cls
+            for field_name in type_def.indexed_fields:
+                if field_name not in target_cls.model_fields:
+                    raise InvariantError(
+                        f"object type {target_cls.__name__} declares unknown __indexed_fields__ entry {field_name!r}",
+                        code="UNKNOWN_INDEXED_FIELD",
+                    )
+                if field_name in type_def.masked_fields:
+                    raise InvariantError(
+                        f"object type {target_cls.__name__}.{field_name!r} is masked and cannot be indexed "
+                        "(masked_fields ⊥ indexed_fields side-channel gate)",
+                        code="MASKED_FIELD_INDEX_FORBIDDEN",
+                    )
+            if type_def.abstract:
+                self.abstract_type_defs[target_cls.__name__] = type_def
+                self.abstract_types[target_cls.__name__] = target_cls
+                return target_cls
+            extracted = self._extract_field_object_properties(target_cls, type_def.owned_spec())
+            type_def = type_def.model_copy(update={"object_properties": extracted})
+            self.object_type_defs[target_cls.__name__] = type_def
+            self.object_types[target_cls.__name__] = target_cls
+            return target_cls
 
-    def _register_field_object_properties(self, cls: type[ObjectType]) -> None:
-        owned_spec = cls.owned_spec()
+        if cls is None:
+            return _register
+        return _register(cls)
+
+    def _extract_field_object_properties(
+        self,
+        cls: type[OntologyObject],
+        owned_spec: bool | dict[str, Any],
+    ) -> dict[str, ObjectProperty]:
         extracted: dict[str, ObjectProperty] = {}
         for field_name, info in cls.model_fields.items():
             meta = extract_object_property_meta(info)
@@ -1070,9 +1524,36 @@ class OntologySpec:
             )
             extracted[field_name] = decl
             self.object_properties[decl.name] = decl
-        cls.__object_properties__ = extracted
+        return extracted
 
-    def _validate_interfaces(self, cls: type[ObjectType]) -> None:
+    def _collect_domain_props(
+        self,
+        ot_name: str,
+        cls: type[OntologyObject],
+    ) -> dict[str, ObjectProperty]:
+        props = dict(getattr(cls, "__object_properties__", None) or {})
+        for decl in self.object_properties.values():
+            if decl.domain == ot_name and decl.field:
+                props[decl.field] = decl
+        return props
+
+    def _validate_interfaces_def(self, type_def: ObjectTypeDef) -> None:
+        cls = type_def.model_cls
+        for interface_name in type_def.interfaces:
+            if interface_name not in self.interfaces:
+                raise UnknownObjectTypeError(
+                    f"object type {type_def.name!r} declares unknown interface "
+                    f"{interface_name!r}; register it with spec.interface() first"
+                )
+            required = self.interfaces[interface_name].required_fields
+            missing = [name for name in required if name not in cls.model_fields]
+            if missing:
+                raise TypeError(
+                    f"object type {type_def.name!r} implements interface "
+                    f"{interface_name!r} but is missing required fields {missing}"
+                )
+
+    def _validate_interfaces(self, cls: type[OntologyObject]) -> None:
         for interface_name in getattr(cls, "__interfaces__", ()) or ():
             if interface_name not in self.interfaces:
                 raise UnknownObjectTypeError(
@@ -1087,10 +1568,31 @@ class OntologySpec:
                     f"{interface_name!r} but is missing required fields {missing}"
                 )
 
-    def add_object_type(self, cls: type[ObjectType]) -> type[ObjectType]:
+    def add_object_type(self, cls: type[OntologyObject]) -> type[OntologyObject]:
         return self.object_type(cls)
 
-    def get_object_type(self, cls_or_name: type[ObjectType] | str) -> type[ObjectType]:
+    def register_object_type_def(self, type_def: ObjectTypeDef) -> ObjectTypeDef:
+        if type_def.read_only_source and type_def.is_fully_owned:
+            raise ValueError(
+                f"{type_def.name}: read_only_source=True cannot be combined "
+                "with owned=True (fully owned types have no external source)"
+            )
+        overlap = set(type_def.indexed_fields) & set(type_def.masked_fields)
+        if overlap:
+            raise InvariantError(
+                f"object type {type_def.name}.{sorted(overlap)[0]!r} is masked and cannot be indexed "
+                "(masked_fields ⊥ indexed_fields side-channel gate)",
+                code="MASKED_FIELD_INDEX_FORBIDDEN",
+            )
+        if type_def.abstract:
+            self.abstract_type_defs[type_def.name] = type_def
+            self.abstract_types[type_def.name] = type_def.model_cls
+        else:
+            self.object_type_defs[type_def.name] = type_def
+            self.object_types[type_def.name] = type_def.model_cls
+        return type_def
+
+    def get_object_type(self, cls_or_name: type[OntologyObject] | str) -> type[OntologyObject]:
         if isinstance(cls_or_name, str):
             if cls_or_name in self.abstract_types:
                 raise GovernanceViolationError(
@@ -1100,8 +1602,8 @@ class OntologySpec:
             if cls_or_name not in self.object_types:
                 raise UnknownObjectTypeError(f"unknown object type: {cls_or_name!r}")
             return self.object_types[cls_or_name]
-        if not issubclass(cls_or_name, ObjectType):
-            raise UnknownObjectTypeError(f"not an ObjectType subclass: {cls_or_name!r}")
+        if not issubclass(cls_or_name, OntologyObject):
+            raise UnknownObjectTypeError(f"not an OntologyObject subclass: {cls_or_name!r}")
         name = cls_or_name.__name__
         if name in self.abstract_types or cls_or_name.is_abstract():
             raise GovernanceViolationError(
@@ -1112,15 +1614,46 @@ class OntologySpec:
             raise UnknownObjectTypeError(f"object type not registered: {name!r}")
         return self.object_types[name]
 
-    def subtypes_of(self, base: type[ObjectType] | str) -> list[type[ObjectType]]:
+    def get_object_type_def(self, cls_or_name: type[OntologyObject] | str) -> ObjectTypeDef:
+        cls = self.get_object_type(cls_or_name)
+        name = cls.__name__
+        tdef = self.object_type_defs.get(name)
+        if tdef is None or tdef.model_cls is not cls:
+            tdef = _build_object_type_def(
+                cls,
+                existing_props=self._collect_domain_props(name, cls),
+                registered_defs={**self.abstract_type_defs, **self.object_type_defs},
+            )
+            self.object_type_defs[name] = tdef
+        return tdef
+
+    def get_any_type_def(self, cls_or_name: type[OntologyObject] | str) -> ObjectTypeDef:
+        if isinstance(cls_or_name, str):
+            name = cls_or_name
+        elif isinstance(cls_or_name, type) and issubclass(cls_or_name, OntologyObject):
+            name = cls_or_name.__name__
+        else:
+            raise UnknownObjectTypeError(f"not an OntologyObject subclass: {cls_or_name!r}")
+        if name in self.abstract_types:
+            tdef = self.abstract_type_defs.get(name)
+            cls = self.abstract_types[name]
+            if tdef is None or tdef.model_cls is not cls:
+                tdef = _build_object_type_def(cls)
+                self.abstract_type_defs[name] = tdef
+            return tdef
+        if name in self.object_types:
+            return self.get_object_type_def(name)
+        raise UnknownObjectTypeError(f"unknown object type: {name!r}")
+
+    def subtypes_of(self, base: type[OntologyObject] | str) -> list[type[OntologyObject]]:
         """Return all registered concrete subclasses of ``base`` (abstract or concrete)."""
         if isinstance(base, str):
             base_cls = self.abstract_types.get(base) or self.object_types.get(base)
             if base_cls is None:
                 raise UnknownObjectTypeError(f"unknown object type: {base!r}")
-        elif isinstance(base, type) and issubclass(base, ObjectType):
+        elif isinstance(base, type) and issubclass(base, OntologyObject):
             if (
-                base is not ObjectType
+                base is not OntologyObject
                 and base.__name__ not in self.abstract_types
                 and base.__name__ not in self.object_types
             ):
@@ -1129,7 +1662,7 @@ class OntologySpec:
                 )
             base_cls = base
         else:
-            raise UnknownObjectTypeError(f"not an ObjectType subclass: {base!r}")
+            raise UnknownObjectTypeError(f"not an OntologyObject subclass: {base!r}")
         return [
             cls
             for cls in self.object_types.values()
@@ -1140,8 +1673,8 @@ class OntologySpec:
     def add_object_property(
         self,
         prop: ObjectProperty | str,
-        domain: str | type[ObjectType] | None = None,
-        range: str | type[ObjectType] | None = None,
+        domain: str | type[OntologyObject] | None = None,
+        range: str | type[OntologyObject] | None = None,
         **kwargs: Any,
     ) -> ObjectProperty:
         if isinstance(prop, ObjectProperty):
@@ -1150,17 +1683,15 @@ class OntologySpec:
             decl = ObjectProperty(name=prop, domain=domain, range=range, **kwargs)
         self.object_properties[decl.name] = decl
         if decl.field and decl.domain in self.object_types:
-            dom_cls = self.object_types[decl.domain]
-            dom_props = dict(getattr(dom_cls, "__object_properties__", {}) or {})
-            dom_props[decl.field] = decl
-            dom_cls.__object_properties__ = dom_props
+            dom_def = self.get_object_type_def(decl.domain)
+            self.object_type_defs[decl.domain] = dom_def.with_object_property(decl)
         return decl
 
     def object_property(
         self,
         name: str,
-        domain: str | type[ObjectType],
-        range: str | type[ObjectType],
+        domain: str | type[OntologyObject],
+        range: str | type[OntologyObject],
         **kwargs: Any,
     ) -> ObjectProperty:
         return self.add_object_property(name, domain=domain, range=range, **kwargs)
@@ -1168,7 +1699,7 @@ class OntologySpec:
     def get_object_property(
         self,
         prop: str | ObjectProperty,
-        domain: str | type[ObjectType] | None = None,
+        domain: str | type[OntologyObject] | None = None,
     ) -> ObjectProperty:
         if isinstance(prop, ObjectProperty):
             if prop.name in self.object_properties:
@@ -1179,9 +1710,8 @@ class OntologySpec:
             return self.object_properties[name]
         if domain is not None:
             dom_name = domain.__name__ if isinstance(domain, type) else str(domain)
-            dom_cls = self.object_types.get(dom_name)
-            if dom_cls is not None:
-                found = getattr(dom_cls, "__object_properties__", {}).get(name)
+            if dom_name in self.object_types:
+                found = self.get_object_type_def(dom_name).object_properties.get(name)
                 if found is not None:
                     return found
         matches = [
@@ -1306,12 +1836,12 @@ class OntologySpec:
                     f"(declared roles: {sorted(self.roles)})"
                 )
 
-    def object_types_for_interface(self, interface: str | InterfaceType) -> list[type[ObjectType]]:
+    def object_types_for_interface(self, interface: str | InterfaceType) -> list[type[OntologyObject]]:
         name = self.get_interface(interface).name
         return [
             cls
-            for cls in self.object_types.values()
-            if name in (getattr(cls, "__interfaces__", ()) or ())
+            for ot_name, cls in self.object_types.items()
+            if name in self.get_object_type_def(ot_name).interfaces
         ]
 
     # -- scoped views ------------------------------------------------------

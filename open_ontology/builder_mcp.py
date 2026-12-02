@@ -1604,8 +1604,11 @@ class BuilderMCPServer:
 
     def _enrich_object_fields(self, ot_entry: Mapping[str, Any]) -> list[dict[str, Any]]:
         ot_name = str(ot_entry.get("name") or "")
-        cls = self.service.runtime.spec.object_types.get(ot_name)
-        masked_map = getattr(cls, "__masked_fields__", {}) or {} if cls is not None else {}
+        masked_map = (
+            self.service.runtime.spec.get_object_type_def(ot_name).masked_fields
+            if ot_name in self.service.runtime.spec.object_types
+            else {}
+        )
         disp = self.service._merged_display()
         fld_ovs = disp.get("field_overrides") or {}
         fld_lbls = disp.get("fields") or {}
@@ -1862,10 +1865,10 @@ class BuilderMCPServer:
             r"(?:自己名下|名下预约|名下工单|名下单据|自己负责|本人名下|各自名下|所属分店|本分店|本门店|本部门|所属部门|只看自己|仅自己|主诊.*可见|按主诊)"
         )
         domain_sec_fields: list[tuple[str, str]] = []
-        for ot_n, ot_cls in spec.object_types.items():
+        for ot_n in spec.object_types:
             if ot_n == "WorkItem":
                 continue
-            for sf in getattr(ot_cls, "__security_tag_fields__", ()) or ():
+            for sf in spec.get_object_type_def(ot_n).security_tag_fields:
                 domain_sec_fields.append((ot_n, sf))
         for rname, rdef in spec.roles.items():
             if rdef.kind != "internal" or rname in self.service.admin_roles:
@@ -1948,14 +1951,15 @@ class BuilderMCPServer:
         for ot_n, ot_cls in spec.object_types.items():
             if ot_n == "WorkItem":
                 continue
-            masked_map = getattr(ot_cls, "__masked_fields__", None) or {}
+            ot_def = spec.get_object_type_def(ot_n)
+            masked_map = ot_def.masked_fields
             authorized_roles_for_ot: set[str] = {
                 str(r)
                 for mroles in masked_map.values()
                 for r in (mroles or ())
                 if str(r) not in self.service.admin_roles
             }
-            sec_tag_set = {str(sf) for sf in (getattr(ot_cls, "__security_tag_fields__", ()) or ())}
+            sec_tag_set = {str(sf) for sf in ot_def.security_tag_fields}
             for f_name, f_info in ot_cls.model_fields.items():
                 meta = extract_object_property_meta(f_info)
                 if meta is None or not meta[0]:
@@ -2363,8 +2367,9 @@ class BuilderMCPServer:
             loaded_rows = rt.load_all(ot_name)
             if not loaded_rows:
                 continue
-            trans_map = dict(getattr(cls, "__transitions__", None) or {})
-            status_field = str(getattr(cls, "__status_field__", None) or "status") if trans_map else None
+            ot_def = rt.spec.get_object_type_def(ot_name)
+            trans_map = dict(ot_def.transitions)
+            status_field = str(ot_def.status_field or "status") if trans_map else None
             with rt._write_gate() as conn:
                 for loaded in loaded_rows:
                     merged_props = dict(loaded.data)
@@ -3304,12 +3309,13 @@ class BuilderMCPServer:
             )
 
         with self.service._lock:
-            cls = self.service.runtime.spec.object_types.get(ot_name)
-            if cls is None:
+            if ot_name not in self.service.runtime.spec.object_types:
                 raise InvariantError(f"unknown object_type {ot_name!r}", code="UNKNOWN_OBJECT_TYPE")
-            non_neg_set = frozenset(getattr(cls, "__non_negative_fields__", ()) or ())
-            trans_map = dict(getattr(cls, "__transitions__", None) or {})
-            status_field = str(getattr(cls, "__status_field__", None) or "status") if trans_map else None
+            ot_def = self.service.runtime.spec.get_object_type_def(ot_name)
+            cls = ot_def.model_cls
+            non_neg_set = frozenset(ot_def.non_negative_fields)
+            trans_map = dict(ot_def.transitions)
+            status_field = str(ot_def.status_field or "status") if trans_map else None
 
             validated_objs: list[Any] = []
             batch_pks: set[str] = set()
@@ -4455,10 +4461,11 @@ class BuilderMCPServer:
             for ot_name, cls in spec_now.object_types.items():
                 if ot_name == "WorkItem":
                     continue
-                non_neg_set = frozenset(getattr(cls, "__non_negative_fields__", ()) or ())
-                trans_map = dict(getattr(cls, "__transitions__", None) or {})
+                ot_def = spec_now.get_object_type_def(ot_name)
+                non_neg_set = frozenset(ot_def.non_negative_fields)
+                trans_map = dict(ot_def.transitions)
                 status_field = (
-                    str(getattr(cls, "__status_field__", None) or "status") if trans_map else None
+                    str(ot_def.status_field or "status") if trans_map else None
                 )
                 link_fields = [
                     (fn, meta[0], meta[1])
@@ -4794,9 +4801,10 @@ class BuilderMCPServer:
             ot_name = str(ot.get("name") or "")
             if has_domain_ots and ot_name == "WorkItem":
                 continue
-            cls = self.service.runtime.spec.object_types.get(ot_name)
-            sec_fields = list(getattr(cls, "__security_tag_fields__", ()) or ()) if cls is not None else []
-            agg_root = bool(getattr(cls, "__aggregate_root__", False)) if cls is not None else False
+            tdef = self.service.runtime.spec.get_object_type_def(ot_name) if ot_name in self.service.runtime.spec.object_types else None
+            cls = tdef.model_cls if tdef is not None else None
+            sec_fields = list(tdef.security_tag_fields) if tdef is not None else []
+            agg_root = bool(tdef.aggregate_root) if tdef is not None else False
             f_list: list[dict[str, Any]] = []
             for fld in self._enrich_object_fields(ot):
                 allowed_raw = fld.get("masked_allowed_roles") or []
@@ -5144,11 +5152,11 @@ class BuilderMCPServer:
                         valid_ot_keys: set[str] = set()
                         combined_masked_map: dict[str, set[str]] = {}
                         for otn in action_ot_names:
-                            ocls = self.service.runtime.spec.object_types.get(otn)
-                            if ocls is None:
+                            if otn not in self.service.runtime.spec.object_types:
                                 continue
-                            valid_ot_keys.update(ocls.model_fields.keys())
-                            for mk, mroles in (getattr(ocls, "__masked_fields__", None) or {}).items():
+                            odef = self.service.runtime.spec.get_object_type_def(otn)
+                            valid_ot_keys.update(odef.model_cls.model_fields.keys())
+                            for mk, mroles in odef.masked_fields.items():
                                 rset = {str(r) for r in (mroles or ())}
                                 if mk in combined_masked_map:
                                     combined_masked_map[mk] = combined_masked_map[mk] & rset
@@ -5717,7 +5725,7 @@ class BuilderMCPServer:
             ot_label = str(obj_labels.get(ot_name) or ot_name)
             pk_name = cls.primary_key_name()
 
-            raw_masked = getattr(cls, "__masked_fields__", None) or {}
+            raw_masked = self.service.runtime.spec.get_object_type_def(ot_name).masked_fields
 
             def _is_field_masked(fname: str) -> bool:
                 return bool(
@@ -7287,13 +7295,13 @@ class BuilderMCPServer:
 
                 def _mask_props_for_actor(ot_name: str, props: Mapping[str, Any]) -> dict[str, Any]:
                     out_p = self.service._sanitize_properties(dict(props))
-                    cls_m = target_rt.spec.object_types.get(ot_name)
-                    if cls_m is not None and exec_actor.role not in self.service.admin_roles:
-                        m_fields = getattr(cls_m, "__masked_fields__", None) or {}
-                        m_defs = getattr(cls_m, "__mask_defaults__", None) or {}
+                    tdef_m = target_rt.spec.get_object_type_def(ot_name) if ot_name in target_rt.spec.object_types else None
+                    if tdef_m is not None and exec_actor.role not in self.service.admin_roles:
+                        m_fields = tdef_m.masked_fields
+                        m_defs = tdef_m.mask_defaults
                         for m_fn, m_roles in m_fields.items():
                             if m_fn in out_p and exec_actor.role not in m_roles:
-                                f_info = cls_m.model_fields.get(m_fn)
+                                f_info = tdef_m.model_cls.model_fields.get(m_fn)
                                 ann_m = f_info.annotation if f_info is not None else str
                                 if m_fn in m_defs:
                                     out_p[m_fn] = m_defs[m_fn]

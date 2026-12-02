@@ -15,6 +15,9 @@
 **硬性工程准绳：**
 - **技术不污染业务（Gate 1）**：纯 M1 领域本体声明模块严禁导入 `OntologyRuntime`、数据库驱动（`sqlite3` / `psycopg`）、网络/HTTP、OS/文件系统或外部系统 SDK，只依赖 `pydantic`、`open_ontology.spec` / `overlay` / `blueprint` / `inbox` 及允许的父本体。
 - **M1 与供应商不污染 M2（Gate 2 / Gate 3 / Gate 4）**：`open_ontology/` 严守跨领域通用元模型（OMG MOF M2）定位，严禁反向导入 `examples/`、严禁夹带具体行业实体或供应商标识（如 `odoo`、`bottlecrm`、`feishu`、`lark`、`salesforce`、`erpnext`），必须随时能跑通完全虚构领域的盲测。
+- **M1/M2 类与类型描述符双层分离**：
+  - `OntologyObject`（保留直指兼容别名 `ObjectType = OntologyObject`，严禁分叉空子类）是 M0/M1 Pydantic 实例载体基类；**业务领域 M1 对象优先继承 M1 原型并用 `@spec.object_type(...)` 登记**（纯独立域或元数据模型才直接继承 `OntologyObject`）。
+  - 所有类型级元语义（主键、标题、抽象标记、FSM、`ObjectProperty` 关系、安全标签、脱敏与字段主权等）按 `OntologySpec` 隔离编译为不可变 M2 **`ObjectTypeDef`**，严禁原地改写共享 Python 类 `__dict__`（`OverlayBuilder` 通过 `ObjectTypeDef.evolve` / `derive_subclass` 单调演化）。
 - **Code-First 动力学三分法与微内核边界（Gate 5 / Gate 6 / Gate 8）**：
   - 统一使用 `FunctionDef`（严格只读）、`EditFunctionDef`（纯图灵完备状态变更）与 `ActionDef`（唯一写治理入口），禁止恢复旧 `.action(` 装饰器，禁止引入自造 JSON 规则编程语言（已退役的 DOAL / Z3 / M2.5 挂起审批态严禁回流）。
   - 动作账本终态严格收敛于 `COMMITTED / REVERTED / REJECTED`，审批协同在 M1 显式建模（如 `WorkItem` / `WorkCard`）。
