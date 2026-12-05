@@ -78,7 +78,7 @@ from examples.adapters.erp_world_mount import (
     mount_jsherp_enterprise_world,
     mount_odoo19_enterprise_world,
 )
-from examples.business_ontology import WorkCard, settle_work_card
+from examples.business_ontology import WorkCard, settle_work_card, spec as _business_archetype_spec
 from examples.std_core_ontology import STD_ROLES, spec as std_core_spec
 from examples.std_crm_ontology import spec as std_crm_spec
 from examples.std_enterprise_world_model import (
@@ -3029,6 +3029,12 @@ def build_builder_console(
         app_subtitle="一模型一目录持久运行时",
         pack_hint="",
         allow_live_builder_edit=True,
+        archetype_packs={
+            "business": (
+                _business_archetype_spec,
+                "from examples.business_ontology import spec as _archetype_spec",
+            )
+        },
     )
     svc.builder_workspace.reconfigure_base(
         base_spec,

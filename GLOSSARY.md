@@ -22,7 +22,8 @@
 | **External World & Phenomenon / 外部世界与现象** | 独立于系统运转的客观业务现场与异构源系统（**External World**），经设备驱动与只读观测（`observe_fn` / `SnapshotIngestionDriver`）投射为边界上的观测快照（**Phenomenon / Observation**） | 客观世界不等于观测现象；系统只能通过现象刷新内部世界状态，通过受控动作干预外部世界 |
 | **World Model / 世界模型**（符号实现：**Symbolic World Model / 符号世界模型**） | 主体对世界存在结构（Schema）与因果演化律（Dynamics）的内部生成模型，是所有内部状态的**元模型**；在 OpenOntology 中由 `Model`（世界法则） + `Runtime`（确定性转移引擎）承载，并与 `World` 状态实例协作构成完整的 **Symbolic World Model** | 世界模型只负责客观**事实演化判断**（`s_{t+1} = F(s_t, a_t)`），本身不含特定时刻的业务实例数据（联结主义中突触权重是世界模型，神经元瞬时激活向量才是世界状态） |
 | **Model / 领域模型** | 以 `model_id` 标识的可复用世界模型定义包：结构（TBox）+ 因果转移法则（Behavior） | 不因启动执行而变成事实；不是数据库 |
-| **TBox** | 类型侧结构投影：`ObjectTypeDef`（M2 不可变类型描述符，登记自 M0/M1 实例载体基类 `OntologyObject`）、字段（含 `AutoID` 与 `DatatypeProperty`）、`InterfaceType`、`ObjectProperty`、声明式约束、类型元数据（含 `aggregate_root`） | 不是知识流转阶段，也不是运行时实例值；不在共享 Python 类上做跨 Spec 原地改写 |
+| **TBox** | 类型侧结构投影：`ObjectTypeDef`（M2 不可变类型描述符，登记自 M0/M1 实例载体基类 `OntologyObject`）、`ValueTypeDef`（`ValueObject` 无主键不可变复合值对象描述符）、字段（含 `AutoID` 与 `DatatypeProperty`）、`InterfaceType`、`ObjectProperty`、声明式约束、类型元数据（含 `aggregate_root`） | 不是知识流转阶段，也不是运行时实例值；不在共享 Python 类上做跨 Spec 原地改写 |
+| **`ValueObject` / 值对象（`ValueTypeDef`）** | 无独立业务主键、不可变（`frozen=True, extra="forbid"`）、生命周期完全隶属宿主 `OntologyObject` 的复合值载体（修改时随宿主整块替换并受 `OntologySpec` 编译登记约束） | 不是独立实体表（无 `ObjectProperty` / 状态机 / `AutoID`）；需要行级 ID 引用、局部状态或 SQL 独立聚合的明细应使用 `ObjectProperty(composition=True)` 组合子实体 |
 | **`ObjectProperty` / 对象属性** | OWL 跨对象关系原语：以 `ObjectProperty[Target]` / `ObjectProperty[tuple[Target, ...]]` 或 `spec.object_property(...)` 声明 `domain`、`range`、`cardinality` 与连边主权；写入时自动同步 `ontology_links` 三元组并强制引用完整性（`TARGET_NOT_FOUND`） | 替代关系表外键命名与旧版独立连边原语；不是可任意手填的标量文本字段 |
 | **`AutoID` / 系统自动编号** | 主键/动作编号注解：在 TBox 与 Behavior 契约投影 `auto_generated: True`，用于生成只读系统编号表单控件并由动作自动分配序号 | 不是手填外键，也不跳过唯一性与不变量校验 |
 | **Behavior** | 受控因果变化与动力学三分法契约：`FunctionDef`（`@spec.function` 只读计算）、`EditFunctionDef`（`@spec.edit_function` 纯变更内核）、`ActionDef`（`spec.declare_action` 治理外壳，含 RBAC 与冲正角色）、`AutomationDef`、`InvariantDef`、`TransitionInvariantDef` | 不能全部塞进静态结构 TBox，也不是第二套执行引擎；不设 M2 异步审批挂起态 |
@@ -61,6 +62,17 @@ OpenOntology 的实然主库与反事实分叉复用完全同构的 6 表结构�
 | **Observe-Before-Retry Saga Reconciliation（写后失联先回读对账）** | 封装耦合外设执行期间的网络超时、连接断开或 ACK 丢失保护：异常发生时不盲目重试，先只读 `observe()` 外部物理终态后再分流为 `RECONCILED_REMOTE_COMMITTED`、`RECONCILED_NOT_COMMITTED` 或 `AMBIGUOUS_ESCALATED` | `open_ontology/reconciliation.py`（`SagaReconciler`）；保证耦合外写至多一次语义 |
 | **MDM Sidecar Plugin（外挂主数据协调插件）** | 零侵入 M2 内核的外挂主数据协调插件：消费多 ERP/CRM 批次并驱动增量 `L0–L4 CrosswalkTable` 对账、安全映射热刷新、L4 灰区幂等派发 `WorkCard` 及 Steward 核准后锁定 `L0_CONFIRMED` | `open_ontology/mdm_plugin.py`（`MDMSidecarPlugin`）；支持 SQLite 与 PostgreSQL 16 |
 | **MCP Runtime Shell（标准 MCP 生产运行壳）** | 纯 Python stdlib 实现的 JSON-RPC 2.0 MCP 运行壳，同时支持 **stdio** 与 **Streamable HTTP (`POST /mcp`)**，服务端硬绑定调用方 `Actor` 与 `ScopedView` 防止提示词/参数篡改身份 | `open_ontology/mcp_server.py`（`OntologyMCPServer` / `start_mcp_http_server`） |
+
+### 2.3 角色三分法与接待柜台边界
+
+> **场所 vs 岗位正交区分**：「**接待柜台**」是交互场所与两阶段协商界面；驻守柜台接待外部访客的内部岗位统称为「**对外接待岗**」。
+
+| 术语 | M1/M2 定义与代码载体 | 职责与安全边界 |
+|---|---|---|
+| **外部角色** | `RoleDef(kind="external")`，绑定只读 `disclosure_view`（强制 `include_reachable_objects=False`）与 `allowed_target_roles` | 系统外部的客户、患者、供应商、活动主办方等主体；仅可通过「接待柜台」发起咨询与请求，严禁直连内部后台岗或直接写业务账本 |
+| **对外接待岗** | `RoleDef(kind="internal", accepts_external=True)`；代码兼容标识 `window_roles` / `counter_role` | 驻守在「接待柜台」的企业内部边界岗位；负责解答公开目录与字段填报疑问、协助增量回填表单草稿、在安全膜约束下受理来件落单，并按 `allowed_delegate_roles` 白名单向后台转派协同 |
+| **内部后台岗** | `RoleDef(kind="internal", accepts_external=False)` | 仅处理内部流转、审批拍板或由对外接待岗白名单转派的协同任务，与外部角色物理隔离 |
+| **接待柜台（`Reception Counter`）** | `CounterNegotiationProtocol`（`open_ontology/counter_protocol.py`）+ `OoInlineReceptionCounterCard`（双模「填表 + 自然语言聊天」卡） | 外部角色与对外接待岗之间的两阶段交互通道：Stage 1 支持咨询、草稿同步与反事实预演（零主库写入），Stage 2 经人工明确确认后幂等生成 `WorkItem` |
 
 ## 3. 身份与寻址
 

@@ -13,9 +13,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+builder = [
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.29,<1",
+    "httpx>=0.27,<1",
+]
 dev = [
     "pytest>=8,<10",
 ]
 
+[project.scripts]
+open-ontology-builder = "open_ontology_builder.server:main"
+
 [tool.setuptools.packages.find]
-include = ["open_ontology*"]
+include = ["open_ontology*", "open_ontology_builder*"]
+
+[tool.setuptools.package-data]
+open_ontology = ["*.sql", "*.json"]

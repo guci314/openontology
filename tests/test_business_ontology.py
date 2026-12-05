@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from examples.business_ontology import (
     BalanceLedger,
+    DerivedLedger,
     EventVoucher,
     MasterEntity,
     ProcessDocument,
@@ -632,5 +633,135 @@ def test_business_archetypes_conservation_state_machine_vouchers_and_parasitic_s
         rt.submit_action("T-CANCEL", "advance_ticket", {"ticket_id": "T-1", "status": "cancelled"}, mgr)
         rt.submit_action("T-DEL-OK", "delete_ticket", {"ticket_id": "T-1"}, mgr)
         assert rt.query_objects(PickTicket, mgr) == []
+    finally:
+        rt.close()
+
+
+def test_stateful_master_entity_enforces_fsm_transitions_and_derived_ledger_conservation() -> None:
+    """Stateful MasterEntity subclasses enforce FSM transitions and DerivedLedger inherits BalanceLedger conservation."""
+    assert business_spec.display["objects"]["MasterEntity"] == "主数据"
+    assert business_spec.display["objects"]["ProcessDocument"] == "流程单据"
+    assert business_spec.display["objects"]["EventVoucher"] == "事实凭证"
+    assert business_spec.display["objects"]["DerivedLedger"] == "派生台账"
+    assert business_spec.display["objects"]["BalanceLedger"] == "派生台账"
+
+    sub = OntologySpec(extends=(business_spec,))
+    sub.role("engineer")
+
+    @sub.object_type
+    class Equipment(MasterEntity):
+        __primary_key__ = "equip_id"
+        __owned__ = True
+        __initial_statuses__ = ("运行中",)
+        __transitions__ = {
+            "运行中": ("维保中", "报废"),
+            "维保中": ("运行中", "报废"),
+            "报废": (),
+        }
+        __deletable_statuses__ = ("报废",)
+
+        equip_id: str
+        status: str = "运行中"
+
+    @sub.object_type
+    class MeterEvent(EventVoucher):
+        __primary_key__ = "event_id"
+        __owned__ = True
+
+        event_id: str
+        ledger: ObjectProperty["MeterSummary"]
+        delta: int
+
+    @sub.object_type
+    class MeterSummary(DerivedLedger):
+        __primary_key__ = "summary_id"
+        __owned__ = True
+        __non_negative_fields__ = ("total_runs",)
+        __voucher_delta_rules__ = {
+            "total_runs": ("MeterEvent", "ledger", "delta"),
+        }
+
+        summary_id: str
+        total_runs: int = 0
+
+    assert issubclass(MeterSummary, BalanceLedger)
+    assert MeterSummary.is_abstract() is False
+    assert MeterEvent.is_append_only() is True
+
+    class EquipParams(BaseModel):
+        equip_id: str
+        status: str = "运行中"
+
+    @sub.edit_function("create_equip", EquipParams, touched_object_types=("Equipment",))
+    def create_equip(ctx, params):
+        ctx.create(Equipment(equip_id=params.equip_id, status=params.status))
+
+    sub.declare_action("create_equip", edit_function="create_equip", allowed_roles=("engineer",), affects_source=False)
+
+    @sub.edit_function("set_equip_status", EquipParams, touched_object_types=("Equipment",))
+    def set_equip_status(ctx, params):
+        eq = ctx.require(Equipment, params.equip_id)
+        ctx.modify(eq, status=params.status)
+
+    sub.declare_action("set_equip_status", edit_function="set_equip_status", allowed_roles=("engineer",), affects_source=False)
+
+    class SummarySeedParams(BaseModel):
+        summary_id: str
+
+    @sub.edit_function("init_summary", SummarySeedParams, touched_object_types=("MeterSummary",))
+    def init_summary(ctx, params):
+        ctx.create(MeterSummary(summary_id=params.summary_id, total_runs=0))
+
+    sub.declare_action("init_summary", edit_function="init_summary", allowed_roles=("engineer",), affects_source=False)
+
+    class PostMeterParams(BaseModel):
+        summary_id: ObjectProperty[MeterSummary]
+        event_id: str = ""
+        delta: int
+        emit_voucher: bool = True
+
+    @sub.edit_function("post_meter", PostMeterParams, touched_object_types=("MeterSummary", "MeterEvent"))
+    def post_meter(ctx, params):
+        row = ctx.require(MeterSummary, params.summary_id)
+        ctx.modify(row, total_runs=row.total_runs + params.delta)
+        if params.emit_voucher:
+            ctx.create(MeterEvent(event_id=params.event_id, ledger=row.summary_id, delta=params.delta))
+
+    sub.declare_action("post_meter", edit_function="post_meter", allowed_roles=("engineer",), affects_source=False)
+
+    rt = OntologyRuntime(sub)
+    eng = Actor(actor_id="eng-1", role="engineer")
+    try:
+        with pytest.raises(InvariantError) as bad_init:
+            rt.submit_action("EQ-BAD-INIT", "create_equip", {"equip_id": "EQ-1", "status": "报废"}, eng)
+        assert bad_init.value.code == "INVALID_INITIAL_DOCUMENT_STATUS"
+
+        rt.submit_action("EQ-OK", "create_equip", {"equip_id": "EQ-1", "status": "运行中"}, eng)
+        with pytest.raises(InvariantError) as bad_jump:
+            rt.submit_action("EQ-BAD-JUMP", "set_equip_status", {"equip_id": "EQ-1", "status": "未知状态"}, eng)
+        assert bad_jump.value.code == "ILLEGAL_DOCUMENT_TRANSITION"
+
+        rt.submit_action("EQ-SCRAP", "set_equip_status", {"equip_id": "EQ-1", "status": "报废"}, eng)
+        with pytest.raises(InvariantError) as bad_revive:
+            rt.submit_action("EQ-REVIVE", "set_equip_status", {"equip_id": "EQ-1", "status": "运行中"}, eng)
+        assert bad_revive.value.code == "ILLEGAL_DOCUMENT_TRANSITION"
+
+        rt.submit_action("SUM-INIT", "init_summary", {"summary_id": "SUM-1"}, eng)
+        with pytest.raises(InvariantError) as unbacked:
+            rt.submit_action(
+                "SUM-UNBACKED",
+                "post_meter",
+                {"summary_id": "SUM-1", "delta": 5, "emit_voucher": False},
+                eng,
+            )
+        assert unbacked.value.code == "UNBACKED_BALANCE_MUTATION"
+
+        rt.submit_action(
+            "SUM-POST",
+            "post_meter",
+            {"summary_id": "SUM-1", "event_id": "EV-1", "delta": 5, "emit_voucher": True},
+            eng,
+        )
+        assert rt.get_object(MeterSummary, "SUM-1", eng).total_runs == 5
     finally:
         rt.close()

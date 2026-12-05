@@ -20,6 +20,10 @@ htmlcov/
 target/
 node_modules/
 dist/
+/out/
+/dsh_plugin/wheels/
+/dsh_plugin/skills/
+/dsh_plugin/templates/
 *.class
 *.jar
 

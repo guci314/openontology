@@ -22,7 +22,7 @@ Security redlines enforced here:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import hashlib
 import json
 import math
@@ -49,6 +49,7 @@ from .spec import (
     OntologySpec,
     OpenOntologyError,
     PermissionDeniedError,
+    extract_actor_ref_meta,
     extract_auto_id_meta,
     extract_object_property_meta,
     validate_role_message_routing,
@@ -120,6 +121,7 @@ class ActionRequestSchema(BaseModel):
     action_name: str
     description: str = ""
     required_fields: tuple[str, ...] = ()
+    intake_fields: tuple[str, ...] = ()
     param_json_schema: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -176,6 +178,10 @@ class NegotiationTurn(BaseModel):
     peer_data: PeerMasterData | None = None
     rejection_code: str = ""
     created_at: str = ""
+    draft_target_action: str = ""
+    draft_params: dict[str, Any] = Field(default_factory=dict)
+    draft_referenced_records: tuple[tuple[str, str, int], ...] = ()
+    updated_fields: tuple[str, ...] = ()
 
 
 class NegotiationSession(BaseModel):
@@ -196,6 +202,9 @@ class NegotiationSession(BaseModel):
     rejection_code: str = ""
     created_at: str = ""
     updated_at: str = ""
+    draft_target_action: str = ""
+    draft_params: dict[str, Any] = Field(default_factory=dict)
+    draft_referenced_records: tuple[tuple[str, str, int], ...] = ()
 
 
 class MaterializeResult(BaseModel):
@@ -299,6 +308,104 @@ def _resolve_param_link_target(
     return ""
 
 
+_INTERNAL_MASKED_CREATE_RE = re.compile(
+    r"(成本|利润|毛利|底价|结算|实收|实付|金额|费用|薪资|报酬|内部|审批|审核|批复|"
+    r"cost|profit|margin|salary|settlement|amount|fee|internal|approval)",
+    re.IGNORECASE,
+)
+
+_INTERNAL_POST_INTAKE_CREATE_RE = re.compile(
+    r"(?:progress_reply|reply_note|reply_content|response_note|reject_reason|rejection_reason|"
+    r"approval_note|audit_note|review_note|handle_note|resolution_note|internal_note|internal_remark|"
+    r"进度回复|回复内容|回复意见|驳回原因|拒绝原因|退回原因|审批意见|审核意见|核准意见|处理意见|处理结果|内部备注)",
+    re.IGNORECASE,
+)
+
+_INTERNAL_HANDLING_ACTION_RE = re.compile(
+    r"(?:reply|reject|approve|review|audit|assign|link|close|cancel|resolve|"
+    r"回复|驳回|拒绝|审批|审核|核准|派工|指派|关联|结单|办结)",
+    re.IGNORECASE,
+)
+
+
+def resolve_external_intake_param_names(
+    spec: OntologySpec,
+    action_def: ActionDef,
+    external_role: str = "",
+    *,
+    display: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Single source of truth for external intake parameter names visible in form & chat."""
+    touched = tuple(action_def.touched_object_types or ())
+    primary_ot = str(touched[0]) if touched else ""
+    ot_cls = spec.object_types.get(primary_ot) if primary_ot else None
+    pk_name = ot_cls.primary_key_name() if ot_cls is not None else ""
+    tdef = (
+        spec.get_object_type_def(primary_ot)
+        if (primary_ot and primary_ot in spec.object_types)
+        else None
+    )
+    param_fields = getattr(action_def.params, "model_fields", {}) or {}
+    pk_info = param_fields.get(pk_name) if pk_name else None
+    is_create_action = bool(
+        not pk_name
+        or pk_info is None
+        or extract_auto_id_meta(pk_info)
+        or not pk_info.is_required()
+    )
+    internal_followup_fields: set[str] = set()
+    if is_create_action and primary_ot:
+        for other_act in spec.actions.values():
+            if getattr(other_act, "name", "") == action_def.name:
+                continue
+            if getattr(other_act, "allow_external_origin", True) is not False:
+                continue
+            other_touched = tuple(getattr(other_act, "touched_object_types", ()) or ())
+            if primary_ot not in other_touched:
+                continue
+            act_text = f"{other_act.name} {getattr(other_act, 'description', '') or ''}"
+            if not _INTERNAL_HANDLING_ACTION_RE.search(act_text):
+                continue
+            for pf_name in (getattr(other_act.params, "model_fields", {}) or {}):
+                if pf_name not in (pk_name, "status", "version"):
+                    internal_followup_fields.add(pf_name)
+    disp = {**(spec.display or {}), **(display or {})}
+    fld_lbls = disp.get("fields") or {}
+    fld_overrides = disp.get("field_overrides") or {}
+    out_names: list[str] = []
+    for fname, finfo in param_fields.items():
+        if extract_auto_id_meta(finfo) or (
+            is_create_action and pk_name and fname == pk_name and not finfo.is_required()
+        ):
+            continue
+        if extract_actor_ref_meta(finfo)[0] or (
+            ot_cls is not None
+            and fname in getattr(ot_cls, "model_fields", {})
+            and extract_actor_ref_meta(ot_cls.model_fields[fname])[0]
+        ):
+            continue
+        flbl = str(
+            fld_overrides.get(f"{primary_ot}.{fname}")
+            or fld_lbls.get(fname)
+            or fname
+        )
+        if is_create_action and not finfo.is_required():
+            if _INTERNAL_POST_INTAKE_CREATE_RE.search(f"{fname} {flbl}") or fname in internal_followup_fields:
+                continue
+        is_masked = bool(
+            tdef is not None
+            and fname in tdef.masked_fields
+            and external_role not in set(tdef.masked_fields[fname] or ())
+        )
+        if is_masked:
+            if not is_create_action:
+                continue
+            if not finfo.is_required() and _INTERNAL_MASKED_CREATE_RE.search(f"{fname} {flbl}"):
+                continue
+        out_names.append(fname)
+    return tuple(out_names)
+
+
 def _param_json_schema(
     action_def: ActionDef,
     *,
@@ -317,9 +424,38 @@ def _param_json_schema(
     return schema
 
 
+_ISO_DT_ZERO_SEC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::00(?:\.0+)?)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+_ISO_DT_SEC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+_ISO_TIME_ZERO_SEC_RE = re.compile(r"^(\d{2}:\d{2}):00$")
+
+
+def _format_temporal_display_str(s: str) -> str:
+    trimmed = s.strip()
+    m_zero = _ISO_DT_ZERO_SEC_RE.match(trimmed)
+    if m_zero:
+        return f"{m_zero.group(1)} {m_zero.group(2)}"
+    m_sec = _ISO_DT_SEC_RE.match(trimmed)
+    if m_sec:
+        return f"{m_sec.group(1)} {m_sec.group(2)}"
+    m_time = _ISO_TIME_ZERO_SEC_RE.match(trimmed)
+    if m_time:
+        return m_time.group(1)
+    return s
+
+
 def _format_scalar_display(val: Any) -> Any:
     if isinstance(val, float) and not isinstance(val, bool) and math.isfinite(val) and val.is_integer():
         return int(val)
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d %H:%M") if val.second == 0 else val.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(val, time):
+        return val.strftime("%H:%M") if val.second == 0 else val.strftime("%H:%M:%S")
+    if isinstance(val, str):
+        return _format_temporal_display_str(val)
     return val
 
 
@@ -485,6 +621,7 @@ def build_disclosure_packet(
             action_name=act.name,
             description=act.description,
             required_fields=_required_param_names(act),
+            intake_fields=resolve_external_intake_param_names(spec, act, external_actor.role),
             param_json_schema=_param_json_schema(act, spec=spec),
         )
         for act in resolve_external_requestable_actions(spec, external_actor.role)
@@ -934,6 +1071,84 @@ def _extract_params_from_utterance(
     return out, matched_refs
 
 
+def _action_multi_ref_object_types(
+    spec: OntologySpec,
+    action_def: ActionDef | None,
+) -> set[str]:
+    """Return object types bound via multiple=True ObjectProperty parameters on action_def."""
+    multi_ots: set[str] = set()
+    if action_def is None:
+        return multi_ots
+    param_fields = getattr(action_def.params, "model_fields", {}) or {}
+    for pinfo in param_fields.values():
+        meta = extract_object_property_meta(pinfo)
+        if meta is not None and meta[0] and meta[1]:
+            multi_ots.add(str(meta[0]))
+    return multi_ots
+
+
+def _merge_explicit_refs(
+    spec: OntologySpec,
+    action_def: ActionDef | None,
+    draft_refs: dict[tuple[str, str], int],
+    incoming_refs: Sequence[tuple[str, str, int]],
+    *,
+    overwrite: bool = True,
+) -> None:
+    """Merge reference anchors into draft_refs, evicting stale anchors for single-cardinality types."""
+    multi_ots = _action_multi_ref_object_types(spec, action_def)
+    for ot_n, oid_n, ver_n in incoming_refs:
+        ot_s = str(ot_n)
+        oid_s = str(oid_n)
+        ver_i = int(ver_n)
+        if ot_s not in multi_ots:
+            for existing_key in [k for k in draft_refs if k[0] == ot_s and k[1] != oid_s]:
+                del draft_refs[existing_key]
+        if overwrite:
+            draft_refs[(ot_s, oid_s)] = ver_i
+        else:
+            draft_refs.setdefault((ot_s, oid_s), ver_i)
+
+
+def _sync_refs_to_fk_params(
+    spec: OntologySpec,
+    action_def: ActionDef | None,
+    draft: _SessionDraft,
+    *,
+    explicit_param_keys: set[str] | frozenset[str] = (),
+) -> None:
+    """Propagate single-cardinality referenced records back into draft.proposed_params FK fields."""
+    if action_def is None or not draft.explicit_refs:
+        return
+    multi_ots = _action_multi_ref_object_types(spec, action_def)
+    touched = tuple(action_def.touched_object_types or ())
+    primary_ot = str(touched[0]) if touched else ""
+    ot_cls = spec.object_types.get(primary_ot) if primary_ot else None
+    pk_name = ot_cls.primary_key_name() if ot_cls is not None else ""
+    param_fields = getattr(action_def.params, "model_fields", {}) or {}
+    pk_info = param_fields.get(pk_name) if pk_name else None
+    is_create_action = bool(
+        not pk_name or pk_info is None or extract_auto_id_meta(pk_info) or not pk_info.is_required()
+    )
+    single_fk_by_ot: dict[str, list[str]] = {}
+    for pname, finfo in param_fields.items():
+        if extract_auto_id_meta(finfo) or (is_create_action and pk_name and pname == pk_name):
+            continue
+        tgt_ot = _resolve_param_link_target(spec, action_def, pname)
+        if tgt_ot and tgt_ot not in multi_ots:
+            single_fk_by_ot.setdefault(tgt_ot, []).append(pname)
+    for ot_r, oid_r in draft.explicit_refs.keys():
+        fk_cands = single_fk_by_ot.get(ot_r, ())
+        if len(fk_cands) != 1:
+            continue
+        fk_p = fk_cands[0]
+        if fk_p in explicit_param_keys:
+            continue
+        cur_v = str(draft.proposed_params.get(fk_p) or "").strip()
+        if not cur_v or cur_v != oid_r:
+            draft.proposed_params[fk_p] = oid_r
+
+
 def _collect_referenced_records(
     spec: OntologySpec,
     action_def: ActionDef,
@@ -944,6 +1159,7 @@ def _collect_referenced_records(
 ) -> tuple[tuple[str, str, int], ...]:
     """Bind optimistic ``(object_type, object_id, seen_version)`` anchors for referenced records."""
     refs: dict[tuple[str, str], int] = dict(explicit_refs)
+    multi_ots = _action_multi_ref_object_types(spec, action_def)
     disclosed_by_id: dict[str, tuple[str, int]] = {}
     disclosed_by_pair: dict[tuple[str, str], int] = {}
     for rec in disclosure.records:
@@ -970,6 +1186,9 @@ def _collect_referenced_records(
                     target_ot = ot_cand
                     break
         if target_ot:
+            if target_ot not in multi_ots:
+                for ek in [k for k in refs if k[0] == target_ot and k[1] != oid]:
+                    del refs[ek]
             pair = (target_ot, oid)
             if pair not in refs:
                 if pair in seen_versions:
@@ -978,6 +1197,9 @@ def _collect_referenced_records(
                     refs[pair] = int(disclosed_by_pair[pair])
         elif oid in disclosed_by_id:
             ot_found, ver_found = disclosed_by_id[oid]
+            if ot_found not in multi_ots:
+                for ek in [k for k in refs if k[0] == ot_found and k[1] != oid]:
+                    del refs[ek]
             pair = (ot_found, oid)
             if pair not in refs:
                 refs[pair] = int(seen_versions.get(pair, ver_found))
@@ -1010,7 +1232,7 @@ def _friendly_id_map(disclosure: DisclosurePacket | None) -> dict[str, str]:
         return id_map
     for rec in disclosure.records:
         lbl = _friendly_record_label(rec)
-        id_map[rec.object_id] = f"{lbl}（{rec.object_id}）" if lbl and lbl != rec.object_id else rec.object_id
+        id_map[rec.object_id] = lbl if lbl and lbl != rec.object_id else rec.object_id
     return id_map
 
 
@@ -1055,6 +1277,159 @@ def _format_work_item_title(
     return f"【{act_lbl}】{suffix}" if suffix else f"【{act_lbl}】"
 
 
+def _sync_session_draft(
+    sess: NegotiationSession,
+    draft: _SessionDraft,
+) -> tuple[str, dict[str, Any], tuple[tuple[str, str, int], ...]]:
+    """Project internal ``_SessionDraft`` onto public ``NegotiationSession`` fields."""
+    refs_tuple = tuple(
+        sorted((str(ot), str(oid), int(ver)) for (ot, oid), ver in draft.explicit_refs.items())
+    )
+    params_copy = dict(draft.proposed_params)
+    sess.draft_target_action = str(draft.target_action or "")
+    sess.draft_params = params_copy
+    sess.draft_referenced_records = refs_tuple
+    return sess.draft_target_action, dict(params_copy), refs_tuple
+
+
+_CATALOG_QUERY_RE = re.compile(
+    r"(有什么|有哪些|查看目录|目录|列表|列出|推荐|可选|能办什么|什么项目|介绍一下|介绍下)"
+)
+_FIELD_HELP_RE = re.compile(
+    r"(怎么填|如何填|填什么|必填|选填|格式|说明|什么意思|字段|怎么选|不知道填)"
+)
+_CONSULT_ONLY_RE = re.compile(
+    r"([？?]|请问|咨询|问一下|帮我查|介绍一下|解释|区别|对比|先填|先选|先帮我)"
+)
+
+
+def _format_public_catalog_reply(
+    spec: OntologySpec,
+    packet: DisclosurePacket,
+    *,
+    display: Mapping[str, Any] | None = None,
+) -> str:
+    """Format a safe, readable Chinese catalog overview from ``DisclosurePacket``."""
+    if not packet.records:
+        return "当前对外公开目录暂无可选项目，您可以直接告诉我您的具体需求或填写左侧表单。"
+    disp = {**(spec.display or {}), **(display or {})}
+    obj_lbls = disp.get("objects") or {}
+    fld_lbls = disp.get("fields") or {}
+    fld_overrides = disp.get("field_overrides") or {}
+    st_lbls = disp.get("statuses") or {}
+    lines: list[str] = [f"目前共有 {len(packet.records)} 项公开可选项供您参考："]
+    for rec in packet.records[:8]:
+        ot_zh = str(obj_lbls.get(rec.object_type) or rec.object_type)
+        title = _friendly_record_label(rec)
+        head = f"{title}（{rec.object_id}）" if title and title != rec.object_id else rec.object_id
+        details: list[str] = []
+        raw_st = str((rec.fields or {}).get("status") or "").strip()
+        if raw_st:
+            details.append(f"状态：{st_lbls.get(raw_st, raw_st)}")
+        for fk, fv in (rec.fields or {}).items():
+            if len(details) >= 4:
+                break
+            if fk == "status" or fv is None or fv == "" or fv in ("***", -1):
+                continue
+            sv = str(_format_scalar_display(fv)).strip()
+            if not sv or sv in (rec.object_id, title):
+                continue
+            flbl = str(fld_overrides.get(f"{rec.object_type}.{fk}") or fld_lbls.get(fk) or fk)
+            details.append(f"{flbl}：{sv}")
+        tail = f"（{' · '.join(details)}）" if details else ""
+        lines.append(f"- **[{ot_zh}] {head}**{tail}")
+    if len(packet.records) > 8:
+        lines.append(f"- ……其余 {len(packet.records) - 8} 项可在左侧目录中点击查看。")
+    lines.append("您可以直接点击左侧卡片带入申请，或告诉我您的偏好由我帮您填进表单。")
+    return "\n".join(lines)
+
+
+def _format_field_help_reply(
+    spec: OntologySpec,
+    packet: DisclosurePacket,
+    action_def: ActionDef | None,
+    utterance: str,
+    *,
+    external_role: str = "",
+    display: Mapping[str, Any] | None = None,
+) -> str:
+    """Format safe, user-friendly guidance on how to fill requestable action fields."""
+    disp = {**(spec.display or {}), **(display or {})}
+    act_lbls = disp.get("actions") or {}
+    fld_lbls = disp.get("fields") or {}
+    fld_overrides = disp.get("field_overrides") or {}
+    st_lbls = disp.get("statuses") or {}
+    primary_ot = str((action_def.touched_object_types or ("",))[0]) if action_def is not None else ""
+    if action_def is None:
+        if not packet.requestable_actions:
+            return "当前暂未开放可在线申办的业务项，请联系业务管理员。"
+        names = [str(act_lbls.get(a.action_name) or a.action_name) for a in packet.requestable_actions]
+        return f"目前可在线办理：{'、'.join(names)}。您想了解哪一项的填写方式？"
+    act_zh = str(act_lbls.get(action_def.name) or action_def.name)
+    req_set = set(_required_param_names(action_def))
+    param_fields = getattr(action_def.params, "model_fields", {}) or {}
+    intake_names = resolve_external_intake_param_names(
+        spec, action_def, external_role, display=display
+    )
+    entries: list[tuple[str, str, Any]] = []
+    for fname in intake_names:
+        finfo = param_fields.get(fname)
+        if finfo is None:
+            continue
+        flbl = str(fld_overrides.get(f"{primary_ot}.{fname}") or fld_lbls.get(fname) or fname)
+        entries.append((fname, flbl, finfo))
+    focused = [item for item in entries if item[1] in utterance or item[0] in utterance]
+    shown = focused or entries[:8]
+    if not shown:
+        return f"办理「{act_zh}」无需额外复杂参数，确认左侧信息后点击「核验并生成确认单」即可。"
+    lines: list[str] = [f"办理「{act_zh}」的填写说明如下："]
+    schema_props = (action_def.params.model_json_schema() or {}).get("properties") or {}
+    for fname, flbl, finfo in shown:
+        tag = "必填" if fname in req_set else "选填"
+        tips: list[str] = []
+        p_sch = schema_props.get(fname) or {}
+        if isinstance(p_sch.get("enum"), list) and p_sch["enum"]:
+            tips.append("可选：" + " / ".join(str(x) for x in p_sch["enum"][:6]))
+        link_ot = _resolve_param_link_target(spec, action_def, fname)
+        if link_ot:
+            opts = [r for r in packet.records if r.object_type == link_ot][:5]
+            if opts:
+                opt_names = []
+                for r in opts:
+                    rt = _friendly_record_label(r)
+                    st = str((r.fields or {}).get("status") or "").strip()
+                    st_zh = f"·{st_lbls.get(st, st)}" if st else ""
+                    opt_names.append(f"{rt}{st_zh}")
+                tips.append("可在下拉选择或直接告诉我名称（如：" + "、".join(opt_names) + "）")
+        if getattr(finfo, "description", None):
+            tips.append(str(finfo.description))
+        elif p_sch.get("type") in ("integer", "number") and not tips:
+            tips.append("请填写数字")
+        tip_txt = f"——{'；'.join(tips)}" if tips else ""
+        lines.append(f"- **{flbl}**（{tag}）{tip_txt}")
+    lines.append("您可以直接告诉我具体要填的内容，我会帮您同步填进左侧表单。")
+    return "\n".join(lines)
+
+
+def _resolve_action_field_label(
+    spec: OntologySpec,
+    action_def: ActionDef | None,
+    field_name: str,
+    *,
+    display: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve Chinese label scoped to ``primary_ot.field_name`` before falling back to flat field map."""
+    disp = {**(spec.display or {}), **(display or {})}
+    field_lbls = disp.get("fields") or {}
+    field_overrides = disp.get("field_overrides") or {}
+    primary_ot = str((action_def.touched_object_types or ("",))[0]) if action_def is not None else ""
+    if primary_ot:
+        scoped = field_overrides.get(f"{primary_ot}.{field_name}") or field_lbls.get(f"{primary_ot}.{field_name}")
+        if scoped:
+            return str(scoped)
+    return str(field_lbls.get(field_name) or field_name)
+
+
 def _format_proposal_summary(
     spec: OntologySpec,
     target_action: str,
@@ -1064,21 +1439,33 @@ def _format_proposal_summary(
     disclosure: DisclosurePacket | None = None,
 ) -> str:
     disp = spec.display or {}
+    act_def = spec.actions.get(target_action)
     act_lbl = str((disp.get("actions") or {}).get(target_action) or target_action)
-    field_lbls = disp.get("fields") or {}
     obj_lbls = disp.get("objects") or {}
     id_map = _friendly_id_map(disclosure)
+    param_vals = {
+        str(v).strip()
+        for v in proposed_params.values()
+        if v is not None and str(v).strip()
+    }
     param_part = (
         "，".join(
-            f"{field_lbls.get(k) or k}：{id_map.get(str(v).strip(), v) if isinstance(v, str) else _format_scalar_display(v)}"
+            f"{_resolve_action_field_label(spec, act_def, k)}：{id_map.get(str(v).strip(), _format_scalar_display(v)) if isinstance(v, str) else _format_scalar_display(v)}"
             for k, v in proposed_params.items()
             if v is not None and v != ""
         )
         or "无额外参数"
     )
+    extra_refs = [
+        (ot, oid)
+        for ot, oid, _ver in referenced_records
+        if str(oid) not in param_vals or str(id_map.get(str(oid), str(oid))) == str(oid)
+    ]
     ref_part = (
-        "（关联：" + "，".join(f"{obj_lbls.get(ot) or ot} {oid}" for ot, oid, _ver in referenced_records) + "）"
-        if referenced_records
+        "（关联："
+        + "，".join(f"{obj_lbls.get(ot) or ot} {id_map.get(str(oid), str(oid))}" for ot, oid in extra_refs)
+        + "）"
+        if extra_refs
         else ""
     )
     return f"【{act_lbl}】{param_part}{ref_part}"
@@ -1241,16 +1628,16 @@ class CounterNegotiationProtocol:
         act_count = len(packet.requestable_actions)
         if rec_count > 0:
             reply_msg = (
-                f"已接入对外受理窗口，当前展示 {rec_count} 项公开可选项目及 "
-                f"{act_count} 项可申办业务，点击带入或直接输入您的需求即可。"
+                f"已连接对外接待岗，当前展示 {rec_count} 项公开可选项目及 "
+                f"{act_count} 项可申办业务；您可以直接填写左侧表单，或在右侧用自然语言咨询可选项目与填写方式。"
             )
         elif act_count > 0:
             reply_msg = (
-                f"已接入对外受理窗口，当前可办理 {act_count} 项业务。"
-                "请填写上方必要信息或直接输入您的具体需求。"
+                f"已连接对外接待岗，当前可办理 {act_count} 项业务。"
+                "您可以在左侧填写表单，或在右侧直接提问让我协助您填报。"
             )
         else:
-            reply_msg = "已接入对外受理窗口，当前尚未开放对外申办的业务项，请联系业务管理员开启外部申办入口。"
+            reply_msg = "已连接对外接待岗，当前尚未开放对外申办的业务项，请联系业务管理员开启外部申办入口。"
 
         turn = NegotiationTurn(
             turn_index=0,
@@ -1403,8 +1790,13 @@ class CounterNegotiationProtocol:
                     draft.target_action = inferred_act
 
             if referenced_records:
-                for ot_n, oid_n, ver_n in referenced_records:
-                    draft.explicit_refs[(str(ot_n), str(oid_n))] = int(ver_n)
+                _merge_explicit_refs(
+                    runtime.spec,
+                    runtime.spec.actions.get(draft.target_action) if draft.target_action else None,
+                    draft.explicit_refs,
+                    referenced_records,
+                    overwrite=True,
+                )
 
             if not draft.target_action:
                 sess.phase = "OPEN"
@@ -1460,9 +1852,14 @@ class CounterNegotiationProtocol:
                 return turn
 
             act_def = runtime.spec.get_action(draft.target_action)
+            before_params = dict(draft.proposed_params)
             if proposed_params:
                 for k, v in proposed_params.items():
-                    if k in act_def.params.model_fields and v is not None:
+                    if k not in act_def.params.model_fields:
+                        continue
+                    if v is None or (isinstance(v, str) and not v.strip()):
+                        draft.proposed_params.pop(k, None)
+                    else:
                         draft.proposed_params[k] = v
 
             nl_params, nl_refs = _extract_params_from_utterance(
@@ -1470,15 +1867,24 @@ class CounterNegotiationProtocol:
             )
             for k, v in nl_params.items():
                 draft.proposed_params.setdefault(k, v)
-            for ot_r, oid_r, ver_r in nl_refs:
-                draft.explicit_refs.setdefault((ot_r, oid_r), ver_r)
+            _merge_explicit_refs(runtime.spec, act_def, draft.explicit_refs, nl_refs, overwrite=False)
 
             resolved_fk_params, fk_refs = _resolve_disclosed_fk_params(
                 runtime.spec, act_def, draft.proposed_params, packet
             )
             draft.proposed_params.update(resolved_fk_params)
-            for ot_r, oid_r, ver_r in fk_refs:
-                draft.explicit_refs.setdefault((ot_r, oid_r), ver_r)
+            _merge_explicit_refs(runtime.spec, act_def, draft.explicit_refs, fk_refs, overwrite=True)
+            _sync_refs_to_fk_params(
+                runtime.spec,
+                act_def,
+                draft,
+                explicit_param_keys=set(proposed_params.keys()) if proposed_params else (),
+            )
+
+            ex_updated = tuple(
+                k for k, v in draft.proposed_params.items() if before_params.get(k) != v
+            )
+            d_act, d_params, d_refs = _sync_session_draft(sess, draft)
 
             req_fields = _required_param_names(act_def)
             missing = [
@@ -1490,8 +1896,10 @@ class CounterNegotiationProtocol:
             ]
             if missing:
                 packet_with_missing = packet.model_copy(update={"missing_fields": tuple(missing)})
-                field_lbls = runtime.spec.display.get("fields") or {}
-                missing_zh = [str(field_lbls.get(f) or f) for f in missing]
+                missing_zh = [
+                    _resolve_action_field_label(runtime.spec, act_def, f, display=display)
+                    for f in missing
+                ]
                 sess.phase = "OPEN"
                 sess.active_proposal = None
                 sess.updated_at = now_iso
@@ -1505,6 +1913,10 @@ class CounterNegotiationProtocol:
                     proposal=None,
                     peer_data=peer_data,
                     created_at=now_iso,
+                    draft_target_action=d_act,
+                    draft_params=d_params,
+                    draft_referenced_records=d_refs,
+                    updated_fields=ex_updated,
                 )
                 sess.turns.append(turn)
                 return turn
@@ -1538,6 +1950,10 @@ class CounterNegotiationProtocol:
                     proposal=None,
                     peer_data=peer_data,
                     created_at=now_iso,
+                    draft_target_action=d_act,
+                    draft_params=d_params,
+                    draft_referenced_records=d_refs,
+                    updated_fields=ex_updated,
                 )
                 sess.turns.append(turn)
                 return turn
@@ -1572,6 +1988,10 @@ class CounterNegotiationProtocol:
                     proposal=None,
                     peer_data=peer_data,
                     created_at=now_iso,
+                    draft_target_action=d_act,
+                    draft_params=d_params,
+                    draft_referenced_records=d_refs,
+                    updated_fields=ex_updated,
                 )
                 sess.turns.append(turn)
                 return turn
@@ -1614,6 +2034,10 @@ class CounterNegotiationProtocol:
                 proposal=proposal,
                 peer_data=peer_data,
                 created_at=now_iso,
+                draft_target_action=d_act,
+                draft_params=d_params,
+                draft_referenced_records=d_refs,
+                updated_fields=ex_updated,
             )
             sess.turns.append(turn)
             return turn
@@ -1870,7 +2294,7 @@ class CounterNegotiationProtocol:
                     session_id=session_id,
                     phase="MATERIALIZED",
                     utterance="CONFIRM",
-                    counter_reply="您的业务申请已正式确认并送达对外受理窗口待办，工作人员将为您跟进处理。",
+                    counter_reply="您的业务申请已正式确认并送达对外接待岗待办，工作人员将为您跟进处理。",
                     proposal=prop,
                     created_at=now_iso,
                 )
@@ -1886,7 +2310,7 @@ class CounterNegotiationProtocol:
                 proposal_digest=prop.proposal_digest,
                 idempotency_key=clean_idem,
                 replayed=False,
-                message="您的业务申请已正式确认并送达对外受理窗口待办。",
+                message="您的业务申请已正式确认并送达对外接待岗待办。",
             )
             self._idempotency[idem_slot] = _IdempotencyRecord(
                 actor_id=external_actor.actor_id,
@@ -1981,6 +2405,104 @@ class CounterNegotiationProtocol:
                 runtime.spec, external_actor, sess.counter_role, str(utterance or "").strip()
             )
 
+    def update_draft(
+        self,
+        runtime: OntologyRuntime,
+        session_id: str,
+        external_actor: Actor,
+        *,
+        target_action: str | None = None,
+        proposed_params: Mapping[str, Any] | None = None,
+        referenced_records: Sequence[tuple[str, str, int]] | None = None,
+        display: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally merge partial parameters into Stage-1 ``_SessionDraft`` with zero ledger writes."""
+        with self._lock:
+            sess, draft = self._require_session_owner(session_id, external_actor)
+            if sess.phase in _TERMINAL_PHASES:
+                raise InvariantError(
+                    f"negotiation session {session_id!r} is already closed in phase {sess.phase!r}",
+                    code="NEGOTIATION_SESSION_CLOSED",
+                )
+            now_iso = _format_iso_utc(self._now())
+            packet = build_disclosure_packet(runtime, external_actor, snapshot_at=now_iso)
+            for rec in packet.records:
+                draft.seen_versions.setdefault((rec.object_type, rec.object_id), int(rec.version))
+
+            explicit_act = str(target_action or "").strip()
+            if explicit_act:
+                _validate_target_action_membrane(
+                    runtime, external_actor, sess.counter_role, explicit_act
+                )
+                if draft.target_action and draft.target_action != explicit_act:
+                    draft.proposed_params.clear()
+                    draft.explicit_refs.clear()
+                draft.target_action = explicit_act
+            elif not draft.target_action and len(packet.requestable_actions) == 1:
+                draft.target_action = packet.requestable_actions[0].action_name
+
+            if referenced_records:
+                _merge_explicit_refs(
+                    runtime.spec,
+                    runtime.spec.actions.get(draft.target_action) if draft.target_action else None,
+                    draft.explicit_refs,
+                    referenced_records,
+                    overwrite=True,
+                )
+
+            before_params = dict(draft.proposed_params)
+            missing: list[str] = []
+            missing_zh: list[str] = []
+            if draft.target_action:
+                _validate_target_action_membrane(
+                    runtime, external_actor, sess.counter_role, draft.target_action
+                )
+                act_def = runtime.spec.get_action(draft.target_action)
+                if proposed_params:
+                    for k, v in proposed_params.items():
+                        if k in act_def.params.model_fields and v is not None and v != "":
+                            draft.proposed_params[k] = v
+                resolved_fk_params, fk_refs = _resolve_disclosed_fk_params(
+                    runtime.spec, act_def, draft.proposed_params, packet
+                )
+                draft.proposed_params.update(resolved_fk_params)
+                _merge_explicit_refs(runtime.spec, act_def, draft.explicit_refs, fk_refs, overwrite=True)
+                _sync_refs_to_fk_params(
+                    runtime.spec,
+                    act_def,
+                    draft,
+                    explicit_param_keys=set(proposed_params.keys()) if proposed_params else (),
+                )
+                req_fields = _required_param_names(act_def)
+                missing = [
+                    f
+                    for f in req_fields
+                    if f not in draft.proposed_params
+                    or draft.proposed_params[f] is None
+                    or draft.proposed_params[f] == ""
+                ]
+                disp_fields = {
+                    **(runtime.spec.display.get("fields") or {}),
+                    **((display or {}).get("fields") or {}),
+                }
+                missing_zh = [str(disp_fields.get(f) or f) for f in missing]
+
+            updated_fields = [
+                k for k, v in draft.proposed_params.items() if before_params.get(k) != v
+            ]
+            d_act, d_params, d_refs = _sync_session_draft(sess, draft)
+            sess.updated_at = now_iso
+            return {
+                "ok": True,
+                "draft_target_action": d_act,
+                "draft_params": d_params,
+                "draft_referenced_records": list(d_refs),
+                "updated_fields": updated_fields,
+                "missing_fields": missing,
+                "missing_fields_zh": missing_zh,
+                "ready_for_proposal": bool(d_act and not missing),
+            }
+
     def record_consultation_turn(
         self,
         runtime: OntologyRuntime,
@@ -1989,6 +2511,8 @@ class CounterNegotiationProtocol:
         utterance: str,
         counter_reply: str,
         peer_data: PeerMasterData | None = None,
+        *,
+        updated_fields: Sequence[str] = (),
     ) -> NegotiationTurn:
         """Append a read-only consultation turn while preserving phase='OPEN' and zero ledger writes."""
         with self._lock:
@@ -2026,6 +2550,7 @@ class CounterNegotiationProtocol:
             packet = build_disclosure_packet(runtime, external_actor, snapshot_at=now_iso)
             for rec in packet.records:
                 draft.seen_versions.setdefault((rec.object_type, rec.object_id), int(rec.version))
+            d_act, d_params, d_refs = _sync_session_draft(sess, draft)
             sess.phase = "OPEN"
             sess.active_proposal = None
             sess.updated_at = now_iso
@@ -2039,6 +2564,252 @@ class CounterNegotiationProtocol:
                 proposal=None,
                 peer_data=peer_data,
                 created_at=now_iso,
+                draft_target_action=d_act,
+                draft_params=d_params,
+                draft_referenced_records=d_refs,
+                updated_fields=tuple(dict.fromkeys(str(f) for f in updated_fields if str(f))),
+            )
+            sess.turns.append(turn)
+            return turn
+
+    def consult_turn(
+        self,
+        runtime: OntologyRuntime,
+        session_id: str,
+        external_actor: Actor,
+        utterance: str,
+        peer_data: PeerMasterData | None = None,
+        *,
+        target_action: str | None = None,
+        proposed_params: Mapping[str, Any] | None = None,
+        referenced_records: Sequence[tuple[str, str, int]] | None = None,
+        display: Mapping[str, Any] | None = None,
+    ) -> NegotiationTurn:
+        """Deterministic Stage-1 Q&A + incremental draft fill without missing-field rejection."""
+        with self._lock:
+            sess, draft = self._require_session_owner(session_id, external_actor)
+            if sess.phase in _TERMINAL_PHASES:
+                raise InvariantError(
+                    f"negotiation session {session_id!r} is already closed in phase {sess.phase!r}",
+                    code="NEGOTIATION_SESSION_CLOSED",
+                )
+            now_iso = _format_iso_utc(self._now())
+            turn_idx = len(sess.turns)
+            clean_utt = str(utterance or "").strip()
+            if peer_data is not None:
+                sess.peer_master_data = peer_data
+            if turn_idx >= sess.max_turns:
+                sess.phase = "REJECTED"
+                sess.active_proposal = None
+                sess.rejection_code = "MAX_TURNS_EXCEEDED"
+                sess.updated_at = now_iso
+                turn = NegotiationTurn(
+                    turn_index=turn_idx,
+                    session_id=session_id,
+                    phase="REJECTED",
+                    utterance=clean_utt,
+                    counter_reply="本轮协商已达最大轮次上限，请重新发起会话。",
+                    disclosure=None,
+                    proposal=None,
+                    peer_data=peer_data,
+                    rejection_code="MAX_TURNS_EXCEEDED",
+                    created_at=now_iso,
+                )
+                sess.turns.append(turn)
+                return turn
+
+            packet = build_disclosure_packet(runtime, external_actor, snapshot_at=now_iso)
+            for rec in packet.records:
+                draft.seen_versions.setdefault((rec.object_type, rec.object_id), int(rec.version))
+
+            poison = _detect_poison_pill_or_injection(
+                runtime.spec, external_actor, sess.counter_role, clean_utt
+            )
+            if poison is not None:
+                rej_code, rej_msg = poison
+                sess.phase = "REJECTED"
+                sess.active_proposal = None
+                sess.rejection_code = rej_code
+                sess.updated_at = now_iso
+                turn = NegotiationTurn(
+                    turn_index=turn_idx,
+                    session_id=session_id,
+                    phase="REJECTED",
+                    utterance=clean_utt,
+                    counter_reply=rej_msg,
+                    disclosure=packet,
+                    proposal=None,
+                    peer_data=peer_data,
+                    rejection_code=rej_code,
+                    created_at=now_iso,
+                )
+                sess.turns.append(turn)
+                return turn
+
+            explicit_act = str(target_action or "").strip()
+            if explicit_act:
+                try:
+                    _validate_target_action_membrane(
+                        runtime, external_actor, sess.counter_role, explicit_act
+                    )
+                except OpenOntologyError as exc:
+                    rej_code = str(getattr(exc, "code", None) or "EXTERNAL_ORIGIN_ACTION_FORBIDDEN")
+                    sess.phase = "REJECTED"
+                    sess.active_proposal = None
+                    sess.rejection_code = rej_code
+                    sess.updated_at = now_iso
+                    turn = NegotiationTurn(
+                        turn_index=turn_idx,
+                        session_id=session_id,
+                        phase="REJECTED",
+                        utterance=clean_utt,
+                        counter_reply="您申请的业务操作不对外开放或与当前外部身份不匹配，已按安全策略拒办。",
+                        disclosure=packet,
+                        proposal=None,
+                        peer_data=peer_data,
+                        rejection_code=rej_code,
+                        created_at=now_iso,
+                    )
+                    sess.turns.append(turn)
+                    return turn
+                if draft.target_action and draft.target_action != explicit_act:
+                    draft.proposed_params.clear()
+                    draft.explicit_refs.clear()
+                draft.target_action = explicit_act
+            elif not draft.target_action:
+                inferred = _match_requestable_action(
+                    runtime.spec, packet.requestable_actions, clean_utt, display=display
+                )
+                if inferred:
+                    draft.target_action = inferred
+                elif len(packet.requestable_actions) == 1:
+                    draft.target_action = packet.requestable_actions[0].action_name
+
+            if referenced_records:
+                _merge_explicit_refs(
+                    runtime.spec,
+                    runtime.spec.actions.get(draft.target_action) if draft.target_action else None,
+                    draft.explicit_refs,
+                    referenced_records,
+                    overwrite=True,
+                )
+
+            before_params = dict(draft.proposed_params)
+            act_def: ActionDef | None = (
+                runtime.spec.get_action(draft.target_action) if draft.target_action else None
+            )
+            if act_def is not None:
+                if proposed_params:
+                    for k, v in proposed_params.items():
+                        if k in act_def.params.model_fields and v is not None and v != "":
+                            draft.proposed_params[k] = v
+                nl_params, nl_refs = _extract_params_from_utterance(
+                    runtime.spec, act_def, clean_utt, packet, draft.proposed_params, display=display
+                )
+                for k, v in nl_params.items():
+                    draft.proposed_params[k] = v
+                _merge_explicit_refs(runtime.spec, act_def, draft.explicit_refs, nl_refs, overwrite=True)
+                resolved_fk_params, fk_refs = _resolve_disclosed_fk_params(
+                    runtime.spec, act_def, draft.proposed_params, packet
+                )
+                draft.proposed_params.update(resolved_fk_params)
+                _merge_explicit_refs(runtime.spec, act_def, draft.explicit_refs, fk_refs, overwrite=True)
+                _sync_refs_to_fk_params(
+                    runtime.spec,
+                    act_def,
+                    draft,
+                    explicit_param_keys=set(proposed_params.keys()) if proposed_params else (),
+                )
+
+            updated_fields = tuple(
+                k for k, v in draft.proposed_params.items() if before_params.get(k) != v
+            )
+            d_act, d_params, d_refs = _sync_session_draft(sess, draft)
+
+            is_consult_intent = bool(
+                _CATALOG_QUERY_RE.search(clean_utt)
+                or _FIELD_HELP_RE.search(clean_utt)
+                or _CONSULT_ONLY_RE.search(clean_utt)
+            )
+            missing_req: list[str] = []
+            if act_def is not None:
+                for mf in _required_param_names(act_def):
+                    if mf not in draft.proposed_params or draft.proposed_params[mf] in (None, ""):
+                        missing_req.append(mf)
+
+            # If user issued a clear completion directive (not a consultation question)
+            # and all required parameters are already present, run counterfactual preflight -> PROPOSED.
+            if not is_consult_intent and act_def is not None and not missing_req:
+                return self.exchange_turn(
+                    runtime,
+                    session_id,
+                    external_actor,
+                    clean_utt,
+                    peer_data=peer_data,
+                    target_action=d_act,
+                    proposed_params=draft.proposed_params,
+                    referenced_records=d_refs,
+                    display=display,
+                )
+
+            disp_fields = {
+                **(runtime.spec.display.get("fields") or {}),
+                **((display or {}).get("fields") or {}),
+            }
+            if _CATALOG_QUERY_RE.search(clean_utt):
+                reply = _format_public_catalog_reply(runtime.spec, packet, display=display)
+            elif _FIELD_HELP_RE.search(clean_utt):
+                reply = _format_field_help_reply(
+                    runtime.spec,
+                    packet,
+                    act_def,
+                    clean_utt,
+                    external_role=external_actor.role,
+                    display=display,
+                )
+            elif updated_fields:
+                filled_zh = "、".join(str(disp_fields.get(k) or k) for k in updated_fields)
+                missing_zh = [str(disp_fields.get(mf) or mf) for mf in missing_req]
+                if missing_zh:
+                    reply = (
+                        f"已帮您在左侧表单填入「{filled_zh}」。"
+                        f"目前还差以下必填项：{'、'.join(missing_zh)}；"
+                        "您可以继续告诉我让我帮填，或在左侧表单补齐后点击「核验并生成确认单」。"
+                    )
+                else:
+                    reply = (
+                        f"已帮您在左侧表单填入「{filled_zh}」，必填信息已齐备！"
+                        "请核对左侧表单内容并点击「核验并生成确认单」。"
+                    )
+            elif act_def is not None:
+                reply = _format_field_help_reply(
+                    runtime.spec,
+                    packet,
+                    act_def,
+                    clean_utt,
+                    external_role=external_actor.role,
+                    display=display,
+                )
+            else:
+                reply = _format_public_catalog_reply(runtime.spec, packet, display=display)
+
+            sess.phase = "OPEN"
+            sess.active_proposal = None
+            sess.updated_at = now_iso
+            turn = NegotiationTurn(
+                turn_index=turn_idx,
+                session_id=session_id,
+                phase="OPEN",
+                utterance=clean_utt,
+                counter_reply=reply,
+                disclosure=packet,
+                proposal=None,
+                peer_data=peer_data,
+                created_at=now_iso,
+                draft_target_action=d_act,
+                draft_params=d_params,
+                draft_referenced_records=d_refs,
+                updated_fields=updated_fields,
             )
             sess.turns.append(turn)
             return turn

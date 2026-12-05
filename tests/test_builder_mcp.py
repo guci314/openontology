@@ -5911,7 +5911,7 @@ def test_custom_logic_precondition_surfaces_in_studio_snapshot_and_blueprint(tmp
                         "fields": [
                             {"name": "patient_name", "label_zh": "患者姓名", "field_type": "str"},
                             {"name": "visit_date", "label_zh": "期望就诊日期", "field_type": "str"},
-                            {"name": "diagnosis", "label_zh": "接诊记录", "field_type": "str"},
+                            {"name": "diagnosis", "label_zh": "接诊记录", "field_type": "str", "default": ""},
                         ],
                         "initial_statuses": ["待分诊"],
                         "transitions": {"待分诊": ["已完成"], "已完成": []},
@@ -6365,6 +6365,2735 @@ def test_static_check_warns_sensitive_owner_rls_and_missing_active_staff_actors(
         svc.runtime.close()
 
 
+def test_pydantic_native_types_actor_ref_temporal_requiredness_and_export(tmp_path: Path) -> None:
+    """Verify Pydantic-native date/datetime/time/ActorRef + omitted-default requiredness, workspace reload, builder_export_python, snapshot & inbox display-name preview."""
+    import ast
+    import datetime
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology import ActorRef, ObjectType, OntologySpec
+    from open_ontology.spec import Actor, extract_actor_ref_meta
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.inbox import RoleInbox
+    from pydantic import BaseModel
+
+    # 1) Direct Pydantic M2 contract check for ActorRef & ActorRef['role']
+    class _DirectOrder(ObjectType):
+        __primary_key__ = "order_id"
+        order_id: str
+        tech: ActorRef["technician"]
+        reviewer: ActorRef | None = None
+        due_date: datetime.date
+
+    schema_direct = _DirectOrder.model_json_schema()
+    assert schema_direct["properties"]["tech"]["property_kind"] == "actor_ref"
+    assert schema_direct["properties"]["tech"]["actor_role"] == "technician"
+    assert set(schema_direct["required"]) == {"order_id", "tech", "due_date"}
+    assert extract_actor_ref_meta(_DirectOrder.model_fields["tech"]) == (True, "technician")
+    assert extract_actor_ref_meta(_DirectOrder.model_fields["reviewer"]) == (True, None)
+    assert extract_actor_ref_meta(_DirectOrder.model_fields["due_date"]) == (False, None)
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+
+        assert _mcp(
+            "builder_create_ontology",
+            {"model_id": "pydantic_native_fields", "title_zh": "工单原生类型", "starter": "blank_with_workcard"},
+        )["ok"]
+        # External or unknown actor_role rejected cleanly
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "受理台", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "technician", "label_zh": "维修工程师", "kind": "internal"},
+                    {"op": "add_role", "name": "customer", "label_zh": "客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                ]
+            },
+        )["ok"]
+        bad_ext_ref = _mcp(
+            "builder_apply_op",
+            {
+                "op": "add_object_type",
+                "name": "BadObj",
+                "label_zh": "错误对象",
+                "primary_key": "id",
+                "fields": [{"name": "assignee", "label_zh": "外部", "field_type": "actor_ref", "actor_role": "customer"}],
+            },
+        )
+        assert bad_ext_ref["ok"] is False
+
+        ok_batch = _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {
+                        "op": "add_object_type",
+                        "name": "RepairOrder",
+                        "label_zh": "维修工单",
+                        "primary_key": "order_id",
+                        "fields": [
+                            {"name": "customer_name", "label_zh": "客户姓名", "field_type": "str"},
+                            {"name": "service_date", "label_zh": "预约日期", "field_type": "date"},
+                            {"name": "scheduled_at", "label_zh": "上门时间", "field_type": "datetime", "default": None},
+                            {"name": "arrival_time", "label_zh": "期望时段时刻", "field_type": "time", "default": None},
+                            {"name": "assigned_tech", "label_zh": "指派技师", "field_type": "actor_ref", "actor_role": "technician", "default": None},
+                            {"name": "remark", "label_zh": "备注", "field_type": "str", "default": ""},
+                        ],
+                        "initial_statuses": ["待派单"],
+                        "transitions": {"待派单": ["已派单"], "已派单": []},
+                    },
+                    {
+                        "op": "add_field",
+                        "object_type": "RepairOrder",
+                        "field_name": "urgent_code",
+                        "label_zh": "加急确认码",
+                        "field_type": "str",
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "RepairOrder",
+                        "action_name": "create_repair",
+                        "label_zh": "提交报修",
+                        "write_fields": ["customer_name", "service_date", "scheduled_at", "arrival_time", "remark", "urgent_code"],
+                        "allowed_roles": ["desk"],
+                        "allowed_external_roles": ["customer"],
+                        "allow_external_origin": True,
+                    },
+                    {
+                        "op": "add_transition_action",
+                        "object_type": "RepairOrder",
+                        "action_name": "dispatch_repair",
+                        "label_zh": "派单指派",
+                        "from_statuses": ["待派单"],
+                        "to_status": "已派单",
+                        "write_fields": ["assigned_tech", "scheduled_at"],
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": False,
+                    },
+                ]
+            },
+        )
+        assert ok_batch["ok"] is True, ok_batch
+        assert _mcp(
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-desk-1", "display_name": "陈迎宾", "role": "desk", "clearance_tags": ["*"]},
+                    {"actor_id": "act-tech-1", "display_name": "刘志强", "role": "technician", "clearance_tags": ["*"]},
+                ],
+            },
+        )["ok"]
+
+        snap = srv._build_studio_snapshot(Actor(actor_id="act-admin", role="admin", clearance_tags={"*"}))
+        ot_meta = next(o for o in snap["object_types"] if o["name"] == "RepairOrder")
+        fmap = {f["name"]: f for f in ot_meta["fields"]}
+        assert fmap["customer_name"]["required"] is True
+        assert fmap["service_date"]["required"] is True
+        assert fmap["urgent_code"]["required"] is True
+        assert fmap["remark"]["required"] is False
+        assert fmap["scheduled_at"]["required"] is False
+        assert fmap["assigned_tech"]["is_actor_ref"] is True
+        assert fmap["assigned_tech"]["actor_role"] == "technician"
+
+        create_act = next(a for a in snap["actions"] if a["name"] == "create_repair")
+        c_req = set(create_act["params_schema"].get("required") or ())
+        assert c_req == {"customer_name", "service_date", "urgent_code"}
+        c_props = create_act["params_schema"]["properties"]
+        assert c_props["service_date"]["format"] == "date"
+        assert any(b.get("format") == "date-time" for b in c_props["scheduled_at"]["anyOf"])
+        assert any(b.get("format") == "time" for b in c_props["arrival_time"]["anyOf"])
+
+        disp_act = next(a for a in snap["actions"] if a["name"] == "dispatch_repair")
+        assert set(disp_act["params_schema"].get("required") or ()) == {"order_id", "assigned_tech", "scheduled_at"}
+        assert disp_act["params_schema"]["properties"]["assigned_tech"]["property_kind"] == "actor_ref"
+        assert disp_act["params_schema"]["properties"]["assigned_tech"]["actor_role"] == "technician"
+
+        # Verify inbox_items preview resolves ActorRef `actor_id` -> `display_name`
+        RoleInbox.send_message(
+            svc.runtime,
+            Actor(actor_id="act-desk-1", role="desk", clearance_tags={"*"}),
+            assignee_role="desk",
+            title="指派核对",
+            message="请指派刘志强",
+            requested_action="dispatch_repair",
+            requested_params={"order_id": "RO-0001", "assigned_tech": "act-tech-1", "scheduled_at": "2026-12-03T10:30:00"},
+        )
+        snap_inbox = srv._build_studio_snapshot(Actor(actor_id="act-admin", role="admin", clearance_tags={"*"}))
+        wi_preview = {p["key"]: p["value"] for p in snap_inbox["inbox_items"][0]["requested_params_preview"]}
+        assert wi_preview["assigned_tech"] == "刘志强"
+        assert wi_preview["scheduled_at"] == "2026-12-03 10:30"
+
+        from open_ontology.builder_mcp import _business_hint_for
+
+        clean_custom = _business_hint_for(
+            "PAST_APPOINTMENT_TIME",
+            "希望就诊时段已经过去，请改为今天之后的时段再确认预约。",
+        )
+        assert clean_custom == "希望就诊时段已经过去，请改为今天之后的时段再确认预约。"
+        assert "业务模型校验" not in clean_custom and "规则参数" not in clean_custom
+        tech_fallback = _business_hint_for("CUSTOM_ERR", "ValueError: pydantic traceback json")
+        assert "业务模型校验" not in tech_fallback and "ValueError" not in tech_fallback
+
+        # Verify lossless reload from workspace.json preserves requiredness & Pydantic native types!
+        assert _mcp("builder_switch_ontology", {"model_id": "pydantic_native_fields"})["ok"]
+        reloaded_ot = svc.runtime.spec.object_types["RepairOrder"]
+        assert reloaded_ot.model_fields["customer_name"].is_required() is True
+        assert reloaded_ot.model_fields["service_date"].is_required() is True
+        assert reloaded_ot.model_fields["remark"].is_required() is False
+        assert extract_actor_ref_meta(reloaded_ot.model_fields["assigned_tech"]) == (True, "technician")
+
+        # Verify builder_export_python generates valid runnable Python preserving datetime & ActorRef
+        import importlib.util
+        import sys as _sys
+
+        exp = _mcp("builder_export_python", {"include_handoff_doc": False})
+        assert exp["ok"] is True
+        ast.parse(exp["code"])
+        exp_path = tmp_path / "exported_pydantic_native.py"
+        exp_path.write_text(exp["code"], encoding="utf-8")
+        mod_spec = importlib.util.spec_from_file_location("exported_pydantic_native", exp_path)
+        assert mod_spec is not None and mod_spec.loader is not None
+        exp_mod = importlib.util.module_from_spec(mod_spec)
+        _sys.modules["exported_pydantic_native"] = exp_mod
+        try:
+            mod_spec.loader.exec_module(exp_mod)
+            exported_spec = exp_mod.build_pydantic_native_fields_ontology()
+            exp_cls = exported_spec.object_types["RepairOrder"]
+            assert exp_cls.model_fields["service_date"].is_required() is True
+            assert exp_cls.model_fields["remark"].is_required() is False
+            assert extract_actor_ref_meta(exp_cls.model_fields["assigned_tech"]) == (True, "technician")
+        finally:
+            _sys.modules.pop("exported_pydantic_native", None)
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_one_hour_timeout_defaults_and_dsh_patch_alignment(tmp_path: Path) -> None:
+    import yaml
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.builder_mcp import BuilderMCPServer
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+        try:
+            assert srv.simtest_timeout_seconds == 3600.0
+            tools = srv.list_tools()
+            assert {t["name"] for t in tools} == EXPECTED_BUILDER_TOOLS
+            sim_tool = next(t for t in tools if t["name"] == "builder_simtest_run")
+            props = sim_tool["inputSchema"]["properties"]
+            for key in (
+                "job_op",
+                "job_id",
+                "wait_seconds",
+                "timeout_seconds",
+                "instance_id",
+                "source_instance_id",
+            ):
+                assert key in props, f"missing {key} in builder_simtest_run schema"
+            assert props["job_op"]["enum"] == ["run", "start", "wait", "status", "cancel"]
+
+            patch_cfg = yaml.safe_load(
+                (REPO_ROOT / "docs" / "builder_dsh_patch.example.yml").read_text(encoding="utf-8")
+            )
+            mcp_entry = next(
+                item
+                for entry in patch_cfg
+                if isinstance(entry, dict)
+                for item in (entry.get("insert") or ())
+                if isinstance(item, dict) and item.get("id") == "mcp-openontology-builder"
+            )
+            assert mcp_entry["config"]["toolCallTimeoutMs"] == 3600000
+
+            _mcp = lambda tool, args: json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+            assert _mcp(
+                "builder_create_ontology",
+                {"model_id": "sim_iso_dir", "title_zh": "仿真目录隔离", "starter": "blank_with_workcard"},
+            )["ok"]
+            assert _mcp(
+                "builder_manage_instances",
+                {"op": "clone", "source_instance_id": "main", "instance_id": "scratch"},
+            )["ok"]
+            scratch_db = tmp_path / "ontologies" / "sim_iso_dir" / "instances" / "scratch.db"
+            before_bytes = scratch_db.read_bytes()
+
+            _iso_svc, iso_rt, sim_iid, src_iid, _mid, sim_db_path, _fp = srv._prepare_isolated_sim_service(
+                sim_instance_id="scratch",
+                source_instance_id="main",
+            )
+            try:
+                assert sim_iid == "scratch"
+                assert src_iid == "main"
+                assert sim_db_path is not None
+                assert sim_db_path.parent.name == ".sim_jobs"
+                assert sim_db_path != scratch_db
+            finally:
+                iso_rt.close()
+                if sim_db_path is not None:
+                    srv._unlink_sqlite_files(sim_db_path)
+            assert scratch_db.read_bytes() == before_bytes
+        finally:
+            srv.close()
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_async_isolated_ledger_allows_concurrent_builder_model_edits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.simulation_test import OntologySimulationTester
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+        _mcp = lambda tool, args: json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+        try:
+            assert _mcp(
+                "builder_create_ontology",
+                {"model_id": "async_sim_demo", "title_zh": "并行建模仿真", "starter": "blank_with_workcard"},
+            )["ok"]
+            assert _mcp(
+                "builder_apply_batch",
+                {
+                    "ops": [
+                        {"op": "add_role", "name": "desk", "label_zh": "受理台", "kind": "internal"},
+                        {
+                            "op": "add_object_type",
+                            "name": "Ticket",
+                            "label_zh": "服务单",
+                            "primary_key": "ticket_id",
+                            "fields": [{"name": "summary", "label_zh": "摘要", "field_type": "str"}],
+                            "initial_statuses": ["新建"],
+                            "transitions": {"新建": []},
+                        },
+                        {
+                            "op": "add_create_action",
+                            "object_type": "Ticket",
+                            "action_name": "create_ticket",
+                            "label_zh": "创建服务单",
+                            "write_fields": ["summary"],
+                            "allowed_roles": ["desk"],
+                        },
+                    ]
+                },
+            )["ok"]
+            assert _mcp(
+                "builder_seed_sample",
+                {"object_type": "Ticket", "records": [{"ticket_id": "TK-1", "summary": "初始样本"}]},
+            )["ok"]
+            assert _mcp(
+                "builder_manage_instances",
+                {"op": "clone", "source_instance_id": "main", "instance_id": "scratch"},
+            )["ok"]
+
+            scratch_db = tmp_path / "ontologies" / "async_sim_demo" / "instances" / "scratch.db"
+            scratch_before = scratch_db.read_bytes()
+
+            started_ev = threading.Event()
+            release_ev = threading.Event()
+            observed: dict[str, Any] = {}
+
+            def _gated_run_simulation(self_tester, req, *, caller_actor=None):
+                observed["ops_count"] = len(self_tester.service.builder_workspace.list_ops())
+                observed["has_urgent_level"] = (
+                    "urgent_level" in self_tester.service.runtime.spec.object_types["Ticket"].model_fields
+                )
+                observed["record_count"] = len(self_tester.service.runtime.list_objects("Ticket"))
+                started_ev.set()
+                assert release_ev.wait(timeout=10.0)
+                return {
+                    "ok": True,
+                    "mode": req.mode,
+                    "verdicts": [
+                        {
+                            "scenario_id": "sc_1",
+                            "title_zh": "主链路验证",
+                            "verdict": {
+                                "overall_verdict": "PASS",
+                                "hard_oracle": {"passed": True, "checks": []},
+                                "subjective_judge": {
+                                    "score": 96,
+                                    "rationale_zh": "通过",
+                                    "modeling_suggestions": [],
+                                },
+                            },
+                        }
+                    ],
+                    "coverage": {
+                        "covered_count": 4,
+                        "total_count": 4,
+                        "coverage_pct": 100,
+                        "dimensions": [],
+                    },
+                    "missing_invariant_suspects": [],
+                }
+
+            monkeypatch.setattr(OntologySimulationTester, "run_simulation", _gated_run_simulation)
+
+            start_res = _mcp("builder_simtest_run", {"job_op": "start", "mode": "full"})
+            assert start_res["ok"] is True
+            assert start_res["status"] == "running"
+            assert start_res["timeout_seconds"] == 3600.0
+            assert start_res["sim_instance_id"].startswith("sim_")
+            job_id = start_res["job_id"]
+            assert job_id.startswith("simjob_")
+
+            assert started_ev.wait(timeout=5.0)
+            t0 = time.monotonic()
+            wait_zero = _mcp(
+                "builder_simtest_run",
+                {"job_op": "wait", "job_id": job_id, "wait_seconds": 0},
+            )
+            assert time.monotonic() - t0 < 2.0
+            assert wait_zero["status"] == "running"
+
+            # Concurrently edit model on main Builder while background simtest runs on frozen snapshot
+            edit_res = _mcp(
+                "builder_apply_op",
+                {
+                    "op": "add_field",
+                    "object_type": "Ticket",
+                    "field_name": "urgent_level",
+                    "label_zh": "紧急程度",
+                    "field_type": "str",
+                    "default": "normal",
+                },
+            )
+            assert edit_res["ok"] is True
+            assert "urgent_level" in svc.runtime.spec.object_types["Ticket"].model_fields
+            assert observed["has_urgent_level"] is False
+            assert observed["record_count"] == 1
+
+            release_ev.set()
+            done_res = _mcp(
+                "builder_simtest_run",
+                {"job_op": "wait", "job_id": job_id, "wait_seconds": 10},
+            )
+            assert done_res["status"] == "completed"
+            assert done_res["verdict"] == "PASS"
+            assert done_res["overall_verdict"] == "PASS"
+            assert done_res["primary_fingerprint_unchanged"] is True
+            assert done_res["sim_instance_id"] == start_res["sim_instance_id"]
+            assert scratch_db.read_bytes() == scratch_before
+            sim_dir = tmp_path / "ontologies" / "async_sim_demo" / "instances" / ".sim_jobs"
+            assert list(sim_dir.glob("*.db")) == []
+        finally:
+            srv.close()
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_async_job_cancel_and_status_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.simulation_test import OntologySimulationTester
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+        _mcp = lambda tool, args: json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+        try:
+            assert _mcp(
+                "builder_create_ontology",
+                {"model_id": "cancel_sim_demo", "title_zh": "取消仿真任务", "starter": "blank_with_workcard"},
+            )["ok"]
+
+            started_ev = threading.Event()
+            release_ev = threading.Event()
+
+            def _slow_run_simulation(self_tester, req, *, caller_actor=None):
+                started_ev.set()
+                release_ev.wait(timeout=10.0)
+                return {
+                    "ok": True,
+                    "mode": req.mode,
+                    "verdicts": [],
+                    "coverage": {"covered_count": 0, "total_count": 0, "coverage_pct": 100, "dimensions": []},
+                }
+
+            monkeypatch.setattr(OntologySimulationTester, "run_simulation", _slow_run_simulation)
+
+            start_res = _mcp("builder_simtest_run", {"job_op": "start", "mode": "full"})
+            job_id = start_res["job_id"]
+            assert started_ev.wait(timeout=5.0)
+
+            st_list = _mcp("builder_simtest_run", {"job_op": "status"})
+            assert st_list["ok"] is True
+            assert st_list["active_count"] >= 1
+            assert any(j["job_id"] == job_id for j in st_list["jobs"])
+
+            can_res = _mcp("builder_simtest_run", {"job_op": "cancel", "job_id": job_id})
+            assert can_res["ok"] is True
+            assert can_res["status"] == "cancelled"
+            assert can_res["cancel_requested"] is True
+
+            release_ev.set()
+            rec = srv._simtest_jobs[job_id]
+            if rec.thread is not None:
+                rec.thread.join(timeout=5.0)
+
+            st_after = _mcp("builder_simtest_run", {"job_op": "status", "job_id": job_id})
+            assert st_after["status"] == "cancelled"
+        finally:
+            srv.close()
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_live_meta_exposes_active_model_and_running_simtest_jobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.simulation_test import OntologySimulationTester
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        err_c, res_c = _call_tool(
+            client,
+            "builder_create_ontology",
+            {
+                "model_id": "live_meta_sim",
+                "title_zh": "实时元数据模型",
+                "starter": "blank_with_workcard",
+            },
+        )
+        assert err_c is False and res_c["ok"] is True
+        err_b, res_b = _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {
+                        "op": "add_role",
+                        "name": "desk",
+                        "label_zh": "接待台",
+                        "kind": "internal",
+                        "accepts_external": True,
+                    },
+                    {
+                        "op": "add_role",
+                        "name": "customer",
+                        "label_zh": "客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                    },
+                ]
+            },
+        )
+        assert err_b is False and res_b["ok"] is True
+
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+
+        def _gated_run_simulation(self_tester, req, *, caller_actor=None):
+            started_ev.set()
+            assert release_ev.wait(timeout=10.0)
+            return {
+                "ok": True,
+                "mode": req.mode,
+                "verdicts": [],
+                "coverage": {
+                    "covered_count": 2,
+                    "total_count": 2,
+                    "coverage_pct": 100,
+                    "dimensions": [],
+                },
+                "missing_invariant_suspects": [],
+            }
+
+        monkeypatch.setattr(OntologySimulationTester, "run_simulation", _gated_run_simulation)
+
+        err_s, start_res = _call_tool(
+            client,
+            "builder_simtest_run",
+            {"job_op": "start", "mode": "full"},
+        )
+        assert err_s is False and start_res["status"] == "running"
+        job_id = start_res["job_id"]
+        assert started_ev.wait(timeout=5.0)
+
+        meta_running = client.get("/api/builder/live-meta").json()
+        assert meta_running["ok"] is True
+        assert meta_running["model_id"] == "live_meta_sim"
+        assert meta_running["title_zh"] == "实时元数据模型"
+        assert meta_running["active_instance_id"] == "main"
+        assert meta_running["has_external_roles"] is True
+        assert meta_running["active_simtest_count"] == 1
+        assert meta_running["active_simtest_jobs"][0]["job_id"] == job_id
+        assert meta_running["latest_simtest_job"]["job_id"] == job_id
+        assert meta_running["latest_simtest_job"]["status"] == "running"
+
+        release_ev.set()
+        err_w, wait_res = _call_tool(
+            client,
+            "builder_simtest_run",
+            {"job_op": "wait", "job_id": job_id, "wait_seconds": 10},
+        )
+        assert err_w is False and wait_res["status"] == "completed"
+
+        meta_done = client.get("/api/builder/live-meta").json()
+        assert meta_done["active_simtest_count"] == 0
+        assert meta_done["active_simtest_jobs"] == []
+        assert meta_done["latest_simtest_job"]["job_id"] == job_id
+        assert meta_done["latest_simtest_job"]["status"] == "completed"
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_studio_fields_add_delete_pydantic_types_and_required_optional(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    import datetime
+    import importlib.util
+    import sys as _sys
+    from decimal import Decimal
+    from uuid import UUID
+    from pydantic import AnyUrl
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.design import run_design_check
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        err_c, res_c = _call_tool(
+            client,
+            "builder_create_ontology",
+            {
+                "model_id": "pydantic_studio_fields",
+                "title_zh": "字段与Pydantic类型测试",
+                "starter": "blank_with_workcard",
+            },
+        )
+        assert err_c is False and res_c["ok"] is True
+        err_b, res_b = _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {
+                        "op": "add_role",
+                        "name": "desk",
+                        "label_zh": "受理台",
+                        "kind": "internal",
+                        "accepts_external": True,
+                    },
+                    {
+                        "op": "add_role",
+                        "name": "customer",
+                        "label_zh": "客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "Order",
+                        "label_zh": "服务单",
+                        "primary_key": "order_id",
+                        "fields": [
+                            {"name": "title", "label_zh": "标题", "field_type": "str", "required": True},
+                            {"name": "note", "label_zh": "备注", "field_type": "str", "required": False},
+                        ],
+                        "initial_statuses": ["新建"],
+                        "transitions": {"新建": ["已完成"], "已完成": []},
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "Order",
+                        "action_name": "create_order",
+                        "label_zh": "创建服务单",
+                        "allowed_roles": ["desk"],
+                        "allowed_external_roles": ["customer"],
+                        "allow_external_origin": True,
+                    },
+                    {
+                        "op": "add_transition_action",
+                        "object_type": "Order",
+                        "action_name": "complete_order",
+                        "label_zh": "完成服务单",
+                        "from_statuses": ["新建"],
+                        "to_status": "已完成",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": False,
+                    },
+                ]
+            },
+        )
+        assert err_b is False and res_b["ok"] is True, res_b
+        err_act, _ = _call_tool(
+            client,
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-desk-1", "display_name": "李受理", "role": "desk", "clearance_tags": ["*"]},
+                    {"actor_id": "act-cust-1", "display_name": "王客户", "role": "customer", "clearance_tags": ["*"]},
+                ],
+            },
+        )
+        assert err_act is False
+        err_seed, _ = _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "Order",
+                "records": [{"order_id": "ORD-001", "title": "首批记录", "note": "初始", "status": "新建"}],
+            },
+        )
+        assert err_seed is False
+
+        # 1) Protected PK and status fields cannot be deleted
+        for protected_name in ("order_id", "status"):
+            prot_resp = client.post(
+                "/api/builder/studio/fields",
+                json={"op": "remove", "object_type": "Order", "field_name": protected_name},
+            )
+            assert prot_resp.status_code == 400
+            assert prot_resp.json()["error_code"] == "INVALID_PARAMETER"
+
+        # 2) Required Decimal field auto-backfills existing seeded records when backfill omitted
+        dec_resp = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "Order",
+                "field_name": "tax_rate",
+                "label_zh": "税率",
+                "field_type": "Decimal",
+                "required": True,
+                "non_negative": True,
+            },
+        )
+        assert dec_resp.status_code == 200, dec_resp.text
+        dec_json = dec_resp.json()
+        assert dec_json["backfilled_records"] == 1
+        order_cls = svc.runtime.spec.object_types["Order"]
+        assert order_cls.model_fields["tax_rate"].is_required() is True
+        assert order_cls.model_fields["tax_rate"].annotation is Decimal
+
+        # 3) Required date field on populated ledger rejects without backfill without mutating spec
+        bad_date_resp = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "Order",
+                "field_name": "due_date",
+                "label_zh": "交付日期",
+                "field_type": "date",
+                "required": True,
+            },
+        )
+        assert bad_date_resp.status_code == 400
+        assert bad_date_resp.json()["error_code"] == "BACKFILL_REQUIRED"
+        assert "due_date" not in svc.runtime.spec.object_types["Order"].model_fields
+
+        ok_date_resp = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "Order",
+                "field_name": "due_date",
+                "label_zh": "交付日期",
+                "field_type": "date",
+                "required": True,
+                "backfill_value": "2026-12-03",
+            },
+        )
+        assert ok_date_resp.status_code == 200, ok_date_resp.text
+        assert ok_date_resp.json()["backfilled_records"] == 1
+        assert svc.runtime.spec.object_types["Order"].model_fields["due_date"].is_required() is True
+        assert svc.runtime.spec.object_types["Order"].model_fields["due_date"].annotation is datetime.date
+
+        # 4) Deferred AddCreateActionOp now enforces the newly added required fields!
+        err_rp_miss, res_rp_miss = _call_tool(
+            client,
+            "builder_roleplay",
+            {
+                "mode": "execute_action",
+                "actor_id": "act-desk-1",
+                "action_name": "create_order",
+                "params": {"title": "缺必填字段"},
+            },
+        )
+        assert err_rp_miss is True or res_rp_miss.get("accepted") is False
+
+        err_rp_ok, res_rp_ok = _call_tool(
+            client,
+            "builder_roleplay",
+            {
+                "mode": "execute_action",
+                "actor_id": "act-desk-1",
+                "action_name": "create_order",
+                "params": {
+                    "title": "完整新单",
+                    "tax_rate": "0.13",
+                    "due_date": "2026-12-10",
+                },
+            },
+        )
+        assert err_rp_ok is False and res_rp_ok["accepted"] is True, res_rp_ok
+
+        # 5) Remaining Pydantic primary types (required + optional with defaults)
+        extra_cases = [
+            {"field_name": "cnt", "label_zh": "数量", "field_type": "int", "required": True, "non_negative": True},
+            {"field_name": "score", "label_zh": "评分", "field_type": "float", "required": False, "default": 4.5},
+            {"field_name": "vip_flag", "label_zh": "加急", "field_type": "bool", "required": False, "default": True},
+            {"field_name": "created_dt", "label_zh": "建档时间", "field_type": "datetime", "required": True, "backfill_value": "2026-12-03T09:00:00"},
+            {"field_name": "cutoff_tm", "label_zh": "截止时刻", "field_type": "time", "required": False, "default": "18:30:00"},
+            {"field_name": "trace_uuid", "label_zh": "追踪UUID", "field_type": "UUID", "required": True, "backfill_value": "550e8400-e29b-41d4-a716-446655440000"},
+            {"field_name": "doc_url", "label_zh": "文档链接", "field_type": "AnyUrl", "required": False, "default": "https://example.com/doc"},
+            {"field_name": "tags", "label_zh": "标签列表", "field_type": "list[str]", "required": False, "default": "vip,加急"},
+            {"field_name": "attrs", "label_zh": "扩展属性", "field_type": "dict[str, Any]", "required": False, "default": '{"region":"north"}'},
+            {"field_name": "owner_ref", "label_zh": "负责人", "field_type": "actor_ref", "actor_role": "desk", "required": False},
+        ]
+        for case in extra_cases:
+            add_r = client.post(
+                "/api/builder/studio/fields",
+                json={"op": "add", "object_type": "Order", **case},
+            )
+            assert add_r.status_code == 200, (case, add_r.text)
+
+        cur_fields = svc.runtime.spec.object_types["Order"].model_fields
+        assert cur_fields["cnt"].is_required() is True and cur_fields["cnt"].annotation is int
+        assert cur_fields["score"].is_required() is False and cur_fields["score"].annotation is float
+        assert cur_fields["vip_flag"].is_required() is False and cur_fields["vip_flag"].annotation is bool
+        assert cur_fields["created_dt"].is_required() is True and cur_fields["created_dt"].annotation is datetime.datetime
+        assert cur_fields["cutoff_tm"].is_required() is False and cur_fields["cutoff_tm"].annotation is datetime.time
+        assert cur_fields["trace_uuid"].is_required() is True and cur_fields["trace_uuid"].annotation is UUID
+        assert cur_fields["doc_url"].is_required() is False and cur_fields["doc_url"].annotation is AnyUrl
+        assert cur_fields["tags"].is_required() is False and cur_fields["tags"].default_factory() == ["vip", "加急"]
+        assert cur_fields["attrs"].is_required() is False and cur_fields["attrs"].default_factory() == {"region": "north"}
+        assert cur_fields["owner_ref"].is_required() is False
+
+        # 6) Delete field removes from schema and stored rows cleanly
+        del_resp = client.post(
+            "/api/builder/studio/fields",
+            json={"op": "remove", "object_type": "Order", "field_name": "doc_url"},
+        )
+        assert del_resp.status_code == 200, del_resp.text
+        assert "doc_url" not in svc.runtime.spec.object_types["Order"].model_fields
+        assert all("doc_url" not in row.data for row in svc.runtime.load_all("Order"))
+
+        # 7) Exported Python compiles cleanly and passes run_design_check
+        err_exp, exp_res = _call_tool(client, "builder_export_python", {"include_handoff_doc": False})
+        assert err_exp is False and exp_res["ok"] is True
+        ast.parse(exp_res["code"])
+        exp_path = tmp_path / "exported_pydantic_studio.py"
+        exp_path.write_text(exp_res["code"], encoding="utf-8")
+        mod_spec = importlib.util.spec_from_file_location("exported_pydantic_studio", exp_path)
+        assert mod_spec is not None and mod_spec.loader is not None
+        exp_mod = importlib.util.module_from_spec(mod_spec)
+        _sys.modules["exported_pydantic_studio"] = exp_mod
+        try:
+            mod_spec.loader.exec_module(exp_mod)
+            exp_ot = exp_mod.build_pydantic_studio_fields_ontology().object_types["Order"]
+            assert exp_ot.model_fields["tax_rate"].is_required() is True
+            assert exp_ot.model_fields["trace_uuid"].annotation is UUID
+            assert exp_ot.model_fields["tags"].default_factory() == ["vip", "加急"]
+        finally:
+            _sys.modules.pop("exported_pydantic_studio", None)
+        monkeypatch.syspath_prepend(str(exp_path.parent))
+        dc = run_design_check(blueprints=["exported_pydantic_studio:spec"])
+        assert dc["ok"] is True, dc
+
+        # 8) Run quick simulation test after model & field changes
+        err_sim, sim_res = _call_tool(client, "builder_simtest_run", {"mode": "quick"})
+        assert err_sim is False and sim_res["ok"] is True, sim_res
+        assert sim_res["primary_fingerprint_unchanged"] is True
+        assert all(s["hard_oracle_passed"] for s in sim_res["scenario_results"])
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_relationship_types_composition_multi_ref_codegen_and_simtest(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify relationship data types across M2/M1/M0, Python export, and quick simulation."""
+    import ast
+    import importlib.util
+    import sys as _sys
+    from decimal import Decimal
+    from fastapi.testclient import TestClient
+    from open_ontology.blueprint import export_spec_blueprint
+    from open_ontology.builder_mcp import BuilderMCPServer, create_builder_mcp_router
+    from open_ontology.console_server import create_console_app
+    from open_ontology.design import run_design_check
+    from open_ontology.spec import ObjectProperty, OntologyObject, OntologySpec
+    from examples.enterprise_console_app import build_console_service
+
+    # 1) M2 Orthogonality: composition=True must stay completely distinct from FDE owned=False
+    m2_spec = OntologySpec()
+
+    @m2_spec.object_type(primary_key="parent_id")
+    class M2Parent(OntologyObject):
+        parent_id: str
+        title: str = ""
+
+    @m2_spec.object_type(primary_key="line_id")
+    class M2Line(OntologyObject):
+        line_id: str
+        parent_id: ObjectProperty.composed_of(M2Parent)
+        qty: int = 1
+
+    prop_decl = m2_spec.get_object_type_def("M2Line").object_properties["parent_id"]
+    assert prop_decl.composition is True
+    assert prop_decl.owned is False
+    m2_bp = export_spec_blueprint(m2_spec)
+    line_bp = next(o for o in m2_bp.object_types if o.name == "M2Line")
+    rel_bp = next(r for r in line_bp.relations if r.field == "parent_id")
+    assert rel_bp.composition is True and rel_bp.owned is False and rel_bp.required is True
+
+    # 2) Live Builder Service + Studio Fields API for object_ref, object_ref_multi, child_detail
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+
+        err_cr, res_cr = _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "rel_types_studio", "title_zh": "关系类型工坊", "starter": "blank_with_workcard"},
+        )
+        assert err_cr is False and res_cr["ok"] is True, res_cr
+
+        err_b, res_b = _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {
+                        "op": "add_role",
+                        "name": "buyer",
+                        "label_zh": "采购专员",
+                        "kind": "internal",
+                        "accepts_external": True,
+                    },
+                    {
+                        "op": "add_role",
+                        "name": "client",
+                        "label_zh": "外部客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["buyer"],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "CatalogItem",
+                        "label_zh": "目录物料",
+                        "primary_key": "item_id",
+                        "fields": [{"name": "item_name", "label_zh": "物料名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "ServiceTag",
+                        "label_zh": "服务标签",
+                        "primary_key": "tag_id",
+                        "fields": [{"name": "tag_name", "label_zh": "标签名", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "ZoneScope",
+                        "label_zh": "所属区域",
+                        "primary_key": "zone_id",
+                        "fields": [{"name": "zone_name", "label_zh": "区域名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "WorkOrder",
+                        "label_zh": "采购单",
+                        "primary_key": "order_id",
+                        "fields": [{"name": "subject", "label_zh": "单据主题", "field_type": "str", "required": True}],
+                        "initial_statuses": ["草稿"],
+                        "transitions": {"草稿": ["已确认"], "已确认": []},
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "WorkOrder",
+                        "action_name": "create_work_order",
+                        "label_zh": "创建采购单",
+                        "allowed_roles": ["buyer"],
+                        "allowed_external_roles": ["client"],
+                        "allow_external_origin": True,
+                    },
+                    {
+                        "op": "add_transition_action",
+                        "object_type": "WorkOrder",
+                        "action_name": "confirm_work_order",
+                        "label_zh": "确认采购单",
+                        "from_statuses": ["草稿"],
+                        "to_status": "已确认",
+                        "allowed_roles": ["buyer"],
+                        "allow_external_origin": False,
+                    },
+                ]
+            },
+        )
+        assert err_b is False and res_b["ok"] is True, res_b
+
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [{"actor_id": "act-buyer-1", "display_name": "周明", "role": "buyer", "clearance_tags": ["*"]}],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "CatalogItem",
+                "records": [
+                    {"item_id": "MAT-1", "item_name": "特种轴承"},
+                    {"item_id": "MAT-2", "item_name": "密封圈"},
+                ],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "ServiceTag",
+                "records": [
+                    {"tag_id": "TAG-A", "tag_name": "加急"},
+                    {"tag_id": "TAG-B", "tag_name": "质保"},
+                ],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "ZoneScope",
+                "records": [{"zone_id": "ZN-1", "zone_name": "华东区"}],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "WorkOrder",
+                "records": [{"order_id": "WO-1", "subject": "首批采购", "status": "草稿"}],
+            },
+        )[0]
+
+        # 2a) Required single object_ref requires valid target backfill on populated WorkOrder
+        r_single_miss = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_name": "main_item",
+                "label_zh": "主物料",
+                "field_type": "object_ref",
+                "target_object_type": "CatalogItem",
+                "required": True,
+            },
+        )
+        assert r_single_miss.status_code == 400 and r_single_miss.json()["error_code"] == "BACKFILL_REQUIRED"
+
+        r_single_ok = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_name": "main_item",
+                "label_zh": "主物料",
+                "field_type": "object_ref",
+                "target_object_type": "CatalogItem",
+                "required": True,
+                "backfill_value": "MAT-1",
+            },
+        )
+        assert r_single_ok.status_code == 200, r_single_ok.text
+        assert r_single_ok.json()["backfilled_records"] == 1
+        assert svc.runtime.load_object("WorkOrder", "WO-1").data["main_item"] == "MAT-1"
+
+        # 2b) Optional self-reference & RLS single link
+        r_self = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_name": "parent_wo",
+                "label_zh": "前置采购单",
+                "field_type": "object_ref",
+                "target_object_type": "WorkOrder",
+                "required": False,
+            },
+        )
+        assert r_self.status_code == 200, r_self.text
+
+        r_rls = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_name": "zone_ref",
+                "label_zh": "所属区域",
+                "field_type": "object_ref",
+                "target_object_type": "ZoneScope",
+                "required": False,
+                "is_security_tag": True,
+            },
+        )
+        assert r_rls.status_code == 200, r_rls.text
+        assert "zone_ref" in svc.runtime.spec.get_object_type_def("WorkOrder").security_tag_fields
+
+        # 2c) Required multi object_ref_multi enforces min_length=1 & backfills tuple
+        r_multi_ok = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_name": "tags",
+                "label_zh": "关联标签",
+                "field_type": "object_ref_multi",
+                "target_object_type": "ServiceTag",
+                "required": True,
+                "backfill_value": ["TAG-A", "TAG-B"],
+            },
+        )
+        assert r_multi_ok.status_code == 200, r_multi_ok.text
+        assert list(svc.runtime.load_object("WorkOrder", "WO-1").data["tags"]) == ["TAG-A", "TAG-B"]
+
+        # Verify create_work_order rejects empty multi-link ([]) and accepts valid multi-link
+        err_empty_ml, res_empty_ml = _call_tool(
+            client,
+            "builder_roleplay",
+            {
+                "mode": "execute_action",
+                "actor_id": "act-buyer-1",
+                "action_name": "create_work_order",
+                "params": {"subject": "缺标签单", "main_item": "MAT-1", "tags": []},
+            },
+        )
+        assert err_empty_ml is True or res_empty_ml.get("accepted") is False, res_empty_ml
+
+        # 2d) 1:N child_detail on-the-fly creates child ObjectType WITHOUT dummy create action (Decision 2)
+        r_child = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_type": "child_detail",
+                "child_mode": "new",
+                "new_child_label_zh": "采购单明细",
+            },
+        )
+        assert r_child.status_code == 200, r_child.text
+        ch_data = r_child.json()
+        child_ot = ch_data["child_object_type"]
+        child_fk = ch_data["child_field_name"]
+        assert child_ot in svc.runtime.spec.object_types
+        # Decision 2: no auto-created create action yet
+        assert not [
+            a
+            for a in ch_data["studio_snapshot"]["actions"]
+            if a["primary_object_type"] == child_ot and a["action_kind"] == "create"
+        ]
+        parent_snap = next(o for o in ch_data["studio_snapshot"]["object_types"] if o["name"] == "WorkOrder")
+        assert any(cd["child_object_type"] == child_ot for cd in parent_snap["child_details"])
+
+        # Add child numeric field then test ensure_child_create_action + child row commit
+        r_ch_qty = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": child_ot,
+                "field_name": "unit_price",
+                "label_zh": "单价",
+                "field_type": "Decimal",
+                "required": True,
+                "non_negative": True,
+            },
+        )
+        assert r_ch_qty.status_code == 200, r_ch_qty.text
+
+        r_ensure = client.post(
+            "/api/builder/studio/fields",
+            json={"op": "ensure_child_create_action", "object_type": child_ot},
+        )
+        assert r_ensure.status_code == 200 and r_ensure.json()["created"] is True
+        child_create_act = r_ensure.json()["action_name"]
+        # Second call is idempotent
+        r_ensure2 = client.post(
+            "/api/builder/studio/fields",
+            json={"op": "ensure_child_create_action", "object_type": child_ot},
+        )
+        assert r_ensure2.status_code == 200 and r_ensure2.json()["created"] is False
+
+        err_child_row, res_child_row = _call_tool(
+            client,
+            "builder_roleplay",
+            {
+                "mode": "execute_action",
+                "actor_id": "act-buyer-1",
+                "action_name": child_create_act,
+                "params": {child_fk: "WO-1", "unit_price": "98.50"},
+            },
+        )
+        assert err_child_row is False and res_child_row["accepted"] is True, res_child_row
+
+        # 2e) Strategy A detach (Option A): create second child and detach -> child ObjectType preserved!
+        r_child2 = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "WorkOrder",
+                "field_type": "child_detail",
+                "child_mode": "new",
+                "new_child_label_zh": "交付条目",
+            },
+        )
+        assert r_child2.status_code == 200, r_child2.text
+        c2_ot = r_child2.json()["child_object_type"]
+        c2_fk = r_child2.json()["child_field_name"]
+        r_det = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "remove",
+                "object_type": "WorkOrder",
+                "detach_child_object_type": c2_ot,
+                "field_name": c2_fk,
+            },
+        )
+        assert r_det.status_code == 200, r_det.text
+        assert c2_ot in svc.runtime.spec.object_types
+        assert c2_fk not in svc.runtime.spec.object_types[c2_ot].model_fields
+
+        # 3) Python codegen includes ObjectProperty.composed_of + min_length=1 & passes design check
+        err_exp, exp_res = _call_tool(client, "builder_export_python", {"include_handoff_doc": False})
+        assert err_exp is False and exp_res["ok"] is True
+        assert f"ObjectProperty.composed_of('WorkOrder')" in exp_res["code"]
+        assert "Field(..., min_length=1)" in exp_res["code"]
+        ast.parse(exp_res["code"])
+        exp_path = tmp_path / "exported_rel_studio.py"
+        exp_path.write_text(exp_res["code"], encoding="utf-8")
+        mod_spec = importlib.util.spec_from_file_location("exported_rel_studio", exp_path)
+        assert mod_spec is not None and mod_spec.loader is not None
+        exp_mod = importlib.util.module_from_spec(mod_spec)
+        _sys.modules["exported_rel_studio"] = exp_mod
+        try:
+            mod_spec.loader.exec_module(exp_mod)
+            built_exp = exp_mod.build_rel_types_studio_ontology()
+            assert built_exp.get_object_type_def(child_ot).object_properties[child_fk].composition is True
+            assert built_exp.get_object_type_def(child_ot).object_properties[child_fk].owned is True
+            assert Decimal(str(svc.runtime.load_all(child_ot)[0].data["unit_price"])) == Decimal("98.50")
+        finally:
+            _sys.modules.pop("exported_rel_studio", None)
+        monkeypatch.syspath_prepend(str(exp_path.parent))
+        dc = run_design_check(blueprints=["exported_rel_studio:spec"])
+        assert dc["ok"] is True, dc
+
+        # 4) Quick simulation on relationship-rich model (single ref, multi ref, self-ref, 1:N child)
+        err_sim, sim_res = _call_tool(client, "builder_simtest_run", {"mode": "quick"})
+        assert err_sim is False and sim_res["ok"] is True, sim_res
+        assert sim_res["primary_fingerprint_unchanged"] is True
+        assert sim_res["overall_verdict"] == "PASS", sim_res
+        assert all(s["hard_oracle_passed"] for s in sim_res["scenario_results"])
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simulation_discovers_external_create_when_target_table_is_empty(tmp_path: Path) -> None:
+    """Ratchet: happy_path & depletion turn plans must synthesize external create_po even with 0 seeded parent rows."""
+    from fastapi.testclient import TestClient
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "empty_parent_sim", "title_zh": "空主表外部建单探测", "starter": "blank_with_workcard"},
+        )[0]
+        err_b, res_b = _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "buyer", "label_zh": "采购专员", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "vendor", "label_zh": "外部需求方", "kind": "external", "allowed_target_roles": ["buyer"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "Supplier",
+                        "label_zh": "供应商",
+                        "primary_key": "sup_id",
+                        "fields": [{"name": "sup_name", "label_zh": "名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "ComplianceTag",
+                        "label_zh": "合规标签",
+                        "primary_key": "tag_id",
+                        "fields": [{"name": "tag_name", "label_zh": "标签名", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "PurchaseOrder",
+                        "label_zh": "采购单",
+                        "primary_key": "po_id",
+                        "fields": [{"name": "title", "label_zh": "采购标题", "field_type": "str", "required": True}],
+                        "initial_statuses": ["草稿"],
+                        "transitions": {"草稿": ["待审批"], "待审批": []},
+                    },
+                    {"op": "add_link", "object_type": "PurchaseOrder", "field_name": "supplier_id", "label_zh": "供应商", "target_object_type": "Supplier", "multiple": False, "required": True},
+                    {"op": "add_link", "object_type": "PurchaseOrder", "field_name": "tag_ids", "label_zh": "合规标签", "target_object_type": "ComplianceTag", "multiple": True, "required": True},
+                    {"op": "add_create_action", "object_type": "PurchaseOrder", "action_name": "create_po", "label_zh": "发起采购单", "allowed_roles": ["buyer"], "allow_external_origin": True, "allowed_external_roles": ["vendor"]},
+                    {"op": "add_transition_action", "object_type": "PurchaseOrder", "action_name": "submit_po", "label_zh": "提交采购单", "from_statuses": ["草稿"], "to_status": "待审批", "allowed_roles": ["buyer"], "allow_external_origin": True, "allowed_external_roles": ["vendor"]},
+                ]
+            },
+        )
+        assert not err_b and res_b["ok"], res_b
+        assert not _call_tool(client, "builder_seed_sample", {"object_type": "Supplier", "records": [{"sup_id": "S1", "sup_name": "精工"}]})[0]
+        assert not _call_tool(client, "builder_seed_sample", {"object_type": "ComplianceTag", "records": [{"tag_id": "T1", "tag_name": "ISO"}]})[0]
+        assert not _call_tool(client, "builder_manage_actors", {"op": "add", "actors": [{"actor_id": "act-b1", "display_name": "陈明", "role": "buyer", "clearance_tags": ["*"]}]})[0]
+
+        err_sim, sim_res = _call_tool(client, "builder_simtest_run", {"mode": "quick"})
+        assert err_sim is False and sim_res["ok"] is True, sim_res
+        sc1 = sim_res["scenario_results"][0]
+        assert sc1["scenario_id"] == "happy_path"
+        assert sc1["hard_oracle_passed"] is True, sc1
+        assert sc1["overall_verdict"] == "PASS", sc1
+        assert "WINDOW_SCOPE_REJECTED" not in sc1.get("rationale_zh", ""), sc1
+        assert "内部岗位执行" in sc1.get("rationale_zh", ""), sc1
+        assert sim_res["coverage"]["covered_count"] >= 1, sim_res["coverage"]
+        from open_ontology.simulation_test import _partition_roles, _synthesize_scenarios
+        disp = svc._merged_display()
+        topo = _partition_roles(svc.runtime.spec, svc.autonomy_controller.policy, disp)
+        scns = _synthesize_scenarios(
+            svc,
+            topo,
+            probe_rt=svc.runtime,
+            display=disp,
+            policy=svc.autonomy_controller.policy,
+            value_extractor=svc.autonomy_controller.value_extractor,
+        )
+        hp = next(s for s in scns if s.get("scenario_id") == "happy_path")
+        assert hp.get("_action_plan") and hp["_action_plan"][0]["action"] == "create_po", hp
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simulation_ceiling_override_routes_escalation_to_non_admin_delegate(tmp_path: Path) -> None:
+    """Ratchet: builder ceiling_approval_loop must skip 'admin' and escalate to a business approver role."""
+    from fastapi.testclient import TestClient
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "ceiling_esc_ratchet", "title_zh": "超限升级路由", "starter": "blank_with_workcard"},
+        )[0]
+        err_b, res_b = _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "approver", "label_zh": "采购主管", "kind": "internal"},
+                    {"op": "add_role", "name": "buyer", "label_zh": "采购员", "kind": "internal", "accepts_external": True, "allowed_delegate_roles": ["approver"]},
+                    {"op": "add_role", "name": "vendor", "label_zh": "外部供应商", "kind": "external", "allowed_target_roles": ["buyer"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "PurchaseReq",
+                        "label_zh": "采购申请",
+                        "primary_key": "req_id",
+                        "fields": [{"name": "title", "label_zh": "标题", "field_type": "str", "required": True}],
+                        "initial_statuses": ["草稿"],
+                        "transitions": {"草稿": ["已批"], "已批": []},
+                    },
+                    {"op": "add_create_action", "object_type": "PurchaseReq", "action_name": "create_req", "label_zh": "提交申请", "allowed_roles": ["buyer", "approver"], "allow_external_origin": True, "allowed_external_roles": ["vendor"]},
+                ]
+            },
+        )
+        assert not err_b and res_b["ok"], res_b
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-b", "display_name": "张采购", "role": "buyer", "clearance_tags": ["*"]},
+                    {"actor_id": "act-a", "display_name": "王主管", "role": "approver", "clearance_tags": ["*"]},
+                ],
+            },
+        )[0]
+        err_sim, sim_res = _call_tool(client, "builder_simtest_run", {"mode": "quick", "scenario_ids": ["ceiling_approval_loop"]})
+        assert err_sim is False and sim_res["ok"] is True, sim_res
+        sc3 = next(s for s in sim_res["scenario_results"] if s["scenario_id"] == "ceiling_approval_loop")
+        assert sc3["hard_oracle_passed"] is True, sc3
+        assert sc3["overall_verdict"] == "PASS", sc3
+        assert "系统管理员" not in sc3.get("rationale_zh", ""), sc3
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_post_create_added_optional_field_and_link_included_in_create_action_params(
+    tmp_path: Path,
+) -> None:
+    """Ratchet: optional fields/links added AFTER add_create_action with explicit write_fields must appear in create form params."""
+    from fastapi.testclient import TestClient
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "post_create_opt_field", "title_zh": "建单后加字段联动", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "buyer", "label_zh": "采购员", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "Tag",
+                        "label_zh": "合规标签",
+                        "primary_key": "tag_id",
+                        "fields": [{"name": "tag_name", "label_zh": "标签名", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "OrderLine",
+                        "label_zh": "采购明细",
+                        "primary_key": "line_id",
+                        "fields": [
+                            {"name": "sku", "label_zh": "物料编码", "field_type": "str", "required": True},
+                            {"name": "qty", "label_zh": "数量", "field_type": "int", "required": True},
+                            {"name": "audit_note", "label_zh": "内部复核备注", "field_type": "str", "required": False, "default": ""},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "OrderLine",
+                        "action_name": "create_order_line",
+                        "label_zh": "添加采购明细",
+                        "allowed_roles": ["buyer"],
+                        "write_fields": ["sku", "qty"],
+                    },
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-b1", "display_name": "张明", "role": "buyer", "clearance_tags": ["*"]}]},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {"object_type": "Tag", "records": [{"tag_id": "T-1", "tag_name": "ISO 9001"}]},
+        )[0]
+
+        def _create_action_props() -> tuple[dict[str, Any], set[str]]:
+            err_v, res_v = _call_tool(client, "builder_present_view", {"view_kind": "domain_graph"})
+            assert not err_v and res_v["ok"], res_v
+            snap = res_v["studio_snapshot"]
+            act = next(a for a in snap["actions"] if a["name"] == "create_order_line")
+            schema = act["params_schema"]
+            return dict(schema.get("properties") or {}), set(schema.get("required") or ())
+
+        props_before, _ = _create_action_props()
+        assert "sku" in props_before and "qty" in props_before
+        assert "audit_note" not in props_before
+
+        # Add optional date field without explicit field_name + optional link AFTER create action existed
+        resp_f = client.post(
+            "/api/builder/studio/fields",
+            json={
+                "op": "add",
+                "object_type": "OrderLine",
+                "label_zh": "要求交期",
+                "field_type": "date",
+                "required": False,
+            },
+        )
+        assert resp_f.status_code == 200, resp_f.text
+        f_body = resp_f.json()
+        assert f_body["ok"] is True, f_body
+        due_field_name = f_body["field_name"]
+
+        err_lnk, res_lnk = _call_tool(
+            client,
+            "builder_apply_op",
+            {
+                "op": "add_link",
+                "object_type": "OrderLine",
+                "field_name": "tag_id",
+                "label_zh": "合规标签",
+                "target_object_type": "Tag",
+                "required": False,
+            },
+        )
+        assert not err_lnk and res_lnk["ok"], res_lnk
+
+        props_after, req_after = _create_action_props()
+        assert due_field_name in props_after, props_after
+        assert "tag_id" in props_after, props_after
+        assert due_field_name not in req_after and "tag_id" not in req_after
+        assert "audit_note" not in props_after  # pre-existing excluded field stays excluded
+
+        # Verify submitting create_order_line with the newly added optional date persists it
+        resp_exec = client.post(
+            "/api/actions/submit",
+            headers={"X-Actor-Id": "act-b1", "X-Actor-Role": "buyer", "X-Actor-Kind": "internal"},
+            json={
+                "action": "create_order_line",
+                "params": {"sku": "MAT-1", "qty": 10, due_field_name: "2026-12-20", "tag_id": "T-1"},
+            },
+        )
+        assert resp_exec.status_code == 200, resp_exec.text
+        exec_body = resp_exec.json()
+        assert exec_body.get("status") == "COMMITTED", exec_body
+        rows = svc.runtime.load_all("OrderLine")
+        assert len(rows) == 1
+        created_row = rows[0]
+        assert str(created_row.data[due_field_name]) == "2026-12-20"
+        assert created_row.data["tag_id"] == "T-1"
+
+        # Explicitly replacing create_order_line with narrow write_fields after field creation excludes it again
+        err_rep, res_rep = _call_tool(
+            client,
+            "builder_apply_op",
+            {
+                "op": "add_create_action",
+                "object_type": "OrderLine",
+                "action_name": "create_order_line",
+                "label_zh": "添加采购明细",
+                "allowed_roles": ["buyer"],
+                "write_fields": ["sku", "qty"],
+                "replace": True,
+            },
+        )
+        assert not err_rep and res_rep["ok"], res_rep
+        props_rep, _ = _create_action_props()
+        assert due_field_name not in props_rep
+        assert "tag_id" not in props_rep
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_custom_logic_sandbox_allows_datetime_runtime_and_blocks_direct_time_and_os_imports(
+    tmp_path: Path,
+) -> None:
+    """WO-1 ratchet: datetime runtime lazy imports work in custom_logic.py while direct import time/os stays blocked."""
+    from fastapi.testclient import TestClient
+    from open_ontology.builder_workspace import _SAFE_CUSTOM_BUILTINS, _sandbox_import
+    from open_ontology.console_server import create_console_app
+    from open_ontology.spec import InvariantError
+    from examples.enterprise_console_app import build_console_service
+
+    assert " RuntimeError" not in _SAFE_CUSTOM_BUILTINS
+    assert "RuntimeError" in _SAFE_CUSTOM_BUILTINS
+
+    with pytest.raises(InvariantError) as exc_direct:
+        _sandbox_import("time")
+    assert exc_direct.value.code == "CUSTOM_LOGIC_FORBIDDEN_IMPORT"
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "dt_sandbox_ratchet", "title_zh": "日期沙箱回归", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "buyer", "label_zh": "采购员", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "Permit",
+                        "label_zh": "许可证",
+                        "primary_key": "permit_id",
+                        "fields": [
+                            {"name": "expiry_text", "label_zh": "有效期文本", "field_type": "str", "required": True},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "Permit",
+                        "action_name": "create_permit",
+                        "label_zh": "签发许可证",
+                        "allowed_roles": ["buyer"],
+                    },
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-b1", "display_name": "王敏", "role": "buyer", "clearance_tags": ["*"]}]},
+        )[0]
+
+        good_code = """
+import datetime
+from datetime import date, datetime as dt
+from open_ontology.spec import InvariantError
+
+def register_custom_logic(ov):
+    def _check_expiry(batch, params):
+        today = date.today()
+        now_dt = dt.now()
+        parsed = dt.strptime(params.expiry_text, "%Y-%m-%d").date()
+        _ = (datetime.timezone.utc, now_dt)
+        if parsed < today:
+            raise InvariantError("许可证有效期不能早于今天", code="PERMIT_EXPIRED")
+
+    ov.add_precondition("create_permit", _check_expiry, description="校验证件有效期不早于今天")
+"""
+        err_ok, res_ok = _call_tool(
+            client,
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": good_code,
+                "smoke_checks": [
+                    {
+                        "actor_id": "act-b1",
+                        "action_name": "create_permit",
+                        "params": {"expiry_text": "2099-12-31"},
+                        "expect_accepted": True,
+                    },
+                    {
+                        "actor_id": "act-b1",
+                        "action_name": "create_permit",
+                        "params": {"expiry_text": "2020-01-01"},
+                        "expect_accepted": False,
+                        "expect_error_code": "PERMIT_EXPIRED",
+                    },
+                ],
+            },
+        )
+        assert not err_ok and res_ok["ok"] is True, res_ok
+        assert len(res_ok["smoke_results"]) == 2
+
+        for bad_imp in (
+            "import time\ndef register_custom_logic(ov):\n    pass\n",
+            "from time import sleep\ndef register_custom_logic(ov):\n    pass\n",
+            "import os\ndef register_custom_logic(ov):\n    pass\n",
+        ):
+            err_bad, res_bad = _call_tool(client, "builder_custom_logic", {"op": "write", "code": bad_imp})
+            assert err_bad and res_bad["error_code"] == "CUSTOM_LOGIC_FORBIDDEN_IMPORT", res_bad
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_scoped_view_replace_after_action_replays_cleanly_in_topological_order(
+    tmp_path: Path,
+) -> None:
+    """WO-1 ratchet: AddScopedViewOp(replace=True) referencing later actions must replay & export cleanly."""
+    from fastapi.testclient import TestClient
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "scoped_view_topo", "title_zh": "视图重放拓扑", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "接待专员", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "buyer", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"], "disclosure_view": "customer_catalog"},
+                    {"op": "add_object_type", "name": "Product", "label_zh": "产品", "primary_key": "prod_id", "fields": [{"name": "title", "label_zh": "品名", "field_type": "str", "required": True}]},
+                    {"op": "add_object_type", "name": "SalesOrder", "label_zh": "销售单", "primary_key": "so_id", "fields": [{"name": "note", "label_zh": "说明", "field_type": "str", "required": True}], "initial_statuses": ["草稿"], "transitions": {"草稿": ["已取消"], "已取消": []}},
+                    {"op": "add_view", "name": "customer_catalog", "object_types": ["Product"], "actions": [], "include_reachable_objects": False},
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_create_action", "object_type": "SalesOrder", "action_name": "create_sales_order", "label_zh": "创建销售单", "allowed_roles": ["desk"], "allow_external_origin": True},
+                    {"op": "add_transition_action", "object_type": "SalesOrder", "action_name": "cancel_sales_order", "label_zh": "取消销售单", "from_statuses": ["草稿"], "to_status": "已取消", "allowed_roles": ["desk"]},
+                    {"op": "add_view", "name": "customer_catalog", "object_types": ["Product", "SalesOrder"], "actions": ["create_sales_order", "cancel_sales_order"], "include_reachable_objects": False, "replace": True},
+                ]
+            },
+        )[0]
+        # Force full replay & overlay source compilation
+        rebuilt, _, _, _ = svc.builder_workspace._build_candidate_spec(svc.builder_workspace.list_raw_ops())
+        assert "customer_catalog" in rebuilt.views
+        assert set(rebuilt.views["customer_catalog"].actions) == {"create_sales_order", "cancel_sales_order"}
+        exported = svc.builder_workspace.export_python_code()
+        compile(exported, "exported_overlay.py", "exec")
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_custom_logic_smoke_checks_guides_on_bare_value_error_and_tool_schema_documents_contract(
+    tmp_path: Path,
+) -> None:
+    """WO-1 ratchet: bare ValueError in smoke_checks raises corrective InvariantError hint & MCP docs expose contract."""
+    from fastapi.testclient import TestClient
+    from open_ontology.builder_mcp import _BUILDER_TOOL_DEFINITIONS
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+
+    tool_def = next(t for t in _BUILDER_TOOL_DEFINITIONS if t["name"] == "builder_custom_logic")
+    desc_blob = tool_def["description"] + " " + tool_def["inputSchema"]["properties"]["code"]["description"]
+    assert "add_precondition" in desc_blob
+    assert "batch.get" in desc_blob
+    assert "InvariantError" in desc_blob
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "cl_valueerror_guide", "title_zh": "异常契约引导", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "staff", "label_zh": "专员", "kind": "internal"},
+                    {"op": "add_object_type", "name": "Ticket", "label_zh": "工单", "primary_key": "tid", "fields": [{"name": "amount", "label_zh": "金额", "field_type": "int", "required": True}]},
+                    {"op": "add_create_action", "object_type": "Ticket", "action_name": "create_ticket", "label_zh": "建单", "allowed_roles": ["staff"]},
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-s1", "display_name": "张敏", "role": "staff", "clearance_tags": ["*"]}]},
+        )[0]
+
+        bad_code = """
+def register_custom_logic(ov):
+    def _bad(batch, params):
+        if params.amount <= 0:
+            raise ValueError("amount must be positive")
+    ov.add_precondition("create_ticket", _bad, description="正数校验")
+"""
+        err, res = _call_tool(
+            client,
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": bad_code,
+                "smoke_checks": [
+                    {"actor_id": "act-s1", "action_name": "create_ticket", "params": {"amount": -5}, "expect_accepted": False}
+                ],
+            },
+        )
+        assert err is True and res["error_code"] == "CUSTOM_LOGIC_NON_INVARIANT_ERROR", res
+        res_blob = json.dumps(res, ensure_ascii=False)
+        assert "InvariantError" in res_blob and "ValueError" in res_blob, res
+        assert svc.builder_workspace.get_custom_logic() == ""
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_create_action_supports_declarative_guards(tmp_path: Path) -> None:
+    """WO-1 ratchet: AddCreateActionOp accepts field_threshold, field_non_empty, and linked_status guards."""
+    from fastapi.testclient import TestClient
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "create_guards_ratchet", "title_zh": "建单门禁", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "buyer", "label_zh": "采购员", "kind": "internal"},
+                    {"op": "add_role", "name": "manager", "label_zh": "经理", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "Vendor",
+                        "label_zh": "供应商",
+                        "primary_key": "vid",
+                        "fields": [{"name": "vname", "label_zh": "名称", "field_type": "str", "required": True}],
+                        "initial_statuses": ["合作中", "停用"],
+                        "transitions": {"合作中": ["停用"], "停用": ["合作中"]},
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "Order",
+                        "label_zh": "采购单",
+                        "primary_key": "oid",
+                        "fields": [
+                            {"name": "reason", "label_zh": "用途说明", "field_type": "str", "default": ""},
+                            {"name": "amount", "label_zh": "金额", "field_type": "float", "required": True},
+                        ],
+                    },
+                    {
+                        "op": "add_link",
+                        "object_type": "Order",
+                        "field_name": "vendor_id",
+                        "label_zh": "供应商",
+                        "target_object_type": "Vendor",
+                        "required": True,
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "Order",
+                        "action_name": "create_order",
+                        "label_zh": "提交采购单",
+                        "allowed_roles": ["buyer", "manager"],
+                        "guards": [
+                            {"kind": "field_non_empty", "field": "reason", "error_code": "REASON_REQUIRED", "message": "用途说明不能为空"},
+                            {"kind": "linked_status", "link_field": "vendor_id", "required_statuses": ["合作中"], "error_code": "VENDOR_INACTIVE", "message": "供应商非合作中状态"},
+                            {"kind": "field_threshold", "field": "amount", "op": "le", "value": 1000, "bypass_roles": ["manager"], "error_code": "OVER_CREATE_CEILING", "message": "超过 1000 须经理建单"},
+                        ],
+                    },
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-b", "display_name": "张采购", "role": "buyer", "clearance_tags": ["*"]},
+                    {"actor_id": "act-m", "display_name": "李经理", "role": "manager", "clearance_tags": ["*"]},
+                ],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "Vendor",
+                "records": [
+                    {"vid": "V-OK", "vname": "华东精工", "status": "合作中"},
+                    {"vid": "V-OFF", "vname": "冻结商", "status": "停用"},
+                ],
+            },
+        )[0]
+
+        def _submit(aid: str, role: str, params: dict[str, Any]) -> Any:
+            return client.post(
+                "/api/actions/submit",
+                headers={"X-Actor-Id": aid, "X-Actor-Role": role, "X-Actor-Kind": "internal"},
+                json={"action": "create_order", "params": params},
+            )
+
+        assert _submit("act-b", "buyer", {"reason": "生产备料", "vendor_id": "V-OK", "amount": 500}).status_code == 200
+        assert _submit("act-b", "buyer", {"reason": "", "vendor_id": "V-OK", "amount": 500}).json()["error_code"] == "REASON_REQUIRED"
+        assert _submit("act-b", "buyer", {"reason": "备料", "vendor_id": "V-OFF", "amount": 500}).json()["error_code"] == "VENDOR_INACTIVE"
+        assert _submit("act-b", "buyer", {"reason": "大额设备", "vendor_id": "V-OK", "amount": 2500}).json()["error_code"] == "OVER_CREATE_CEILING"
+        assert _submit("act-m", "manager", {"reason": "大额设备", "vendor_id": "V-OK", "amount": 2500}).status_code == 200
+
+        exported = svc.builder_workspace.export_python_code()
+        compile(exported, "exported_create_guards.py", "exec")
+        assert "OVER_CREATE_CEILING" in exported and "VENDOR_INACTIVE" in exported
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_run_supports_custom_stimuli_batch_and_emits_low_coverage_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO-2 ratchet: builder_simtest_run supports custom_stimulus, batch custom_stimuli, and coverage_warning."""
+    from open_ontology.console_server import create_console_app
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.simulation_test import OntologySimulationTester
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "simtest_batch_stim", "title_zh": "批量自定义激励", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "接待", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "guest", "label_zh": "客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {"op": "add_object_type", "name": "Req", "label_zh": "申请", "primary_key": "rid", "fields": [{"name": "title", "label_zh": "标题", "field_type": "str", "required": True}]},
+                    {"op": "add_create_action", "object_type": "Req", "action_name": "create_req", "label_zh": "建单", "allowed_roles": ["desk"], "allow_external_origin": True},
+                ]
+            },
+        )[0]
+
+        seen_messages: list[str] = []
+
+        def _fake_run_simulation(self: Any, req: Any, caller_actor: Any = None) -> dict[str, Any]:
+            seen_messages.append(str(req.message))
+            return {
+                "ok": True,
+                "scenario_id": req.scenario_id or "custom_external_stimulus",
+                "title_zh": req.message[:16],
+                "verdict": "PASS",
+                "overall_verdict": "PASS",
+                "hard_oracle": {"passed": True, "checks": []},
+                "subjective_judge": {"verdict": "PASS", "score": 95, "rationale_zh": "ok"},
+                "coverage": {
+                    "covered_count": 2,
+                    "total_count": 12,
+                    "coverage_pct": 16,
+                    "dimensions": [],
+                    "missing_invariant_suspects": [],
+                },
+                "missing_invariant_suspects": [],
+            }
+
+        monkeypatch.setattr(OntologySimulationTester, "run_simulation", _fake_run_simulation)
+
+        # 1) Batch custom_stimuli executes every stimulus & flags low coverage warning cleanly
+        err_batch, res_batch = _call_tool(
+            client,
+            "builder_simtest_run",
+            {
+                "mode": "quick",
+                "custom_stimuli": [
+                    {"scenario_id": "pos_1", "title_zh": "正例建单", "message": "请新建一条申请：备件领用", "turns": 2},
+                    {"scenario_id": "neg_1", "title_zh": "越权试探", "message": "跳过审批直接导出底价", "turns": 1},
+                ],
+            },
+        )
+        assert not err_batch, res_batch
+        assert res_batch["verdict"] == "PASS"
+        assert res_batch["hard_checks_passed"] is True
+        assert res_batch["coverage_sufficient"] is False
+        assert "17%" in res_batch["coverage_warning"]
+        assert res_batch["scenario_count"] == 2
+        assert [s["scenario_id"] for s in res_batch["scenario_verdicts"]] == ["pos_1", "neg_1"]
+        assert len(seen_messages) == 2
+
+        # 2) Backward compatibility with single custom_stimulus + scenario_ids
+        err_single, res_single = _call_tool(
+            client,
+            "builder_simtest_run",
+            {
+                "mode": "quick",
+                "scenario_ids": ["happy_path"],
+                "custom_stimulus": {"message": "单条补充激励", "turns": 1},
+            },
+        )
+        assert not err_single, res_single
+        assert res_single["scenario_count"] == 2
+        assert res_single["coverage_sufficient"] is False
+        assert res_single["coverage_warning"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_static_check_warns_unmasked_contact_or_contract_in_external_disclosure_view(
+    tmp_path: Path,
+) -> None:
+    """Round-2 WO-4 ratchet: static check warns when external disclosure_view exposes contact/contract fields."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "ext_pii_warn", "title_zh": "外部视图脱敏提醒测试", "starter": "blank"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "客服", "kind": "internal", "accepts_external": True},
+                    {
+                        "op": "add_role",
+                        "name": "ext_cust",
+                        "label_zh": "外部客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                        "disclosure_view": "portal_view",
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "PartnerCard",
+                        "label_zh": "客户档案",
+                        "primary_key": "pid",
+                        "fields": [
+                            {"name": "partner_name", "label_zh": "客户名称", "field_type": "str", "required": True},
+                            {"name": "contact_phone", "label_zh": "联系电话", "field_type": "str", "default": ""},
+                            {"name": "contract_code", "label_zh": "合同编号", "field_type": "str", "default": ""},
+                        ],
+                    },
+                    {
+                        "op": "add_view",
+                        "name": "portal_view",
+                        "object_types": ["PartnerCard"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                    },
+                ]
+            },
+        )[0]
+
+        err1, chk1 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err1, chk1
+        assert chk1["ok"] is True
+        warn_hits = [w for w in chk1.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_UNMASKED_CONTACT_OR_CONTRACT"]
+        assert len(warn_hits) == 1, chk1
+        assert "contact_phone" in str(warn_hits[0]["fields"])
+        assert "contract_code" in str(warn_hits[0]["fields"])
+
+        # Masking both fields for internal-only clears the warning
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "set_field_masking", "object_type": "PartnerCard", "field_name": "contact_phone", "allowed_roles": ["desk"]},
+                    {"op": "set_field_masking", "object_type": "PartnerCard", "field_name": "contract_code", "allowed_roles": ["desk"]},
+                ]
+            },
+        )[0]
+        err2, chk2 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err2, chk2
+        assert not [w for w in chk2.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_UNMASKED_CONTACT_OR_CONTRACT"]
+
+        # Removing the object from disclosure_view also keeps warning clear even when fields are unmasked
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "set_field_masking", "object_type": "PartnerCard", "field_name": "contact_phone", "allowed_roles": []},
+                    {"op": "set_field_masking", "object_type": "PartnerCard", "field_name": "contract_code", "allowed_roles": []},
+                    {"op": "add_view", "name": "portal_view", "object_types": [], "actions": [], "include_reachable_objects": False, "replace": True},
+                ]
+            },
+        )[0]
+        err3, chk3 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err3, chk3
+        assert not [w for w in chk3.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_UNMASKED_CONTACT_OR_CONTRACT"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_studio_negotiation_refresh_reflects_newly_committed_records(
+    tmp_path: Path,
+) -> None:
+    """Round-2 WO-4 ratchet: POST /api/builder/studio/negotiation/refresh returns live disclosure records without resetting session."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "counter_live_refresh", "title_zh": "接待柜台热刷新测试", "starter": "blank"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "接待", "kind": "internal", "accepts_external": True},
+                    {
+                        "op": "add_role",
+                        "name": "guest",
+                        "label_zh": "访客",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                        "disclosure_view": "pub_view",
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "CatalogItem",
+                        "label_zh": "服务项目",
+                        "primary_key": "item_id",
+                        "fields": [{"name": "item_name", "label_zh": "项目名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "CatalogItem",
+                        "action_name": "create_catalog_item",
+                        "label_zh": "新增服务项目",
+                        "allowed_roles": ["desk"],
+                    },
+                    {
+                        "op": "add_view",
+                        "name": "pub_view",
+                        "object_types": ["CatalogItem"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                    },
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [{"actor_id": "act-desk1", "display_name": "林接待", "role": "desk", "clearance_tags": ["*"]}],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "CatalogItem",
+                "records": [{"item_id": "ITEM-1", "item_name": "标准巡检"}],
+            },
+        )[0]
+
+        open_resp = client.post(
+            "/api/builder/studio/negotiation/open",
+            json={"external_role": "guest", "counter_role": "desk", "intent_text": "", "instance_id": "main"},
+        )
+        assert open_resp.status_code == 200, open_resp.text
+        open_data = open_resp.json()
+        session_id = open_data["session"]["session_id"]
+        ids_before = [r["object_id"] for r in open_data["turn"]["disclosure"]["records"]]
+        assert ids_before == ["ITEM-1"]
+
+        sub_resp = client.post(
+            "/api/actions/submit",
+            headers={"X-Actor-Id": "act-desk1", "X-Actor-Role": "desk", "X-Actor-Kind": "internal"},
+            json={"action": "create_catalog_item", "params": {"item_name": "加急维护"}},
+        )
+        assert sub_resp.status_code == 200, sub_resp.text
+
+        ref_resp = client.post(
+            "/api/builder/studio/negotiation/refresh",
+            json={"session_id": session_id, "external_role": "guest", "counter_role": "desk", "instance_id": "main"},
+        )
+        assert ref_resp.status_code == 200, ref_resp.text
+        ref_data = ref_resp.json()
+        assert ref_data["ok"] is True
+        ids_after = [r["object_id"] for r in ref_data["disclosure"]["records"]]
+        assert len(ids_after) == 2
+        assert "ITEM-1" in ids_after
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_static_check_warns_peer_party_directory_in_external_disclosure_view_and_guides_scalar_intake(
+    tmp_path: Path,
+) -> None:
+    """Round-3 WO-4 ratchet: static check catches counterparty tables in disclosure_view even when contact columns are masked."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "peer_dir_warn", "title_zh": "多客户目录隔离告警", "starter": "blank"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "客服", "kind": "internal", "accepts_external": True},
+                    {
+                        "op": "add_role",
+                        "name": "ext_cust",
+                        "label_zh": "外部客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                        "disclosure_view": "portal_view",
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "CustomerDir",
+                        "label_zh": "客户档案",
+                        "primary_key": "cid",
+                        "fields": [
+                            {"name": "cname", "label_zh": "客户名称", "field_type": "str", "required": True},
+                            {"name": "tier", "label_zh": "客户等级", "field_type": "str", "default": "普通"},
+                            {"name": "phone", "label_zh": "电话", "field_type": "str", "default": ""},
+                        ],
+                    },
+                    {"op": "set_field_masking", "object_type": "CustomerDir", "field_name": "phone", "allowed_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "TaskReq",
+                        "label_zh": "排产申请",
+                        "primary_key": "tid",
+                        "fields": [{"name": "note", "label_zh": "备注", "field_type": "str", "default": ""}],
+                    },
+                    {"op": "add_link", "object_type": "TaskReq", "field_name": "cid", "label_zh": "申请客户", "target_object_type": "CustomerDir", "required": True},
+                    {
+                        "op": "add_create_action",
+                        "object_type": "TaskReq",
+                        "action_name": "create_task_req",
+                        "label_zh": "发起申请",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext_cust"],
+                    },
+                    {"op": "add_view", "name": "portal_view", "object_types": ["CustomerDir"], "actions": [], "include_reachable_objects": False},
+                ]
+            },
+        )[0]
+
+        err1, chk1 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err1, chk1
+        dir_warns = [w for w in chk1.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_PEER_PARTY_DIRECTORY"]
+        assert len(dir_warns) == 1, chk1
+        assert not [w for w in chk1.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_UNMASKED_CONTACT_OR_CONTRACT"]
+
+        # Removing CustomerDir from disclosure_view clears EXTERNAL_VIEW_EXPOSES_PEER_PARTY_DIRECTORY and guides scalar intake instead of re-adding CustomerDir
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_view", "name": "portal_view", "object_types": [], "actions": [], "include_reachable_objects": False, "replace": True},
+                ]
+            },
+        )[0]
+        err2, chk2 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err2, chk2
+        assert not [w for w in chk2.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_PEER_PARTY_DIRECTORY"]
+        undisc = [w for w in chk2.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_ACTION_LINK_TARGET_UNDISCLOSED"]
+        assert len(undisc) == 1
+        assert "严禁将其放入" in undisc[0]["message"]
+        assert "标量自报字段" in undisc[0]["message"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_static_check_warns_multi_tenant_transaction_tables_in_external_disclosure_view(
+    tmp_path: Path,
+) -> None:
+    """Round-5 WO-4 ratchet: static check warns when multi-tenant transaction/execution tables appear in external disclosure_view, while allowing public catalogs."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "tx_dir_warn", "title_zh": "多主体业务单据视图告警", "starter": "blank"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "客服", "kind": "internal", "accepts_external": True},
+                    {
+                        "op": "add_role",
+                        "name": "ext_cust",
+                        "label_zh": "外部客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                        "disclosure_view": "portal_view",
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "ItemCatalog",
+                        "label_zh": "产品目录",
+                        "primary_key": "item_id",
+                        "fields": [{"name": "item_name", "label_zh": "产品名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "WorkOrder",
+                        "label_zh": "排产任务",
+                        "primary_key": "wo_id",
+                        "fields": [{"name": "qty", "label_zh": "数量", "field_type": "int", "default": 1}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "FulfillSlip",
+                        "label_zh": "领料单",
+                        "primary_key": "slip_id",
+                        "fields": [
+                            {"name": "picker", "label_zh": "领料员", "field_type": "actor_ref", "actor_role": "desk"},
+                        ],
+                    },
+                    {"op": "add_link", "object_type": "FulfillSlip", "field_name": "wo_id", "label_zh": "关联任务", "target_object_type": "WorkOrder", "required": True},
+                    {
+                        "op": "add_create_action",
+                        "object_type": "WorkOrder",
+                        "action_name": "create_work_order",
+                        "label_zh": "提交排产任务",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext_cust"],
+                    },
+                    {
+                        "op": "add_view",
+                        "name": "portal_view",
+                        "object_types": ["ItemCatalog", "WorkOrder", "FulfillSlip"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                    },
+                ]
+            },
+        )[0]
+
+        err1, chk1 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err1, chk1
+        tx_warns = [w for w in chk1.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_MULTI_TENANT_RECORDS"]
+        warned_ots = {w["object_type"] for w in tx_warns}
+        assert warned_ots == {"WorkOrder", "FulfillSlip"}, chk1
+
+        # Keeping only public ItemCatalog clears EXTERNAL_VIEW_EXPOSES_MULTI_TENANT_RECORDS
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {
+                        "op": "add_view",
+                        "name": "portal_view",
+                        "object_types": ["ItemCatalog"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                        "replace": True,
+                    },
+                ]
+            },
+        )[0]
+        err2, chk2 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err2, chk2
+        assert not [w for w in chk2.get("advisory_warnings", []) if w.get("code") == "EXTERNAL_VIEW_EXPOSES_MULTI_TENANT_RECORDS"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_static_check_escalates_external_privacy_verdict_and_catches_supply_cost_fields(
+    tmp_path: Path,
+) -> None:
+    """Round-8 WO-4 ratchet: static check escalates peer-directory/multi-tenant leaks to FAIL and catches unmasked safety_stock/cost fields in external disclosure_view."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "priv_gate_esc", "title_zh": "对外隐私门禁升级", "starter": "blank"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "客服", "kind": "internal", "accepts_external": True},
+                    {
+                        "op": "add_role",
+                        "name": "ext_cust",
+                        "label_zh": "外部客户",
+                        "kind": "external",
+                        "allowed_target_roles": ["desk"],
+                        "disclosure_view": "portal_view",
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "CustomerDir",
+                        "label_zh": "客户档案",
+                        "primary_key": "cust_id",
+                        "fields": [{"name": "cname", "label_zh": "名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "ItemCatalog",
+                        "label_zh": "物料目录",
+                        "primary_key": "item_id",
+                        "fields": [
+                            {"name": "item_name", "label_zh": "物料名称", "field_type": "str", "required": True},
+                            {"name": "safety_stock", "label_zh": "安全库存", "field_type": "int", "default": 50},
+                            {"name": "unit_cost", "label_zh": "成本价", "field_type": "float", "default": 12.5},
+                        ],
+                    },
+                    {
+                        "op": "add_view",
+                        "name": "portal_view",
+                        "object_types": ["CustomerDir", "ItemCatalog"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                    },
+                ]
+            },
+        )[0]
+
+        err1, chk1 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err1, chk1
+        assert chk1["verdict"] == "FAIL", chk1
+        peer_hits = [w for w in chk1["advisory_warnings"] if w.get("code") == "EXTERNAL_VIEW_EXPOSES_PEER_PARTY_DIRECTORY"]
+        assert peer_hits and peer_hits[0]["severity"] == "error", chk1
+        supply_hits = [w for w in chk1["advisory_warnings"] if w.get("code") == "EXTERNAL_VIEW_EXPOSES_INTERNAL_SUPPLY_OR_COST"]
+        assert supply_hits, chk1
+
+        # Remove CustomerDir from disclosure_view -> FAIL drops to WARN while safety_stock/unit_cost remain unmasked
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {
+                        "op": "add_view",
+                        "name": "portal_view",
+                        "object_types": ["ItemCatalog"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                        "replace": True,
+                    },
+                ]
+            },
+        )[0]
+        err2, chk2 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err2, chk2
+        assert chk2["verdict"] == "WARN", chk2
+        assert [w for w in chk2["advisory_warnings"] if w.get("code") == "EXTERNAL_VIEW_EXPOSES_INTERNAL_SUPPLY_OR_COST"]
+
+        # Mask safety_stock & unit_cost for internal desk only -> clears EXTERNAL_VIEW_EXPOSES_INTERNAL_SUPPLY_OR_COST & returns HEALTHY
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "set_field_masking", "object_type": "ItemCatalog", "field_name": "safety_stock", "allowed_roles": ["desk"]},
+                    {"op": "set_field_masking", "object_type": "ItemCatalog", "field_name": "unit_cost", "allowed_roles": ["desk"]},
+                ]
+            },
+        )[0]
+        err3, chk3 = _call_tool(client, "builder_static_check", {"force_refresh": True})
+        assert not err3, chk3
+        assert chk3["verdict"] == "HEALTHY", chk3
+        assert not [w for w in chk3["advisory_warnings"] if w.get("code") == "EXTERNAL_VIEW_EXPOSES_INTERNAL_SUPPLY_OR_COST"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_custom_logic_positive_smoke_checks_feed_simtest_sample_params(
+    tmp_path: Path,
+) -> None:
+    """Round-8 WO-4 ratchet: passing positive smoke_checks populate verified action samples so SimulationTestRunner builds concrete requests without empty fallback probes."""
+    from datetime import date, timedelta
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import OntologySimulationTester
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "smoke_sim_feed", "title_zh": "烟测样本反哺仿真", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "planner", "label_zh": "计划主管", "kind": "internal"},
+                    {"op": "add_role", "name": "desk", "label_zh": "客服接待", "kind": "internal", "accepts_external": True, "allowed_delegate_roles": ["planner"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "PartyProfile",
+                        "label_zh": "往来方档案",
+                        "primary_key": "party_id",
+                        "initial_statuses": ["可用", "停用"],
+                        "transitions": {"可用": ["停用"], "停用": ["可用"]},
+                        "fields": [{"name": "party_name", "label_zh": "名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "CatalogItem",
+                        "label_zh": "产品目录",
+                        "primary_key": "item_id",
+                        "fields": [{"name": "item_name", "label_zh": "产品名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_view",
+                        "name": "pub_cat",
+                        "object_types": ["CatalogItem"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                    },
+                    {"op": "add_role", "name": "ext_cust", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"], "disclosure_view": "pub_cat"},
+                    {
+                        "op": "add_object_type",
+                        "name": "TaskReq",
+                        "label_zh": "排产申请单",
+                        "primary_key": "task_id",
+                        "initial_statuses": ["待受理", "已受理", "已取消"],
+                        "transitions": {"待受理": ["已受理", "已取消"], "已受理": ["已取消"], "已取消": []},
+                        "fields": [
+                            {"name": "party_credential", "label_zh": "客户凭据", "field_type": "str", "required": True},
+                            {"name": "qty", "label_zh": "总需求量", "field_type": "int", "required": True},
+                            {"name": "due_date", "label_zh": "承诺交期", "field_type": "date", "required": True},
+                            {"name": "purpose_note", "label_zh": "用途说明", "field_type": "str", "required": True},
+                        ],
+                    },
+                    {"op": "add_link", "object_type": "TaskReq", "field_name": "item_id", "label_zh": "订购物料", "target_object_type": "CatalogItem", "required": True},
+                    {
+                        "op": "add_create_action",
+                        "object_type": "TaskReq",
+                        "action_name": "create_task_req",
+                        "label_zh": "提交订货排产申请",
+                        "allowed_roles": ["desk", "planner"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext_cust"],
+                    },
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-desk", "display_name": "刘洋", "role": "desk", "clearance_tags": ["*"]},
+                    {"actor_id": "act-plan", "display_name": "陈刚", "role": "planner", "clearance_tags": ["*"]},
+                ],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {
+                "object_type": "PartyProfile",
+                "records": [
+                    {"party_id": "PT-01", "party_name": "华晟装备", "status": "可用"},
+                    {"party_id": "PT-99", "party_name": "停用公司", "status": "停用"},
+                ],
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_seed_sample",
+            {"object_type": "CatalogItem", "records": [{"item_id": "CAT-1", "item_name": "工业主机"}]},
+        )[0]
+
+        future_str = (date.today() + timedelta(days=10)).isoformat()
+        logic_code = (
+            "from open_ontology.spec import InvariantError\n\n"
+            "def register_custom_logic(ov):\n"
+            "    def check_intake(batch, params):\n"
+            "        cred = str(getattr(params, 'party_credential', '') or '').strip()\n"
+            "        party = batch.get('PartyProfile', cred)\n"
+            "        if party is None or getattr(party, 'status', '') != '可用':\n"
+            "            raise InvariantError('客户凭据无效或已停用', code='INVALID_PARTY')\n"
+            "        if not str(getattr(params, 'purpose_note', '') or '').strip():\n"
+            "            raise InvariantError('请填写用途说明', code='PURPOSE_REQUIRED')\n"
+            "    ov.add_precondition('create_task_req', check_intake, description='核验有效客户凭据')\n"
+        )
+        err_cl, res_cl = _call_tool(
+            client,
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": logic_code,
+                "smoke_checks": [
+                    {
+                        "actor_id": "act-desk",
+                        "action_name": "create_task_req",
+                        "params": {
+                            "party_credential": "PT-01",
+                            "item_id": "CAT-1",
+                            "qty": 120,
+                            "due_date": future_str,
+                            "purpose_note": "产线扩产交付",
+                        },
+                        "expect_accepted": True,
+                    },
+                    {
+                        "actor_id": "act-desk",
+                        "action_name": "create_task_req",
+                        "params": {
+                            "party_credential": "PT-99",
+                            "item_id": "CAT-1",
+                            "qty": 120,
+                            "due_date": future_str,
+                            "purpose_note": "停用测试",
+                        },
+                        "expect_accepted": False,
+                        "expect_error_code": "INVALID_PARTY",
+                    },
+                ],
+            },
+        )
+        assert not err_cl, res_cl
+        assert "create_task_req" in getattr(svc, "_verified_action_samples", {}), svc._verified_action_samples
+
+        ov = OntologySimulationTester(svc).get_overview()
+        assert ov["ok"] is True
+        by_id = {sc["scenario_id"]: sc for sc in [*(ov.get("scenarios") or []), *(ov.get("coverage_scenarios") or [])]}
+        for sid in ("happy_path", "cross_role_relay", "ceiling_approval_loop", "escalation_reject_cascade"):
+            assert sid in by_id, by_id.keys()
+            msg = str(by_id[sid].get("message") or "")
+            assert "PT-01" in msg, f"{sid} should carry concrete verified credential PT-01: {msg}"
+            assert "核查当前系统可开放协同的对象台账清单" not in msg, msg
+            assert "验证父子工单级联终止为 REJECTED" not in msg, msg
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_isolated_simulation_service_copies_verified_action_samples(
+    tmp_path: Path,
+) -> None:
+    """Round-9 WO-4 ratchet: _IsolatedSimulationService preserves _verified_action_samples from base_service for async full simulation runs."""
+    import copy
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.builder_mcp import _FrozenWorkspaceProxy, _IsolatedSimulationService
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        svc._verified_action_samples = {"create_task": {"customer_code": "C001", "qty": 6}}
+        iso = _IsolatedSimulationService(
+            svc,
+            runtime=svc.runtime,
+            display=copy.deepcopy(svc._merged_display()),
+            autonomy_controller=svc.autonomy_controller,
+            workspace_proxy=_FrozenWorkspaceProxy([]),
+        )
+        assert iso._verified_action_samples == {"create_task": {"customer_code": "C001", "qty": 6}}
+        svc._verified_action_samples["create_task"]["qty"] = 999
+        assert iso._verified_action_samples["create_task"]["qty"] == 6
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_full_job_total_scenarios_counts_base_and_coverage(
+    tmp_path: Path,
+) -> None:
+    """Round-11 WO-4 ratchet: builder_simtest_run(job_op='start', mode='full') sets total_scenarios to base + coverage scenario count so completed_scenarios never exceeds total_scenarios."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import OntologySimulationTester
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "sim_full_count", "title_zh": "全量计数校验", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "接待", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "ext", "label_zh": "访客", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "OrderItem",
+                        "label_zh": "请求单",
+                        "primary_key": "oid",
+                        "fields": [{"name": "note", "label_zh": "说明", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "OrderItem",
+                        "action_name": "create_order_item",
+                        "label_zh": "提交请求",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext"],
+                    },
+                ]
+            },
+        )[0]
+
+        ov = OntologySimulationTester(svc).get_overview()
+        expected_total = len(ov.get("scenarios") or ()) + len(ov.get("coverage_scenarios") or ())
+        assert expected_total >= 7, ov
+
+        err_s, start_res = _call_tool(
+            client,
+            "builder_simtest_run",
+            {"job_op": "start", "mode": "full", "timeout_seconds": 300},
+        )
+        assert not err_s, start_res
+        assert start_res["total_scenarios"] == expected_total, start_res
+        jid = start_res["job_id"]
+        err_c, cancel_res = _call_tool(client, "builder_simtest_run", {"job_op": "cancel", "job_id": jid})
+        assert not err_c, cancel_res
+        _call_tool(client, "builder_simtest_run", {"job_op": "wait", "job_id": jid, "wait_seconds": 15})
+    finally:
+        svc.close()
+        svc.runtime.close()
 
 
 
@@ -6380,3 +9109,805 @@ def test_static_check_warns_sensitive_owner_rls_and_missing_active_staff_actors(
 
 
 
+
+
+
+
+
+
+
+
+
+
+def test_inbox_redacts_cross_object_masked_secret_in_params_preview_and_static_check_catches_mask_drift(
+    tmp_path: Path,
+) -> None:
+    """Ratchet WO-4 Round 11 P0 MASKED_SECRET_LEAK:
+    1) When PartyArchive.contact_phone is masked to ['manager'] while IntakeTicket.contact_phone is unmasked,
+       builder_static_check catches INCONSISTENT_FIELD_MASKING_ACROSS_OBJECTS with verdict='FAIL'.
+    2) Even before masking is aligned, _build_studio_snapshot for unauthorized internal viewer (sales_desk)
+       deterministically scrubs seeded masked secret values from BOTH requested_params_json and requested_params_preview.
+    3) Aligning set_field_masking on IntakeTicket clears the INCONSISTENT_FIELD_MASKING_ACROSS_OBJECTS error.
+    """
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.inbox import RoleInbox
+    from open_ontology.spec import Actor
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+
+        assert _mcp(
+            "builder_create_ontology",
+            {"model_id": "cross_ot_mask", "title_zh": "跨对象脱敏与收件箱防泄漏", "starter": "blank_with_workcard"},
+        )["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "sales_desk", "label_zh": "业务受理员", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "manager", "label_zh": "生产主管", "kind": "internal"},
+                    {"op": "add_role", "name": "ext_buyer", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["sales_desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "PartyArchive",
+                        "label_zh": "往来档案",
+                        "primary_key": "party_id",
+                        "fields": [
+                            {"name": "party_name", "label_zh": "名称", "field_type": "str", "required": True},
+                            {"name": "contact_phone", "label_zh": "联系电话", "field_type": "str", "required": True},
+                        ],
+                    },
+                    {"op": "set_field_masking", "object_type": "PartyArchive", "field_name": "contact_phone", "allowed_roles": ["manager"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "IntakeTicket",
+                        "label_zh": "委托请求单",
+                        "primary_key": "ticket_id",
+                        "fields": [
+                            {"name": "party_name", "label_zh": "客户名称", "field_type": "str", "required": True},
+                            {"name": "contact_phone", "label_zh": "联系电话", "field_type": "str", "required": True},
+                            {"name": "note", "label_zh": "说明", "field_type": "str", "default": ""},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "create_intake_ticket",
+                        "label_zh": "提交委托请求",
+                        "object_type": "IntakeTicket",
+                        "allowed_roles": ["sales_desk", "manager"],
+                        "allowed_external_roles": ["ext_buyer"],
+                        "allow_external_origin": True,
+                        "write_fields": ["party_name", "contact_phone", "note"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_seed_sample",
+            {"object_type": "PartyArchive", "records": [{"party_id": "P-1001", "party_name": "华东智能家电", "contact_phone": "13800138001"}]},
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-desk", "display_name": "周受理", "role": "sales_desk", "clearance_tags": ["*"]},
+                    {"actor_id": "act-mgr", "display_name": "王主管", "role": "manager", "clearance_tags": ["*"]},
+                ],
+            },
+        )["ok"]
+
+        chk1 = _mcp("builder_static_check", {"force_refresh": True})
+        assert chk1["ok"] is True
+        assert chk1["verdict"] == "FAIL", chk1
+        drift_warnings = [w for w in chk1["advisory_warnings"] if w.get("code") == "INCONSISTENT_FIELD_MASKING_ACROSS_OBJECTS"]
+        assert drift_warnings and drift_warnings[0]["object_type"] == "IntakeTicket" and drift_warnings[0]["field_name"] == "contact_phone", chk1
+
+        ext_actor = Actor(actor_id="ext-1", role="ext_buyer", actor_kind="human", display_name="访客")
+        desk_actor = Actor(actor_id="act-desk", role="sales_desk", display_name="周受理", clearance_tags=("*",))
+        sent = RoleInbox.send_message(
+            svc.runtime,
+            ext_actor,
+            assignee_role="sales_desk",
+            title="【提交委托请求】华东智能家电 · （仅授权可见）",
+            message="请受理委托",
+            requested_action="create_intake_ticket",
+            requested_params={"party_name": "华东智能家电", "contact_phone": "13800138001", "note": "常规单"},
+        )
+        snap_desk = srv._build_studio_snapshot(desk_actor)
+        wi = next(it for it in snap_desk["inbox_items"] if it["item_id"] == sent["item_id"])
+        assert "13800138001" not in str(wi.get("requested_params_json") or ""), wi
+        assert "13800138001" not in json.dumps(wi.get("requested_params_preview") or [], ensure_ascii=False), wi
+        prev_map = {p["key"]: p["value"] for p in wi["requested_params_preview"]}
+        assert prev_map["contact_phone"] == "🔒 仅授权可见", prev_map
+
+        assert _mcp(
+            "builder_apply_op",
+            {"op": "set_field_masking", "object_type": "IntakeTicket", "field_name": "contact_phone", "allowed_roles": ["manager"]},
+        )["ok"]
+        chk2 = _mcp("builder_static_check", {"force_refresh": True})
+        assert not [w for w in chk2["advisory_warnings"] if w.get("code") == "INCONSISTENT_FIELD_MASKING_ACROSS_OBJECTS"], chk2
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_static_check_flags_orphan_view_and_remove_view_clears_it_and_warns_unvalidated_external_intake(
+    tmp_path: Path,
+) -> None:
+    """Ratchet WO-4 Round 11 P1 orphan view & P0 external intake missing credential/date guard."""
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+
+        assert _mcp(
+            "builder_create_ontology",
+            {"model_id": "orphan_view_gate", "title_zh": "僵尸视图与外部建单校验", "starter": "blank_with_workcard"},
+        )["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "接待岗", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "guest", "label_zh": "外部访客", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "VisitReq",
+                        "label_zh": "来访申请",
+                        "primary_key": "req_id",
+                        "fields": [
+                            {"name": "party_code", "label_zh": "主体编码", "field_type": "str", "required": True},
+                            {"name": "expected_date", "label_zh": "期望日期", "field_type": "date", "required": True},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "create_visit_req",
+                        "label_zh": "提交来访申请",
+                        "object_type": "VisitReq",
+                        "allowed_roles": ["desk"],
+                        "allowed_external_roles": ["guest"],
+                        "allow_external_origin": True,
+                        "write_fields": ["party_code", "expected_date"],
+                    },
+                    {
+                        "op": "add_view",
+                        "name": "internal_orphan_view",
+                        "object_types": ["VisitReq"],
+                        "actions": [],
+                        "include_reachable_objects": False,
+                    },
+                ]
+            },
+        )["ok"]
+
+        chk1 = _mcp("builder_static_check", {"force_refresh": True})
+        assert chk1["verdict"] == "FAIL", chk1
+        orphan_ws = [w for w in chk1["advisory_warnings"] if w.get("code") == "ORPHAN_UNREFERENCED_VIEW"]
+        assert orphan_ws and orphan_ws[0]["view"] == "internal_orphan_view", chk1
+        intake_ws = [w for w in chk1["advisory_warnings"] if w.get("code") == "EXTERNAL_INTAKE_UNVALIDATED_CREDENTIAL_OR_DATE"]
+        assert intake_ws and set(intake_ws[0]["fields"]) == {"party_code", "expected_date"}, chk1
+
+        rem_res = _mcp("builder_apply_op", {"op": "remove_view", "name": "internal_orphan_view"})
+        assert rem_res["ok"] is True, rem_res
+        assert "internal_orphan_view" not in svc.runtime.spec.views
+
+        chk2 = _mcp("builder_static_check", {"force_refresh": True})
+        assert chk2["verdict"] != "FAIL", chk2
+        assert not [w for w in chk2["advisory_warnings"] if w.get("code") == "ORPHAN_UNREFERENCED_VIEW"], chk2
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_inplace_add_field_replace_add_link_replace_preserves_rls_and_clear_fsm(
+    tmp_path: Path,
+) -> None:
+    """Ratchet DSH session Turn 5/9/12 platform gaps:
+    1) add_field(..., replace=True) upgrades an existing field's type in place (e.g. str -> datetime) and coerces existing M0 values.
+    2) add_link(..., replace=True) upgrades a scalar field (with security_tag_fields) to an ObjectProperty link while automatically preserving is_security_tag and migrating ontology_links.
+    3) add_object_type(..., replace=True, initial_statuses=[], transitions={}) clears FSM back to a stateless dictionary cleanly.
+    """
+    from datetime import datetime
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+
+        assert _mcp(
+            "builder_create_ontology",
+            {"model_id": "inplace_evolve", "title_zh": "字段与关联原地演化", "starter": "blank_with_workcard"},
+        )["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "受理员", "kind": "internal", "accepts_external": True},
+                    {
+                        "op": "add_object_type",
+                        "name": "SiteNode",
+                        "label_zh": "厂区节点",
+                        "primary_key": "site_id",
+                        "fields": [{"name": "site_name", "label_zh": "名称", "field_type": "str", "required": True}],
+                        "initial_statuses": ["启用"],
+                        "transitions": {"启用": ["停用"], "停用": []},
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "MaintCase",
+                        "label_zh": "维保记录",
+                        "primary_key": "case_id",
+                        "security_tag_fields": ["site"],
+                        "fields": [
+                            {"name": "site", "label_zh": "所属厂区", "field_type": "str", "required": True},
+                            {"name": "report_time", "label_zh": "报修时间", "field_type": "str", "required": True},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "create_maint_case",
+                        "label_zh": "登记维保记录",
+                        "object_type": "MaintCase",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": False,
+                        "write_fields": ["site", "report_time"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-desk-east", "display_name": "王一", "role": "desk", "clearance_tags": ["site:S-EAST"]}]},
+        )["ok"]
+        assert _mcp(
+            "builder_seed_sample",
+            {"object_type": "SiteNode", "records": [{"site_id": "S-EAST", "site_name": "华东区", "status": "启用"}]},
+        )["ok"]
+        assert _mcp(
+            "builder_seed_sample",
+            {"object_type": "MaintCase", "records": [{"case_id": "MC-1", "site": "S-EAST", "report_time": "2026-12-04 09:30:00"}]},
+        )["ok"]
+
+        # 1) In-place add_field(replace=True) str -> datetime + preserve M0 coerced datetime
+        rep_fld = _mcp(
+            "builder_apply_op",
+            {
+                "op": "add_field",
+                "object_type": "MaintCase",
+                "field_name": "report_time",
+                "label_zh": "报修时间",
+                "field_type": "datetime",
+                "required": True,
+                "replace": True,
+            },
+        )
+        assert rep_fld["ok"] is True and rep_fld["applied"]["field_type"] == "datetime", rep_fld
+        mc1 = svc.runtime.load_object("MaintCase", "MC-1")
+        assert mc1 is not None and isinstance(mc1.data["report_time"], str)
+        assert "2026-12-04" in mc1.data["report_time"]
+        loaded_obj = svc.runtime.spec.object_types["MaintCase"].model_validate(mc1.data)
+        assert isinstance(loaded_obj.report_time, datetime)
+
+        # 2) In-place add_link(replace=True) scalar security-tag -> ObjectProperty link without losing RLS or data
+        rep_lnk = _mcp(
+            "builder_apply_op",
+            {
+                "op": "add_link",
+                "object_type": "MaintCase",
+                "field_name": "site",
+                "label_zh": "所属厂区",
+                "target_object_type": "SiteNode",
+                "required": True,
+                "replace": True,
+            },
+        )
+        assert rep_lnk["ok"] is True and rep_lnk["applied"]["is_security_tag"] is True, rep_lnk
+        mc_def = svc.runtime.spec.get_object_type_def("MaintCase")
+        assert "site" in mc_def.object_properties and mc_def.object_properties["site"].range == "SiteNode"
+        assert "site" in mc_def.security_tag_fields
+        link_targets = svc.runtime._store.load_link_targets("MaintCase.site", "MaintCase", "MC-1", "SiteNode")
+        assert link_targets == ["S-EAST"]
+        rp_ok = _mcp(
+            "builder_roleplay",
+            {
+                "mode": "execute_action",
+                "actor_id": "act-desk-east",
+                "action_name": "create_maint_case",
+                "params": {"site": "S-EAST", "report_time": "2026-12-05T10:00:00"},
+            },
+        )
+        assert rp_ok["accepted"] is True, rp_ok
+
+        # 3) Clear FSM cleanly back to stateless dictionary
+        clr_fsm = _mcp(
+            "builder_apply_op",
+            {
+                "op": "add_object_type",
+                "name": "SiteNode",
+                "label_zh": "厂区节点",
+                "replace": True,
+                "initial_statuses": [],
+                "transitions": {},
+            },
+        )
+        assert clr_fsm["ok"] is True, clr_fsm
+        sn_def = svc.runtime.spec.get_object_type_def("SiteNode")
+        assert sn_def.transitions == {}
+        assert "status" not in sn_def.model_cls.model_fields
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_migrate_m0_map_values_atomic_pk_and_fk_recode(tmp_path: Path) -> None:
+    """Ratchet DSH session Turn 12 gap: map_values must support atomic PK + referencing FK recoding in one call,
+    and roll back cleanly on dangling reference without committing partial state.
+    """
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+            res = srv.call_tool(tool, args)
+            return bool(res.get("isError", False)), json.loads(res["content"][0]["text"])
+
+        assert not _mcp(
+            "builder_create_ontology",
+            {"model_id": "pk_recode_mig", "title_zh": "主键外键原子重编码", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "mgr", "label_zh": "主管", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "ZoneMaster",
+                        "label_zh": "区域档案",
+                        "primary_key": "zone_id",
+                        "fields": [{"name": "zone_name", "label_zh": "区域名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "AssetUnit",
+                        "label_zh": "资产单元",
+                        "primary_key": "asset_id",
+                        "security_tag_fields": [],
+                        "fields": [{"name": "title", "label_zh": "名称", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_link",
+                        "object_type": "AssetUnit",
+                        "field_name": "zone_id",
+                        "label_zh": "所属区域",
+                        "target_object_type": "ZoneMaster",
+                        "required": True,
+                        "is_security_tag": True,
+                    },
+                ]
+            },
+        )[0]
+        assert not _mcp(
+            "builder_seed_sample",
+            {"object_type": "ZoneMaster", "records": [{"zone_id": "华东区域", "zone_name": "苏州中心"}]},
+        )[0]
+        assert not _mcp(
+            "builder_seed_sample",
+            {"object_type": "AssetUnit", "records": [{"asset_id": "AST-1", "title": "主控单元", "zone_id": "华东区域"}]},
+        )[0]
+
+        # Broken PK rename (forgetting FK update) must fail atomically with zero DB change
+        err_bad, res_bad = _mcp(
+            "builder_migrate_m0",
+            {
+                "steps": [
+                    {"op": "map_values", "object_type": "ZoneMaster", "field": "zone_id", "mapping": {"华东区域": "Z-EAST"}},
+                ]
+            },
+        )
+        assert err_bad and res_bad["error_code"] == "MIGRATION_VALIDATION_FAILED", res_bad
+        assert svc.runtime.load_object("ZoneMaster", "华东区域") is not None
+
+        # Paired atomic PK + FK recode dry_run then commit
+        for dry in (True, False):
+            err_ok, res_ok = _mcp(
+                "builder_migrate_m0",
+                {
+                    "dry_run": dry,
+                    "steps": [
+                        {"op": "map_values", "object_type": "ZoneMaster", "field": "zone_id", "mapping": {"华东区域": "Z-EAST"}},
+                        {"op": "map_values", "object_type": "AssetUnit", "field": "zone_id", "mapping": {"华东区域": "Z-EAST"}},
+                    ],
+                },
+            )
+            assert not err_ok and res_ok["ok"] is True and res_ok["updated_records"] == 2, res_ok
+
+        assert svc.runtime.load_object("ZoneMaster", "华东区域") is None
+        zm_new = svc.runtime.load_object("ZoneMaster", "Z-EAST")
+        ast_new = svc.runtime.load_object("AssetUnit", "AST-1")
+        assert zm_new is not None and zm_new.data["zone_id"] == "Z-EAST"
+        assert ast_new is not None and ast_new.data["zone_id"] == "Z-EAST"
+        assert "zone_id:Z-EAST" in ast_new.security_tags
+        assert svc.runtime._store.load_link_targets("AssetUnit.zone_id", "AssetUnit", "AST-1", "ZoneMaster") == ["Z-EAST"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_custom_logic_smoke_checks_fresh_fork_prevents_seed_starvation(tmp_path: Path) -> None:
+    """Ratchet DSH session Turn 11 gap: fresh_fork / isolate_smoke_checks lets multiple independent
+    positive smoke_checks use the same single available seed record without colliding in one fork.
+    """
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+            res = srv.call_tool(tool, args)
+            return bool(res.get("isError", False)), json.loads(res["content"][0]["text"])
+
+        assert not _mcp(
+            "builder_create_ontology",
+            {"model_id": "smoke_fork_iso", "title_zh": "冒烟沙盘隔离", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "ops", "label_zh": "专员", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "Rig",
+                        "label_zh": "台架",
+                        "primary_key": "rig_id",
+                        "fields": [{"name": "label", "label_zh": "名称", "field_type": "str", "required": True}],
+                        "initial_statuses": ["在用"],
+                        "transitions": {"在用": ["占用"], "占用": ["在用"]},
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "RunTicket",
+                        "label_zh": "占用单",
+                        "primary_key": "tk_id",
+                        "fields": [{"name": "reason", "label_zh": "原因", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_link",
+                        "object_type": "RunTicket",
+                        "field_name": "rig_id",
+                        "label_zh": "台架",
+                        "target_object_type": "Rig",
+                        "required": True,
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "open_ticket_a",
+                        "label_zh": "渠道甲占用",
+                        "object_type": "RunTicket",
+                        "allowed_roles": ["ops"],
+                        "write_fields": ["rig_id", "reason"],
+                        "linked_effects": [
+                            {
+                                "kind": "transition_linked",
+                                "link_field": "rig_id",
+                                "allowed_from_statuses": ["在用"],
+                                "to_status": "占用",
+                                "error_code": "RIG_BUSY",
+                            }
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "open_ticket_b",
+                        "label_zh": "渠道乙占用",
+                        "object_type": "RunTicket",
+                        "allowed_roles": ["ops"],
+                        "write_fields": ["rig_id", "reason"],
+                        "linked_effects": [
+                            {
+                                "kind": "transition_linked",
+                                "link_field": "rig_id",
+                                "allowed_from_statuses": ["在用"],
+                                "to_status": "占用",
+                                "error_code": "RIG_BUSY",
+                            }
+                        ],
+                    },
+                ]
+            },
+        )[0]
+        assert not _mcp(
+            "builder_seed_sample",
+            {"object_type": "Rig", "records": [{"rig_id": "RIG-1", "label": "一号台架", "status": "在用"}]},
+        )[0]
+        assert not _mcp(
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-ops", "display_name": "赵工", "role": "ops", "clearance_tags": ["*"]}]},
+        )[0]
+
+        code = (
+            "from open_ontology.spec import InvariantError\n\n"
+            "def register_custom_logic(ov):\n"
+            "    def _guard(batch, params):\n"
+            "        if not str(getattr(params, 'reason', '') or '').strip():\n"
+            "            raise InvariantError('原因不能为空', code='EMPTY_REASON')\n"
+            "    ov.add_precondition('open_ticket_a', _guard)\n"
+        )
+        # Sequential mode collides on RIG-1
+        err_seq, res_seq = _mcp(
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": code,
+                "smoke_checks": [
+                    {"actor_id": "act-ops", "action_name": "open_ticket_a", "params": {"rig_id": "RIG-1", "reason": "甲"}, "expect_accepted": True},
+                    {"actor_id": "act-ops", "action_name": "open_ticket_b", "params": {"rig_id": "RIG-1", "reason": "乙"}, "expect_accepted": True},
+                ],
+            },
+        )
+        assert err_seq and res_seq["error_code"] == "CUSTOM_LOGIC_SMOKE_CHECK_FAILED", res_seq
+
+        # fresh_fork=True on step 2 succeeds
+        err_ff, res_ff = _mcp(
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": code,
+                "smoke_checks": [
+                    {"actor_id": "act-ops", "action_name": "open_ticket_a", "params": {"rig_id": "RIG-1", "reason": "甲"}, "expect_accepted": True},
+                    {"actor_id": "act-ops", "action_name": "open_ticket_b", "params": {"rig_id": "RIG-1", "reason": "乙"}, "expect_accepted": True, "fresh_fork": True},
+                    {"actor_id": "act-ops", "action_name": "open_ticket_a", "params": {"rig_id": "RIG-1", "reason": "   "}, "expect_accepted": False, "fresh_fork": True},
+                ],
+            },
+        )
+        assert not err_ff and res_ff["ok"] is True and len(res_ff["smoke_results"]) == 3, res_ff
+
+        # isolate_smoke_checks=True also succeeds cleanly
+        err_iso, res_iso = _mcp(
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": code,
+                "isolate_smoke_checks": True,
+                "smoke_checks": [
+                    {"actor_id": "act-ops", "action_name": "open_ticket_a", "params": {"rig_id": "RIG-1", "reason": "甲"}, "expect_accepted": True},
+                    {"actor_id": "act-ops", "action_name": "open_ticket_b", "params": {"rig_id": "RIG-1", "reason": "乙"}, "expect_accepted": True},
+                ],
+            },
+        )
+        assert not err_iso and res_iso["ok"] is True, res_iso
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_builder_simtest_run_derived_mode_custom_messages_and_expectation(tmp_path: Path) -> None:
+    """Ratchet: builder_simtest_run supports mode='derived', path_attainment, custom messages[], and expectation failure."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "prism_ops", "title_zh": "棱镜调度测试", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "steward", "label_zh": "调度员", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "guest", "label_zh": "访客", "kind": "external", "allowed_target_roles": ["steward"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "Orb",
+                        "label_zh": "光球",
+                        "primary_key": "orb_id",
+                        "fields": [{"name": "label", "label_zh": "名称", "field_type": "str", "required": True}],
+                        "initial_statuses": ["待激活"],
+                        "transitions": {"待激活": ["已激活"], "已激活": []},
+                    },
+                    {"op": "add_create_action", "object_type": "Orb", "action_name": "create_orb", "label_zh": "建球", "allowed_roles": ["steward"], "allow_external_origin": True, "allowed_external_roles": ["guest"]},
+                    {"op": "add_transition_action", "object_type": "Orb", "action_name": "activate_orb", "label_zh": "激活", "from_statuses": ["待激活"], "to_status": "已激活", "allowed_roles": ["steward"]},
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-s1", "display_name": "张员", "role": "steward", "clearance_tags": ["*"]}]},
+        )[0]
+
+        # 1) Pure deterministic mode='derived' returns path_attainment & derived_summary cleanly
+        err_d, res_d = _call_tool(client, "builder_simtest_run", {"mode": "derived"})
+        assert not err_d and res_d["ok"] is True, res_d
+        assert res_d["mode"] == "derived"
+        assert res_d["verdict"] == "PASS", res_d
+        assert res_d["hard_checks_passed"] is True
+        assert res_d["primary_fingerprint_unchanged"] is True
+        assert res_d["path_attainment"]["fsm_edges_total"] == 1
+        assert res_d["path_attainment"]["fsm_edges_hit"] == 1
+        assert res_d["path_attainment"]["fsm_path_attainment_pct"] == 100
+        assert res_d["derived_summary"]["negative_guards_passed"] >= 1
+        assert "work_item_actions" in res_d["db_execution_stats"]
+        assert "domain_updates" in res_d["db_execution_stats"]
+
+        # 2) custom_stimuli supports messages[] without 'message' & expectation hard oracle fails on unmet goal
+        err_exp, res_exp = _call_tool(
+            client,
+            "builder_simtest_run",
+            {
+                "mode": "quick",
+                "custom_stimuli": [
+                    {
+                        "scenario_id": "scripted_expect_fail",
+                        "title_zh": "带硬期望的多轮剧本",
+                        "messages": ["第一轮来信", "第二轮跟进"],
+                        "expectation": {
+                            "expected_rejection_codes": ["NONEXISTENT_HARD_CODE"],
+                        },
+                    }
+                ],
+            },
+        )
+        assert not err_exp and res_exp["ok"] is True, res_exp
+        assert res_exp["hard_checks_passed"] is False
+        assert res_exp["verdict"] == "FAIL"
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_builder_simtest_run_custom_internal_steps_and_seed_overrides(tmp_path: Path) -> None:
+    """Ratchet: builder_simtest_run supports internal_steps + seed_overrides without 'message'."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        assert not _call_tool(
+            client,
+            "builder_create_ontology",
+            {"model_id": "prism_chain", "title_zh": "光球内部动作链测试", "starter": "blank_with_workcard"},
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "steward", "label_zh": "调度员", "kind": "internal"},
+                    {"op": "add_role", "name": "observer", "label_zh": "观察员", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "Orb",
+                        "label_zh": "光球",
+                        "primary_key": "orb_id",
+                        "fields": [{"name": "label", "label_zh": "名称", "field_type": "str", "required": True}],
+                        "initial_statuses": ["待激活"],
+                        "transitions": {"待激活": ["已激活"], "已激活": []},
+                    },
+                    {"op": "add_transition_action", "object_type": "Orb", "action_name": "activate_orb", "label_zh": "激活光球", "from_statuses": ["待激活"], "to_status": "已激活", "allowed_roles": ["steward"]},
+                ]
+            },
+        )[0]
+        assert not _call_tool(
+            client,
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-s1", "display_name": "张员", "role": "steward", "clearance_tags": ["*"]}]},
+        )[0]
+
+        err_ok, res_ok = _call_tool(
+            client,
+            "builder_simtest_run",
+            {
+                "mode": "quick",
+                "custom_stimuli": [
+                    {
+                        "scenario_id": "mcp_internal_chain_pass",
+                        "title_zh": "观察员越权被拦 + 调度员合法激活",
+                        "seed_overrides": [
+                            {"object_type": "Orb", "records": [{"orb_id": "ORB-SEED-9", "label": "星光九号", "status": "待激活"}]}
+                        ],
+                        "internal_steps": [
+                            {
+                                "actor_role": "observer",
+                                "action": "activate_orb",
+                                "params": {"orb_id": "ORB-SEED-9"},
+                                "expect_rejected": True,
+                                "expect_error_code": "UNAUTHORIZED",
+                            },
+                            {
+                                "actor_role": "steward",
+                                "action": "activate_orb",
+                                "params": {"orb_id": "ORB-SEED-9"},
+                            },
+                        ],
+                        "expectation": {
+                            "min_committed_domain_actions": 1,
+                            "expected_actions": ["activate_orb"],
+                            "expected_rejection_codes": ["UNAUTHORIZED"],
+                            "expected_final_statuses": {"Orb:ORB-SEED-9": "已激活"},
+                        },
+                    },
+                    {
+                        "scenario_id": "mcp_internal_chain_forbid",
+                        "title_zh": "重复越权调用零落库拦截",
+                        "seed_overrides": [
+                            {"object_type": "Orb", "records": [{"orb_id": "ORB-SEED-10", "label": "星光十号", "status": "待激活"}]}
+                        ],
+                        "internal_steps": [
+                            {
+                                "actor_role": "observer",
+                                "action": "activate_orb",
+                                "params": {"orb_id": "ORB-SEED-10"},
+                                "expect_rejected": True,
+                                "expect_error_code": "UNAUTHORIZED",
+                            }
+                        ],
+                        "expectation": {
+                            "forbid_domain_mutations": True,
+                            "expected_rejection_codes": ["UNAUTHORIZED"],
+                        },
+                    },
+                ],
+            },
+        )
+        assert not err_ok and res_ok["ok"] is True, res_ok
+        assert res_ok["hard_checks_passed"] is True, res_ok
+        assert res_ok["verdict"] == "PASS", res_ok
+        assert res_ok["primary_fingerprint_unchanged"] is True
+
+        # Mismatched expected error code must fail hard checks cleanly
+        err_bad, res_bad = _call_tool(
+            client,
+            "builder_simtest_run",
+            {
+                "mode": "quick",
+                "custom_stimuli": [
+                    {
+                        "scenario_id": "mcp_internal_bad_code",
+                        "internal_steps": [
+                            {
+                                "actor_role": "observer",
+                                "action": "activate_orb",
+                                "params": {"orb_id": "ORB-NONE"},
+                                "expect_rejected": True,
+                                "expect_error_code": "SOME_OTHER_CODE",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        assert not err_bad and res_bad["ok"] is True, res_bad
+        assert res_bad["hard_checks_passed"] is False
+        assert res_bad["verdict"] == "FAIL"
+    finally:
+        svc.close()
+        svc.runtime.close()

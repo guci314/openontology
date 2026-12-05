@@ -386,6 +386,8 @@ def register_work_item_primitives(
             )
 
     def _check_not_claimed_by_other(ctx: Any, row: Any) -> None:
+        if str(getattr(row, "status", "") or "").strip().upper() == "ESCALATED":
+            return
         existing_claimed = str(getattr(row, "claimed_by_actor_id", "") or "").strip()
         if (
             existing_claimed
@@ -1544,9 +1546,10 @@ class RoleInbox:
 
         existing_claimed_by = str(norm.get("claimed_by_actor_id") or "").strip()
         if (
-            existing_claimed_by
+            str(status_val or "").strip().upper() != "ESCALATED"
+            and existing_claimed_by
             and existing_claimed_by != actor.actor_id
-            and actor.role != "admin"
+            and actor.role not in admin_set
         ):
             raise InvariantError(
                 f"{desc.object_type}:{item_id} is already claimed by {existing_claimed_by!r}, "

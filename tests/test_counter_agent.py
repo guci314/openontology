@@ -480,7 +480,437 @@ def test_studio_negotiation_exchange_http_with_counter_agent_and_custom_skill(tm
             json={"session_id": sid, "utterance": "请问这里可以办什么业务？"},
         )
         assert chat_resp.status_code == 200
-        assert chat_resp.json()["agent_mode_used"] in ("deterministic_fallback", "deterministic")
+        assert chat_resp.json()["agent_mode_used"] in ("deterministic_fallback", "deterministic", "deterministic_consult", "deterministic_consult_fallback")
     finally:
         svc.close()
         svc.runtime.close()
+
+
+def test_counter_agent_update_form_draft_tool_and_field_guidance() -> None:
+    """Verify counter agent exposes update_form_draft + available_options and syncs chat choices back into session.draft_params."""
+    rt = _seed_skyport_runtime()
+    try:
+        proto = CounterNegotiationProtocol(default_max_turns=20)
+        visitor = Actor(actor_id="ext-ship-5", role="visitor", clearance_tags={"*"})
+        t0 = proto.open_session(rt, visitor, "harbor_desk", "")
+        observed_actions_payload: list[dict[str, Any]] = []
+
+        async def _consult_and_fill_runner(agent, messages):
+            tool_names = {getattr(t, "name", "") for t in agent.tools}
+            assert "update_form_draft" in tool_names
+            acts = json.loads(await _invoke_tool(agent, "list_requestable_actions", {}))
+            observed_actions_payload.append(acts)
+            upd = json.loads(
+                await _invoke_tool(
+                    agent,
+                    "update_form_draft",
+                    {
+                        "action_name": "reserve_berth",
+                        "params_json": json.dumps({"berth_id": "SB-201"}, ensure_ascii=False),
+                    },
+                )
+            )
+            assert upd["ok"] is True
+            assert upd["draft_params"]["berth_id"] == "SB-201"
+            assert "berth_id" in upd["updated_fields"]
+            return _FakeResult("我已为您查过公开泊位，SB-201 目前空闲，并已先帮您把「泊位」选好在左侧表单里，您只需再补充「船名」后点核验提交即可。")
+
+        chat_out = run_counter_agent_turn_sync(
+            protocol=proto,
+            session_id=t0.session_id,
+            external_actor=visitor,
+            utterance="请问有什么可用泊位？帮我先选第一个空闲的，船名我一会儿自己填。",
+            runtime=rt,
+            interaction_mode="chat",
+            model_override="mock-model",
+            runner_override=_consult_and_fill_runner,
+        )
+        assert chat_out.mode_used == "openai_sdk"
+        assert chat_out.turn.phase == "OPEN"
+        assert chat_out.session.draft_target_action == "reserve_berth"
+        assert chat_out.session.draft_params["berth_id"] == "SB-201"
+        assert "berth_id" in chat_out.turn.updated_fields
+        # Rich field guidance on list_requestable_actions + zero masked leaks
+        action_info = observed_actions_payload[0]["actions"][0]
+        assert action_info["fields"]["berth_id"]["label_zh"] == "泊位号"
+        assert action_info["fields"]["vessel_name"]["required"] is True
+        assert "98765" not in json.dumps(observed_actions_payload[0], ensure_ascii=False)
+
+        # Now user fills remaining field on the left form and clicks deterministic form submit
+        form_out = run_counter_agent_turn_sync(
+            protocol=proto,
+            session_id=t0.session_id,
+            external_actor=visitor,
+            utterance="",
+            runtime=rt,
+            interaction_mode="form",
+            target_action="reserve_berth",
+            proposed_params={"berth_id": "SB-201", "vessel_name": "NCC-1701"},
+        )
+        assert form_out.mode_used == "deterministic"
+        assert form_out.turn.phase == "PROPOSED"
+        assert form_out.turn.proposal is not None
+    finally:
+        rt.close()
+
+    # Verify ObjectProperty FK field exposes `available_options` without leaking masked fields
+    from open_ontology.spec import ObjectProperty
+
+    class _Item(ObjectType):
+        __primary_key__ = "item_id"
+        __title__ = "item_name"
+        __masked_fields__ = {"secret_margin": ("clerk",)}
+        item_id: str
+        item_name: str
+        secret_margin: int = 777666
+
+    class _Order(ObjectType):
+        __primary_key__ = "order_id"
+        __title__ = "buyer"
+        order_id: str
+        item: ObjectProperty[_Item] | None = None
+        buyer: str = ""
+
+    class _CreateOrderParams(BaseModel):
+        item: ObjectProperty[_Item]
+        buyer: str
+
+    fk_spec = OntologySpec()
+    fk_spec.object_type(_Item)
+    fk_spec.object_type(_Order)
+    fk_spec.role("clerk", "前厅接待", kind="internal", accepts_external=True)
+    @fk_spec.edit_function("create_order", _CreateOrderParams, touched_object_types=("_Order",))
+    def _create_order(ctx, p: _CreateOrderParams) -> None:
+        _ = (ctx, p)
+    fk_spec.declare_action("create_order", edit_function="create_order", allowed_roles=("clerk",), allow_external_origin=True)
+    fk_spec.register_view(ScopedViewSpec(name="pub_items", object_types=("_Item",), actions=("create_order",), include_reachable_objects=False))
+    fk_spec.role("guest", "客户", kind="external", allowed_target_roles=("clerk",), disclosure_view="pub_items")
+    register_work_item_primitives(fk_spec)
+    fk_rt = OntologyRuntime(fk_spec, db_path=":memory:")
+    try:
+        fk_rt.put_object(_Item(item_id="ITM-1", item_name="标准服务包", secret_margin=777666))
+        fk_proto = CounterNegotiationProtocol(default_max_turns=20)
+        guest = Actor(actor_id="ext-g1", role="guest", clearance_tags={"*"})
+        s0 = fk_proto.open_session(fk_rt, guest, "clerk", "")
+        seen_fk_acts: list[dict[str, Any]] = []
+
+        async def _fk_runner(agent, messages):
+            acts = json.loads(await _invoke_tool(agent, "list_requestable_actions", {}))
+            seen_fk_acts.append(acts)
+            return _FakeResult("可选标准服务包（ITM-1）。")
+
+        out_fk = run_counter_agent_turn_sync(
+            protocol=fk_proto,
+            session_id=s0.session_id,
+            external_actor=guest,
+            utterance="有什么项目？",
+            runtime=fk_rt,
+            interaction_mode="chat",
+            model_override="mock-model",
+            runner_override=_fk_runner,
+        )
+        assert out_fk.turn.phase == "OPEN"
+        fld_item = seen_fk_acts[0]["actions"][0]["fields"]["item"]
+        assert fld_item["link_target"] == "_Item"
+        assert fld_item["available_options"] and fld_item["available_options"][0]["object_id"] == "ITM-1"
+        assert "777666" not in json.dumps(seen_fk_acts[0], ensure_ascii=False)
+    finally:
+        fk_rt.close()
+
+
+
+def test_list_requestable_actions_exposes_masked_pii_intake_hides_financial_and_syncs_refs_to_fk() -> None:
+    """Ratchet UI-agent single-source parity: read-masked customer PII stays writable in create intake & chat help,
+    while optional internal financial masked fields are excluded and referenced_records sync into single-FK params."""
+    from open_ontology.counter_protocol import CounterNegotiationProtocol, _format_field_help_reply, build_disclosure_packet
+    from open_ontology.inbox import register_work_item_primitives
+    from open_ontology.runtime import OntologyRuntime
+    from open_ontology.spec import Actor, ObjectProperty, ObjectType, OntologySpec, ScopedViewSpec
+    from pydantic import BaseModel
+
+    class Venue(ObjectType):
+        __primary_key__ = "venue_id"
+        __title__ = "venue_name"
+        venue_id: str
+        venue_name: str
+        status: str = "可用"
+
+    class Ticket(ObjectType):
+        __primary_key__ = "ticket_id"
+        __title__ = "customer_name"
+        __masked_fields__ = {
+            "customer_name": ("desk",),
+            "contact_phone": ("desk",),
+            "settlement_amount": ("desk",),
+        }
+        ticket_id: str
+        customer_name: str
+        contact_phone: str
+        venue_id: ObjectProperty[Venue]
+        settlement_amount: int = 0
+        status: str = "待受理"
+
+    class CreateTicketParams(BaseModel):
+        customer_name: str
+        contact_phone: str
+        venue_id: ObjectProperty[Venue]
+        settlement_amount: int = 0
+
+    spec = OntologySpec()
+    spec.object_type(Venue)
+    spec.object_type(Ticket)
+
+    @spec.edit_function("create_ticket", CreateTicketParams, touched_object_types=("Ticket",))
+    def _create_ticket(ctx: Any, p: CreateTicketParams) -> None:
+        ctx.create(
+            Ticket(
+                ticket_id="TK-0001",
+                customer_name=p.customer_name,
+                contact_phone=p.contact_phone,
+                venue_id=p.venue_id,
+                settlement_amount=p.settlement_amount,
+            )
+        )
+
+    spec.role("desk", "受理台", kind="internal", accepts_external=True)
+    spec.register_view(ScopedViewSpec(name="pub_venues", object_types=("Venue",), include_reachable_objects=False))
+    spec.role("guest", "客户", kind="external", allowed_target_roles=("desk",), disclosure_view="pub_venues")
+    spec.declare_action(
+        "create_ticket",
+        edit_function="create_ticket",
+        allowed_roles=("desk",),
+        allowed_external_roles=("guest",),
+        allow_external_origin=True,
+        touched_object_types=("Ticket",),
+    )
+    spec.update_display(
+        {
+            "fields": {
+                "customer_name": "姓名",
+                "contact_phone": "电话",
+                "venue_id": "场地",
+                "settlement_amount": "结算金额",
+            }
+        }
+    )
+    register_work_item_primitives(spec)
+    rt = OntologyRuntime(spec, db_path=":memory:")
+    try:
+        rt.put_object(Venue(venue_id="V-03", venue_name="星河报告厅"))
+        guest = Actor(actor_id="ext-1", role="guest", clearance_tags={"*"})
+        proto = CounterNegotiationProtocol()
+        s0 = proto.open_session(rt, guest, "desk", "")
+
+        # Deterministic help reply & DisclosurePacket.intake_fields expose PII (`姓名`, `电话`) and hide financial `结算金额`
+        packet = build_disclosure_packet(rt, guest)
+        act_schema = packet.requestable_actions[0]
+        assert set(act_schema.intake_fields) == {"customer_name", "contact_phone", "venue_id"}
+        assert "settlement_amount" not in act_schema.intake_fields
+        help_txt = _format_field_help_reply(
+            rt.spec, packet, rt.spec.get_action("create_ticket"), "怎么填？", external_role="guest"
+        )
+        assert "姓名" in help_txt and "电话" in help_txt and "结算金额" not in help_txt
+
+        # Agent runner sees the exact same fields & update_form_draft writes PII + syncs referenced_records -> FK param!
+        seen_actions: list[dict[str, Any]] = []
+
+        async def _runner(agent, messages):
+            acts = json.loads(await _invoke_tool(agent, "list_requestable_actions", {}))
+            seen_actions.append(acts)
+            await _invoke_tool(
+                agent,
+                "update_form_draft",
+                {
+                    "action_name": "create_ticket",
+                    "params_json": json.dumps({"customer_name": "谷词", "contact_phone": "18674048895"}),
+                    "referenced_records_json": json.dumps([["Venue", "V-03", 1]]),
+                },
+            )
+            return _FakeResult("已填入姓名、电话和场地。")
+
+        out = run_counter_agent_turn_sync(
+            protocol=proto,
+            session_id=s0.session_id,
+            external_actor=guest,
+            utterance="我叫谷词，电话 18674048895，选星河报告厅",
+            runtime=rt,
+            interaction_mode="chat",
+            model_override="mock-model",
+            runner_override=_runner,
+        )
+        fld_keys = set(seen_actions[0]["actions"][0]["fields"].keys())
+        assert fld_keys == {"customer_name", "contact_phone", "venue_id"}
+        assert out.session.draft_params["customer_name"] == "谷词"
+        assert out.session.draft_params["contact_phone"] == "18674048895"
+        assert out.session.draft_params["venue_id"] == "V-03"
+    finally:
+        rt.close()
+
+
+def test_counter_friendly_summary_hides_raw_pks_injects_today_and_exposes_next_actions(tmp_path) -> None:
+    import asyncio
+    from datetime import datetime
+    from adapters.openai_actor_adapter import OpenAIActorAdapter, _compose_counter_instructions
+    from open_ontology.actor_adapters import ActorAdapterRegistry
+    from open_ontology.counter_protocol import _format_proposal_summary, build_disclosure_packet
+    from open_ontology.inbox import register_work_item_primitives
+    from open_ontology.spec import ObjectProperty
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    instr = _compose_counter_instructions(
+        "",
+        role_label="患者",
+        counter_role_label="分诊台护士",
+        model_title="门诊预约",
+    )
+    assert today_str in instr
+
+    class Dept(ObjectType):
+        __primary_key__ = "dept_id"
+        __title__ = "dept_name"
+        dept_id: str
+        dept_name: str
+        status: str = "开诊"
+
+    class Appointment(ObjectType):
+        __primary_key__ = "appt_id"
+        __title__ = "patient_name"
+        __masked_fields__ = {"symptom_note": ("triage_nurse",)}
+        appt_id: str
+        patient_name: str
+        dept_id: ObjectProperty[Dept]
+        symptom_note: str = ""
+        status: str = "待分诊"
+
+    class CreateApptParams(BaseModel):
+        patient_name: str
+        dept_id: ObjectProperty[Dept]
+
+    class ConfirmApptParams(BaseModel):
+        appt_id: ObjectProperty[Appointment]
+        triage_note: str = "已核查通过"
+
+    spec = OntologySpec()
+    spec.object_type(Dept)
+    spec.object_type(Appointment)
+
+    @spec.edit_function("submit_appt", CreateApptParams, touched_object_types=("Appointment",))
+    def _submit_appt(ctx: Any, p: CreateApptParams) -> None:
+        ctx.create(Appointment(appt_id="AP-001", patient_name=p.patient_name, dept_id=p.dept_id))
+
+    @spec.edit_function("confirm_appt", ConfirmApptParams, touched_object_types=("Appointment",))
+    def _confirm_appt(ctx: Any, p: ConfirmApptParams) -> None:
+        obj = ctx.require(Appointment, p.appt_id)
+        ctx.modify(obj, status="待就诊")
+
+    _confirm_appt.__from_statuses__ = ("待分诊",)  # type: ignore[attr-defined]
+    _confirm_appt.__to_status__ = "待就诊"  # type: ignore[attr-defined]
+
+    spec.declare_action(
+        "submit_appt",
+        edit_function="submit_appt",
+        allowed_roles=("triage_nurse",),
+        allowed_external_roles=("patient",),
+        allow_external_origin=True,
+        touched_object_types=("Appointment",),
+    )
+    spec.declare_action(
+        "confirm_appt",
+        edit_function="confirm_appt",
+        allowed_roles=("triage_nurse",),
+        allow_external_origin=False,
+        touched_object_types=("Appointment",),
+    )
+    spec.role("triage_nurse", "分诊台护士", kind="internal", accepts_external=True)
+    spec.register_view(ScopedViewSpec(name="pub_depts", object_types=("Dept",), include_reachable_objects=False))
+    spec.role("patient", "患者", kind="external", allowed_target_roles=("triage_nurse",), disclosure_view="pub_depts")
+    spec.update_display(
+        {
+            "objects": {"Dept": "科室", "Appointment": "预约单"},
+            "actions": {"submit_appt": "提交预约申请", "confirm_appt": "确认预约落单"},
+            "fields": {"patient_name": "患者姓名", "dept_id": "所属科室", "symptom_note": "初诊症状说明"},
+        }
+    )
+    register_work_item_primitives(spec)
+
+    rt = OntologyRuntime(spec, db_path=":memory:")
+    try:
+        rt.put_object(Dept(dept_id="DEPT-02", dept_name="口腔正畸科"))
+        patient = Actor(actor_id="ext-p1", role="patient", clearance_tags={"*"})
+        pkt = build_disclosure_packet(rt, patient)
+        summary = _format_proposal_summary(
+            rt.spec,
+            "submit_appt",
+            {"patient_name": "谷词", "dept_id": "DEPT-02"},
+            [("Dept", "DEPT-02", 1)],
+            disclosure=pkt,
+        )
+        assert "口腔正畸科" in summary
+        assert "DEPT-02" not in summary
+        assert "（关联：" not in summary
+
+        # Digital worker resolving WorkItem receives `available_next_actions` when created object stays in 待分诊
+        captured: list[dict[str, Any]] = []
+        seen_instructions: list[str] = []
+
+        async def _auto_runner(agent, task_prompt, session=None):
+            seen_instructions.append(str(getattr(agent, "instructions", "") or ""))
+            res_raw = await _invoke_tool(
+                agent,
+                "resolve_work_item",
+                {
+                    "item_id": "WI-AUTO-1",
+                    "decision": "complete",
+                    "resolution_note": "核查通过落单",
+                },
+            )
+            captured.append(json.loads(res_raw))
+            return _FakeResult("done")
+
+        reg = ActorAdapterRegistry()
+        adp = OpenAIActorAdapter(model_override="mock-model", runner_override=_auto_runner, allow_in_pytest=True)
+        reg.register_adapter("openai_agents", adp)
+        mdir = tmp_path / "models" / "clinic"
+        reg.mount_actor(
+            spec=rt.spec,
+            mdir=mdir,
+            instance_id="main",
+            role="triage_nurse",
+            actor_id="agt-nurse",
+            display_name="小慧",
+            autonomy_mode="AUTO",
+        )
+        wi_open = rt.submit_action(
+            "run-open-wi",
+            "open_work_item",
+            {
+                "item_id": "WI-AUTO-1",
+                "title": "预约申请",
+                "card_kind": "EXECUTION",
+                "assignee_role": "triage_nurse",
+                "requested_action": "submit_appt",
+                "requested_params_json": json.dumps({"patient_name": "谷词", "dept_id": "DEPT-02"}),
+            },
+            Actor(actor_id="nurse-seed", role="triage_nurse", clearance_tags={"*"}),
+        )
+        assert wi_open
+        asyncio.run(
+            reg.dispatch_inbox_events(
+                mdir=mdir,
+                instance_id="main",
+                run_with_runtime=lambda fn: fn(rt),
+                seed_item_ids=["WI-AUTO-1"],
+            )
+        )
+        assert captured and captured[0]["ok"] is True
+        next_acts = captured[0].get("available_next_actions") or []
+        assert any(a["action_name"] == "confirm_appt" and a["target_object_id"] == "AP-001" for a in next_acts)
+        assert seen_instructions
+        assert "actor_id=" not in seen_instructions[0]
+        assert "自然业务中文铁律" in seen_instructions[0]
+        assert "排班与前置条件诚实铁律" in seen_instructions[0]
+        assert "本模型脱敏隐私字段清单" in seen_instructions[0]
+        assert "脱敏内容零转述铁律" in seen_instructions[0]
+        assert "初诊症状说明" in seen_instructions[0]
+    finally:
+        rt.close()

@@ -49,6 +49,7 @@ from .spec import (
     OntologySpec,
     PermissionDeniedError,
     ScopedViewSpec,
+    extract_value_object_meta,
 )
 from .store import safe_pushdown_filters
 
@@ -2990,6 +2991,8 @@ def describe_sql_schema(
         visible = set(spec.object_types)
 
     tables: list[dict[str, Any]] = []
+    referenced_vts: set[str] = set()
+    vt_queue: list[str] = []
     for name, cls in spec.object_types.items():
         if name not in visible:
             continue
@@ -3010,6 +3013,15 @@ def describe_sql_schema(
             if fname in obj_props:
                 col_entry["references"] = obj_props[fname].range
                 col_entry["cardinality"] = obj_props[fname].cardinality
+            else:
+                vt_meta = extract_value_object_meta(finfo)
+                if vt_meta is not None:
+                    vt_name = vt_meta[0].__name__
+                    col_entry["value_type"] = vt_name
+                    col_entry["multiple"] = vt_meta[1]
+                    if vt_name not in referenced_vts:
+                        referenced_vts.add(vt_name)
+                        vt_queue.append(vt_name)
             cols.append(col_entry)
         tables.append(
             {
@@ -3017,6 +3029,36 @@ def describe_sql_schema(
                 "primary_key": tdef.primary_key,
                 "indexed_fields": list(tdef.indexed_fields),
                 "columns": cols,
+            }
+        )
+
+    while vt_queue:
+        cur_vt = vt_queue.pop(0)
+        vtdef = spec.value_type_defs.get(cur_vt)
+        if vtdef is None:
+            continue
+        for sub_vt in vtdef.nested_value_types:
+            if sub_vt not in referenced_vts:
+                referenced_vts.add(sub_vt)
+                vt_queue.append(sub_vt)
+
+    value_types_out: list[dict[str, Any]] = []
+    for vt_name, vtdef in spec.value_type_defs.items():
+        if vt_name not in referenced_vts:
+            continue
+        vcols: list[dict[str, Any]] = []
+        for fname, finfo in vtdef.model_cls.model_fields.items():
+            ventry: dict[str, Any] = {"name": fname}
+            vt_meta = extract_value_object_meta(finfo)
+            if vt_meta is not None:
+                ventry["value_type"] = vt_meta[0].__name__
+                ventry["multiple"] = vt_meta[1]
+            vcols.append(ventry)
+        value_types_out.append(
+            {
+                "name": vt_name,
+                "nested_value_types": list(vtdef.nested_value_types),
+                "fields": vcols,
             }
         )
 
@@ -3037,5 +3079,6 @@ def describe_sql_schema(
         "by_object_syntax": "SUM(alias.field BY alias) / AVG(alias.field BY alias) / COUNT(BY alias)",
         "linked_predicate_syntax": "LINKED(source_alias, 'link_type', target_alias)",
         "tables": tables,
+        "value_types": value_types_out,
         "links": links,
     }

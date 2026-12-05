@@ -35,6 +35,7 @@ __all__ = [
     "spec",
     "MasterEntity",
     "BalanceLedger",
+    "DerivedLedger",
     "ProcessDocument",
     "EventVoucher",
     "WorkCardKind",
@@ -69,6 +70,13 @@ class BalanceLedger(OntologyObject):
     #: 账证守恒规则：{余额字段名: (凭证类型名, 凭证指向本台账的对象属性字段名, 凭证有符号增量字段名)}
     __voucher_delta_rules__: ClassVar[dict[str, tuple[str, str, str]]] = {}
     __meta_extension_attrs__: ClassVar[tuple[str, ...]] = ("__voucher_delta_rules__",)
+
+
+@spec.object_type
+class DerivedLedger(BalanceLedger):
+    """物化派生台账原型：由上游事件凭证同事务推导并受账证 Δ 守恒与非负边界保护，禁止人工直写。"""
+
+    __abstract__: ClassVar[bool] = True
 
 
 @spec.object_type
@@ -118,18 +126,18 @@ def business_non_negative_fields(view: Any) -> bool:
 @spec.transition_invariant(
     "process_document_state_transitions",
     code="ILLEGAL_DOCUMENT_TRANSITION",
-    description="流程作业单据的创建初态、状态跃迁边及删除前置状态必须符合模型状态机声明。",
+    description="所有声明状态机的业务对象（含流程单据与有状态主数据）的创建初态、跃迁边及删除前置状态必须符合模型状态机声明。",
 )
 def process_document_state_transitions(diff: Any, view: Any) -> bool:
     for change in diff.object_changes:
         tdef = view.spec.get_object_type_def(change.object_type)
         cls = tdef.model_cls
-        if not issubclass(cls, ProcessDocument):
-            continue
         status_field = tdef.status_field or "status"
         initial_statuses = tdef.initial_statuses
         transitions = tdef.transitions
         deletable_statuses = tdef.deletable_statuses
+        if initial_statuses is None and not transitions and deletable_statuses is None:
+            continue
 
         if change.kind == "create":
             if initial_statuses is not None:
@@ -227,6 +235,13 @@ spec.display = {
     },
     "categories": {
         "Business": "商业核心",
+    },
+    "objects": {
+        "MasterEntity": "主数据",
+        "ProcessDocument": "流程单据",
+        "EventVoucher": "事实凭证",
+        "DerivedLedger": "派生台账",
+        "BalanceLedger": "派生台账",
     },
 }
 

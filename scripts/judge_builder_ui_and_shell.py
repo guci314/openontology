@@ -254,8 +254,12 @@ def _audit_frontend_cards_in_playwright(
         html_path.write_text(_build_harness_html(client_js, normalized_cards), encoding="utf-8")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1180, "height": 960})
+            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN"])
+            context = browser.new_context(
+                viewport={"width": 1180, "height": 960},
+                locale="zh-CN",
+            )
+            page = context.new_page()
             page.on("pageerror", lambda err: page_errors.append(str(err)))
             page.goto(f"file://{html_path}", wait_until="load", timeout=25000)
             page.wait_for_timeout(700)

@@ -38,8 +38,10 @@ from .spec import (
     OntologySpec,
     PermissionDeniedError,
     ScopedViewSpec,
+    extract_actor_ref_meta,
     extract_auto_id_meta,
     extract_object_property_meta,
+    extract_value_object_meta,
 )
 
 __all__ = [
@@ -97,7 +99,9 @@ def _type_name(annotation: Any) -> str:
 
 def _json_safe(value: Any) -> Any:
     """Return a strict plain-JSON copy of a declaration value, or ``_MISSING``."""
-    if isinstance(value, Enum):
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
+    elif isinstance(value, Enum):
         value = value.value
     try:
         encoded = json.dumps(value, allow_nan=False)
@@ -170,6 +174,18 @@ def _describe_field(
             row["multiple"] = meta[1]
     if extract_auto_id_meta(info):
         row["auto_generated"] = True
+    if row["property_kind"] == "datatype":
+        is_actor_ref, actor_role = extract_actor_ref_meta(info)
+        if is_actor_ref:
+            row["property_kind"] = "actor_ref"
+            if actor_role:
+                row["actor_role"] = actor_role
+        else:
+            vt_meta = extract_value_object_meta(info)
+            if vt_meta is not None:
+                row["property_kind"] = "value"
+                row["value_type"] = vt_meta[0].__name__
+                row["multiple"] = vt_meta[1]
     choices = _field_choices(info.annotation)
     if choices is not None:
         row["choices"] = choices
@@ -385,8 +401,52 @@ def describe_tbox(
         }
         object_properties.append(prop_row)
 
+    is_scoped = actor is not None or role is not None or view is not None or view_tags is not None
+    if is_scoped:
+        referenced_vts: set[str] = set()
+        vt_queue: list[str] = []
+        for ot_name in scoped_types:
+            cls_ot = spec.object_types.get(ot_name)
+            if cls_ot is None:
+                continue
+            for finfo in cls_ot.model_fields.values():
+                vt_meta = extract_value_object_meta(finfo)
+                if vt_meta is not None and vt_meta[0].__name__ not in referenced_vts:
+                    referenced_vts.add(vt_meta[0].__name__)
+                    vt_queue.append(vt_meta[0].__name__)
+        while vt_queue:
+            cur_vt = vt_queue.pop(0)
+            vtdef = spec.value_type_defs.get(cur_vt)
+            if vtdef is None:
+                continue
+            for sub_vt in vtdef.nested_value_types:
+                if sub_vt not in referenced_vts:
+                    referenced_vts.add(sub_vt)
+                    vt_queue.append(sub_vt)
+    else:
+        referenced_vts = set(spec.value_type_defs)
+
+    value_types: list[dict[str, Any]] = []
+    for vt_name, vtdef in spec.value_type_defs.items():
+        if vt_name not in referenced_vts:
+            continue
+        vt_fields = [
+            _describe_field(fname, finfo, {}, cls=vtdef.model_cls)
+            for fname, finfo in vtdef.model_cls.model_fields.items()
+        ]
+        value_types.append(
+            {
+                "name": vt_name,
+                "superclasses": list(vtdef.superclasses),
+                "nested_value_types": list(vtdef.nested_value_types),
+                "description": vtdef.description,
+                "fields": vt_fields,
+            }
+        )
+
     return {
         "object_types": object_types,
+        "value_types": value_types,
         "interfaces": interfaces,
         "object_properties": object_properties,
     }

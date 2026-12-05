@@ -146,9 +146,9 @@ def compile_role_agent_prompt(
         )
     )
     window_desc = (
-        "对外受理窗口岗（`accepts_external=True`）"
+        "对外接待岗（`accepts_external=True`）"
         if role_def.accepts_external
-        else "内部专责作业岗（`accepts_external=False`）"
+        else "内部后台岗（`accepts_external=False`）"
     )
 
     lines: list[str] = [
@@ -355,6 +355,7 @@ class WorkerStepReport(BaseModel):
     spawned_item_id: str | None = None
     target_assignee_role: str | None = None
     simulated_error_code: str | None = None
+    rejection_origin: str | None = None
     summary_zh: str
     run_id: str | None = None
 
@@ -1776,6 +1777,7 @@ class RoleAgentWorker:
         target_object_id: str = "",
         ok: bool = True,
         rejection_code: str = "",
+        rejection_origin: str | None = None,
         object_type: str = "",
         external_context_text: str = "",
     ) -> str | None:
@@ -1876,6 +1878,19 @@ class RoleAgentWorker:
         eff_rej_code = str(rejection_code or ("REQUEST_REJECTED" if not ok else "")).strip()
         if eff_rej_code and not ok:
             req_payload["rejection_code"] = eff_rej_code
+        if not ok:
+            eff_origin = str(
+                rejection_origin
+                or (
+                    "AGENT_DECLINED"
+                    if eff_rej_code.upper()
+                    in ("AGENT_DECLINED", "LLM_DECLINED", "NL_DECLINED", "WINDOW_NL_DECLINED", "POLITE_REFUSAL")
+                    else "RULE_REJECTED"
+                )
+            ).strip()
+            req_payload["rejection_origin"] = eff_origin
+        elif rejection_origin:
+            req_payload["rejection_origin"] = str(rejection_origin).strip()
         try:
             sent = RoleInbox.send_message(
                 runtime,

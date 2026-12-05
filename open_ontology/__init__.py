@@ -60,6 +60,7 @@ from .spec import (
     ActionDef,
     ActionNotFoundError,
     Actor,
+    ActorRef,
     AutoID,
     AutomationDef,
     AutomationNotFoundError,
@@ -88,16 +89,22 @@ from .spec import (
     UnknownObjectPropertyError,
     UnknownObjectTypeError,
     UnknownRoleError,
+    UnknownValueTypeError,
+    ValueObject,
+    ValueTypeDef,
 )
 
 __version__ = "0.3.0"
 
 __all__ = [
     "Actor",
+    "ActorRef",
     "AutoID",
     "OntologyObject",
     "ObjectType",
     "ObjectTypeDef",
+    "ValueObject",
+    "ValueTypeDef",
     "ObjectProperty",
     "OntologySpec",
     "InterfaceType",
@@ -149,6 +156,7 @@ __all__ = [
     "PermissionDeniedError",
     "ObjectNotFoundError",
     "UnknownObjectTypeError",
+    "UnknownValueTypeError",
     "UnknownObjectPropertyError",
     "UnknownRoleError",
     "ActionNotFoundError",

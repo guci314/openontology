@@ -1269,6 +1269,8 @@ def test_playwright_orthogonal_three_card_reception_counter_and_split_drill(tmp_
                         "primary_key": "bay_id",
                         "fields": [
                             {"name": "bay_name", "label_zh": "泊位名称", "field_type": "str"},
+                            {"name": "is_enabled", "label_zh": "是否启用", "field_type": "bool", "default": True},
+                            {"name": "operator_ref", "label_zh": "维护技师", "field_type": "str", "default": ""},
                             {"name": "internal_cost", "label_zh": "内部成本", "field_type": "int", "default": 999},
                         ],
                         "initial_statuses": ["空闲"],
@@ -1315,7 +1317,7 @@ def test_playwright_orthogonal_three_card_reception_counter_and_split_drill(tmp_
             {
                 "object_type": "DockBay",
                 "records": [
-                    {"bay_id": "BAY-201", "bay_name": "星港二号泊位", "status": "空闲", "internal_cost": 77654}
+                    {"bay_id": "BAY-201", "bay_name": "星港二号泊位", "status": "空闲", "is_enabled": True, "operator_ref": "act-eng", "internal_cost": 77654}
                 ],
             },
         )["ok"]
@@ -1376,6 +1378,11 @@ def test_playwright_orthogonal_three_card_reception_counter_and_split_drill(tmp_
                 for bad_term in ("Fail-Closed", "公开主数据投影", "阶段一 · 协商对齐", "非建模指令", "发送协商"):
                     assert bad_term not in rc_txt, f"Unexpected jargon {bad_term!r} in reception counter"
                 rc.locator('[data-oo-disclosure-record-id="BAY-201"]').wait_for(timeout=10000)
+                bay_card_txt = rc.locator('[data-oo-disclosure-record-id="BAY-201"]').inner_text()
+                assert "是否启用：是" in bay_card_txt, bay_card_txt
+                assert "true" not in bay_card_txt.lower(), bay_card_txt
+                assert "陈技师" in bay_card_txt, bay_card_txt
+                assert "act-eng" not in bay_card_txt, bay_card_txt
                 assert "77654" not in rc.inner_text()
 
                 # 3) Click BAY-201 in DisclosurePacket -> auto-fills & send exchange -> CounterProposal appears!
@@ -2511,7 +2518,8 @@ def test_counter_fk_schema_range_title_resolution_chinese_scrub_and_friendly_sum
         assert ok_turn.phase == "PROPOSED", ok_turn.counter_reply
         assert ok_turn.proposal is not None
         assert ok_turn.proposal.proposed_params["venue"] == "V-001"
-        assert "云杉厅（V-001）" in ok_turn.proposal.summary_text
+        assert "云杉厅" in ok_turn.proposal.summary_text
+        assert "V-001" not in ok_turn.proposal.summary_text
 
         mat = proto.confirm_and_materialize(
             rt,
@@ -2815,7 +2823,1352 @@ def test_inbox_completion_note_distinguishes_intake_execution_from_approval_and_
         rt.close()
 
 
+def test_counter_chat_consultation_and_incremental_draft_fill_without_premature_error() -> None:
+    """Verify dual-mode counter protocol: pure catalog/field consultation stays OPEN without missing-field error, update_draft syncs partial fields, then form submit reaches PROPOSED -> MATERIALIZED."""
+    from open_ontology.counter_protocol import CounterNegotiationProtocol
+
+    rt, _DockBay, captain, _g, _s, officer, _adm = _make_full_starport_runtime()
+    try:
+        proto = CounterNegotiationProtocol(default_max_turns=20)
+        t0 = proto.open_session(rt, captain, "dock_officer", "")
+        assert "对外接待岗" in t0.counter_reply
+
+        # 1) Pure catalog question: returns disclosed options, phase=OPEN, ZERO missing-field error!
+        t1 = proto.consult_turn(rt, t0.session_id, captain, "请问你们有什么可选泊位？")
+        assert t1.phase == "OPEN"
+        assert "信息尚不完整" not in t1.counter_reply
+        assert "BAY-01" in t1.counter_reply and "Alpha Outer Bay" in t1.counter_reply
+        assert "88421" not in t1.counter_reply
+
+        # 2) Field help question: explains fields cleanly without error
+        t2 = proto.consult_turn(rt, t0.session_id, captain, "请问泊位和船只编号怎么填？")
+        assert t2.phase == "OPEN"
+        assert "信息尚不完整" not in t2.counter_reply
+        assert "填" in t2.counter_reply
+
+        # 3) Partial natural-language selection resolves friendly title -> canonical ID in OPEN phase (zero premature error)
+        t3a = proto.consult_turn(
+            rt,
+            t0.session_id,
+            captain,
+            "我先选 Alpha Outer Bay，其他字段我等会填。",
+            target_action="reserve_bay",
+        )
+        assert t3a.phase == "OPEN"
+        assert "信息尚不完整" not in t3a.counter_reply
+        assert t3a.draft_target_action == "reserve_bay"
+        assert t3a.draft_params["bay_id"] == "BAY-01"
+        assert "bay_id" in t3a.updated_fields
+
+        # 3b) Incremental update_draft merges additional partial param while preserving earlier draft_params
+        draft_res = proto.update_draft(
+            rt,
+            t0.session_id,
+            captain,
+            target_action="reserve_bay",
+            proposed_params={"fuel_units": 20},
+        )
+        assert draft_res["ok"] is True
+        assert draft_res["draft_target_action"] == "reserve_bay"
+        assert draft_res["draft_params"]["bay_id"] == "BAY-01"
+        assert draft_res["draft_params"]["fuel_units"] == 20
+        assert "fuel_units" in draft_res["updated_fields"]
+        assert "vessel_code" in draft_res["missing_fields"]
+        assert draft_res["ready_for_proposal"] is False
+
+        sess_mid = proto.get_session(t0.session_id)
+        assert sess_mid.phase == "OPEN"
+        assert sess_mid.draft_params["bay_id"] == "BAY-01"
+
+        # 4) Complete remaining required field -> PROPOSED -> MATERIALIZED
+        t3 = proto.exchange_turn(
+            rt,
+            t0.session_id,
+            captain,
+            "",
+            target_action="reserve_bay",
+            proposed_params={"bay_id": "BAY-01", "vessel_code": "NCC-74656"},
+        )
+        assert t3.phase == "PROPOSED" and t3.proposal is not None
+        mat = proto.confirm_and_materialize(
+            rt,
+            t0.session_id,
+            captain,
+            t3.proposal.proposal_id,
+            t3.proposal.proposal_digest,
+            idempotency_key="idem-consult-1",
+        )
+        assert mat.ok is True and mat.materialized is True
+        assert "对外接待岗" in mat.message
+        assert rt.get_object("DockBay", "BAY-01", officer).availability == "OPEN"
+    finally:
+        rt.close()
+
+
+def test_single_cardinality_ref_switch_evicts_stale_ref_and_formats_temporal_summary() -> None:
+    """Ratchet Round-5 venue/clinic P1s: switching single-target FK evicts stale ref and ISO T timestamps format cleanly."""
+    from datetime import datetime
+    from open_ontology.counter_protocol import CounterNegotiationProtocol
+    from open_ontology.spec import Actor, InvariantError, ObjectProperty, ObjectType, OntologySpec, ScopedViewSpec
+    from open_ontology.inbox import register_work_item_primitives
+    from open_ontology.runtime import OntologyRuntime
+    from pydantic import BaseModel
+
+    class Venue(ObjectType):
+        __primary_key__ = "venue_id"
+        __title__ = "venue_name"
+        venue_id: str
+        venue_name: str
+        status: str = "可用"
+
+    class Booking(ObjectType):
+        __primary_key__ = "booking_id"
+        __title__ = "contact_name"
+        booking_id: str
+        venue_id: ObjectProperty[Venue]
+        contact_name: str
+        start_at: datetime
+        status: str = "待审核"
+
+    class BookParams(BaseModel):
+        venue_id: ObjectProperty[Venue]
+        contact_name: str
+        start_at: datetime
+
+    spec = OntologySpec()
+    spec.object_type(Venue)
+    spec.object_type(Booking)
+
+    @spec.edit_function("book_venue", BookParams, touched_object_types=("Booking", "Venue"))
+    def _book(ctx: Any, p: BookParams) -> None:
+        v = ctx.get(Venue, p.venue_id)
+        if v.venue_id == "V-101":
+            raise InvariantError("BOOKING_CONFLICT", "场地 V-101 档期冲突，请更换场地。")
+        ctx.create(
+            Booking(
+                booking_id=f"BK-{p.venue_id}",
+                venue_id=p.venue_id,
+                contact_name=p.contact_name,
+                start_at=p.start_at,
+            )
+        )
+
+    spec.role("venue_ops", "场馆运营专员", kind="internal", accepts_external=True)
+    spec.register_view(
+        ScopedViewSpec(
+            name="pub_venues",
+            object_types=("Venue",),
+            include_reachable_objects=False,
+        )
+    )
+    spec.role("organizer", "活动主办方", kind="external", allowed_target_roles=("venue_ops",), disclosure_view="pub_venues")
+    spec.declare_action(
+        "book_venue",
+        edit_function="book_venue",
+        allowed_roles=("venue_ops",),
+        allowed_external_roles=("organizer",),
+        allow_external_origin=True,
+        touched_object_types=("Booking", "Venue"),
+    )
+    spec.register_view(
+        ScopedViewSpec(
+            name="pub_venues",
+            object_types=("Venue",),
+            actions=("book_venue",),
+            include_reachable_objects=False,
+        )
+    )
+    spec.update_display(
+        {
+            "objects": {"Venue": "场地", "Booking": "场地预订"},
+            "fields": {"venue_id": "使用场地", "contact_name": "联系人", "start_at": "开始时间"},
+            "actions": {"book_venue": "申请预订"},
+        }
+    )
+    register_work_item_primitives(spec)
+    rt = OntologyRuntime(spec, db_path=":memory:")
+    try:
+        seed_ops = Actor(actor_id="ops-1", role="venue_ops", clearance_tags={"*"})
+        org = Actor(actor_id="org-1", role="organizer")
+        rt.put_object(Venue(venue_id="V-101", venue_name="云栖多功能厅"))
+        rt.put_object(Venue(venue_id="V-301", venue_name="星河报告厅"))
+
+        proto = CounterNegotiationProtocol()
+        t0 = proto.open_session(rt, org, "venue_ops", "我想预订场地")
+        # Turn 1: choose V-101 (blocked by preflight, session remains OPEN with draft explicit_refs)
+        t1 = proto.exchange_turn(
+            rt,
+            t0.session_id,
+            org,
+            "预订云栖",
+            target_action="book_venue",
+            proposed_params={"venue_id": "V-101", "contact_name": "李伟", "start_at": "2026-12-11T14:00:00"},
+            referenced_records=(("Venue", "V-101", 1),),
+        )
+        assert t1.phase == "OPEN"
+        # Turn 2: switch selection to V-301 -> V-101 MUST be evicted from explicit_refs & referenced_records!
+        t2 = proto.exchange_turn(
+            rt,
+            t0.session_id,
+            org,
+            "改订星河报告厅",
+            target_action="book_venue",
+            proposed_params={"venue_id": "V-301", "contact_name": "李伟", "start_at": "2026-12-11T14:00:00"},
+            referenced_records=(("Venue", "V-301", 1),),
+        )
+        assert t2.phase == "PROPOSED" and t2.proposal is not None
+        assert t2.proposal.referenced_records == (("Venue", "V-301", 1),)
+        assert "V-101" not in t2.proposal.summary_text
+        assert "2026-12-11 14:00" in t2.proposal.summary_text
+        assert "2026-12-11T14:00:00" not in t2.proposal.summary_text
+
+        mat = proto.confirm_and_materialize(
+            rt,
+            t0.session_id,
+            org,
+            t2.proposal.proposal_id,
+            t2.proposal.proposal_digest,
+            idempotency_key="idem-venue-switch",
+        )
+        assert mat.ok is True and mat.materialized is True
+        wi = rt.get_object("WorkItem", mat.work_item_id, seed_ops)
+        assert "2026-12-11 14:00" in wi.title
+        assert "T14:00" not in wi.title
+    finally:
+        rt.close()
+
+
+def test_playwright_cascading_parent_child_fk_reset_and_custom_action_without_pk(tmp_path) -> None:
+    """Round-6 WO-4 ratchet: switching parent FK filters & resets dependent child FK dropdown,
+    and actions whose param schema lacks primary_key never show a stale target-record banner."""
+    pw = pytest.importorskip("playwright.sync_api")
+    import json as _json
+    import urllib.request
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    base_url = handle.base_url
+    try:
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base_url}/mcp/builder",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_cascade_fk", "title_zh": "级联筛选测试", "starter": "blank"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "wh", "label_zh": "仓管员", "kind": "internal"},
+                    {"op": "add_object_type", "name": "ProdTask", "label_zh": "生产任务", "primary_key": "task_id", "fields": [{"name": "task_title", "label_zh": "任务名称", "field_type": "str", "required": True}]},
+                    {"op": "add_object_type", "name": "TaskReq", "label_zh": "用料需求", "primary_key": "req_id", "fields": [{"name": "mat_name", "label_zh": "物料", "field_type": "str", "required": True}]},
+                    {"op": "add_link", "object_type": "TaskReq", "field_name": "task_id", "label_zh": "所属任务", "target_object_type": "ProdTask", "required": True},
+                    {"op": "add_object_type", "name": "MatPick", "label_zh": "领料出库单", "primary_key": "pick_id", "fields": [{"name": "qty", "label_zh": "数量", "field_type": "int", "default": 1}]},
+                    {"op": "add_link", "object_type": "MatPick", "field_name": "task_id", "label_zh": "生产任务", "target_object_type": "ProdTask", "required": True},
+                    {"op": "add_link", "object_type": "MatPick", "field_name": "req_id", "label_zh": "用料需求", "target_object_type": "TaskReq", "required": True},
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-wh1", "display_name": "李梅", "role": "wh", "clearance_tags": ["*"]}]},
+        )["ok"]
+        assert _mcp("builder_seed_sample", {"object_type": "ProdTask", "records": [{"task_id": "PT-1", "task_title": "任务甲"}, {"task_id": "PT-2", "task_title": "任务乙"}]})["ok"]
+        assert _mcp("builder_seed_sample", {"object_type": "TaskReq", "records": [{"req_id": "REQ-1A", "task_id": "PT-1", "mat_name": "主板"}, {"req_id": "REQ-2B", "task_id": "PT-2", "mat_name": "电机"}]})["ok"]
+        assert _mcp("builder_seed_sample", {"object_type": "MatPick", "records": [{"pick_id": "PICK-OLD", "task_id": "PT-1", "req_id": "REQ-1A", "qty": 2}]})["ok"]
+        res_cl = _mcp(
+            "builder_custom_logic",
+            {
+                "op": "write",
+                "code": (
+                    "from pydantic import BaseModel, Field\n"
+                    "from open_ontology.spec import InvariantError, ObjectProperty\n\n"
+                    "class IssueParams(BaseModel):\n"
+                    "    task_id: ObjectProperty['ProdTask'] = Field(title='生产任务')\n"
+                    "    req_id: ObjectProperty['TaskReq'] = Field(title='用料需求')\n"
+                    "    qty: int = Field(1, title='领料数')\n\n"
+                    "def register_custom_logic(ov):\n"
+                    "    @ov.add_edit_function(\n"
+                    "        'issue_pick',\n"
+                    "        params=IssueParams,\n"
+                    "        description='领料出库',\n"
+                    "        touched_object_types=('MatPick',),\n"
+                    "    )\n"
+                    "    def _do_issue(ctx, params: IssueParams):\n"
+                    "        req = ctx.get(ctx.spec.get_object_type('TaskReq'), params.req_id)\n"
+                    "        if req is None or req.task_id != params.task_id:\n"
+                    "            raise InvariantError('需求不属于当前任务', code='MISMATCH')\n"
+                    "        cls = ctx.spec.get_object_type('MatPick')\n"
+                    "        ctx.create(cls(pick_id='PICK-NEW', task_id=params.task_id, req_id=params.req_id, qty=params.qty))\n"
+                    "    ov.add_action(\n"
+                    "        'issue_pick',\n"
+                    "        edit_function='issue_pick',\n"
+                    "        allowed_roles=('wh',),\n"
+                    "        description='领料出库',\n"
+                    "        touched_object_types=('MatPick',),\n"
+                    "    )\n"
+                    "    ov.update_display({'actions': {'issue_pick': '领料出库'}})\n"
+                ),
+                "smoke_checks": [
+                    {"actor_id": "act-wh1", "action_name": "issue_pick", "params": {"task_id": "PT-1", "req_id": "REQ-1A", "qty": 1}, "expect_accepted": True},
+                    {"actor_id": "act-wh1", "action_name": "issue_pick", "params": {"task_id": "PT-1", "req_id": "REQ-2B", "qty": 1}, "expect_accepted": False, "expected_error_code": "MISMATCH"},
+                ],
+            },
+        )
+        assert res_cl["ok"], res_cl
+
+        ledger_card = _mcp("builder_roleplay", {"mode": "open_form", "actor_id": "act-wh1", "action_name": "issue_pick"})
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        page_file = tmp_path / "cascade_fk.html"
+        page_file.write_text(
+            _build_harness_html(client_js_src, [{"label": "ledger", "toolName": "mcp__openontology-builder__builder_roleplay", "result": ledger_card}]),
+            encoding="utf-8",
+        )
+
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.goto(page_file.as_uri(), wait_until="load")
+                page.wait_for_selector('[data-oo-param-input="task_id"]', timeout=10000)
+
+                # 1) Action without pick_id in param schema MUST NOT display stale target strip for PICK-OLD
+                assert page.locator('[data-oo-target-readonly-strip="true"]').count() == 0
+
+                # 2) On PT-1, req_id dropdown contains REQ-1A and excludes REQ-2B
+                req_sel = page.locator('[data-oo-param-input="req_id"]')
+                assert req_sel.input_value() == "REQ-1A"
+                opts_pt1 = req_sel.locator("option").evaluate_all("els => els.map(e => e.value)")
+                assert opts_pt1 == ["REQ-1A"], opts_pt1
+
+                # 3) Switching parent task_id to PT-2 immediately resets & filters req_id to REQ-2B
+                page.locator('[data-oo-param-input="task_id"]').select_option("PT-2")
+                page.wait_for_timeout(150)
+                assert req_sel.input_value() == "REQ-2B"
+                opts_pt2 = req_sel.locator("option").evaluate_all("els => els.map(e => e.value)")
+                assert opts_pt2 == ["REQ-2B"], opts_pt2
+                assert page_errors == []
+            finally:
+                browser.close()
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
+
+
+def test_playwright_transition_locked_pk_and_sibling_catalog_do_not_clear_parent_fk(tmp_path) -> None:
+    """Round-7 WO-4 ratchet:
+    1) Locked single-record transition action preserves target PK even when optional parent link on the record starts empty.
+    2) Sibling leaf catalog FK (Material on TaskReq vs product_id on ProdTask) never clears locked parent FK or empties ProdTask options."""
+    pw = pytest.importorskip("playwright.sync_api")
+    import json as _json
+    import urllib.request
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    base_url = handle.base_url
+    try:
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base_url}/mcp/builder",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_r7_fix", "title_zh": "主从锁定测试", "starter": "blank"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "planner", "label_zh": "计划员", "kind": "internal"},
+                    {"op": "add_object_type", "name": "CustOrg", "label_zh": "客户", "primary_key": "cust_id", "fields": [{"name": "cname", "label_zh": "名称", "field_type": "str", "required": True}]},
+                    {"op": "add_object_type", "name": "MaterialItem", "label_zh": "物料", "primary_key": "mat_id", "fields": [{"name": "mname", "label_zh": "名称", "field_type": "str", "required": True}]},
+                    {
+                        "op": "add_object_type",
+                        "name": "ProdOrder",
+                        "label_zh": "生产任务单",
+                        "primary_key": "task_id",
+                        "fields": [{"name": "qty", "label_zh": "数量", "field_type": "int", "default": 10}],
+                        "initial_statuses": ["待受理", "已受理"],
+                        "transitions": {"待受理": ["已受理"], "已受理": []},
+                    },
+                    {"op": "add_link", "object_type": "ProdOrder", "field_name": "customer_id", "label_zh": "客户档案", "target_object_type": "CustOrg", "required": False},
+                    {"op": "add_link", "object_type": "ProdOrder", "field_name": "product_id", "label_zh": "订购成品", "target_object_type": "MaterialItem", "required": True},
+                    {
+                        "op": "add_transition_action",
+                        "object_type": "ProdOrder",
+                        "action_name": "accept_order",
+                        "label_zh": "受理排产",
+                        "from_statuses": ["待受理"],
+                        "to_status": "已受理",
+                        "allowed_roles": ["planner"],
+                        "write_fields": ["customer_id"],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "OrderMatReq",
+                        "label_zh": "任务用料需求",
+                        "primary_key": "req_id",
+                        "fields": [{"name": "need_qty", "label_zh": "需求总量", "field_type": "int", "required": True}],
+                    },
+                    {"op": "add_link", "object_type": "OrderMatReq", "field_name": "prod_task_id", "label_zh": "所属生产任务", "target_object_type": "ProdOrder", "required": True, "composition": True},
+                    {"op": "add_link", "object_type": "OrderMatReq", "field_name": "material_id", "label_zh": "需求物料", "target_object_type": "MaterialItem", "required": True},
+                    {
+                        "op": "add_create_action",
+                        "object_type": "OrderMatReq",
+                        "action_name": "create_mat_req",
+                        "label_zh": "编制任务用料需求",
+                        "allowed_roles": ["planner"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp("builder_manage_actors", {"op": "add", "actors": [{"actor_id": "act-pl1", "display_name": "陈立", "role": "planner", "clearance_tags": ["*"]}]})["ok"]
+        assert _mcp("builder_seed_sample", {"object_type": "CustOrg", "records": [{"cust_id": "C-1", "cname": "西南装备"}]})["ok"]
+        assert _mcp("builder_seed_sample", {"object_type": "MaterialItem", "records": [{"mat_id": "M-FG", "mname": "智能驱动总成"}, {"mat_id": "M-RM", "mname": "硅钢片"}]})["ok"]
+        assert _mcp("builder_seed_sample", {"object_type": "ProdOrder", "records": [{"task_id": "PT-9", "customer_id": "", "product_id": "M-FG", "qty": 10, "status": "待受理"}]})["ok"]
+
+        # Part A: Single-record transition action on PT-9 (empty customer_id) keeps task_id and commits cleanly
+        trans_card = _mcp("builder_present_view", {"view_kind": "object_view", "object_type": "ProdOrder", "object_id": "PT-9"})
+        # Part B: Unlocked create_mat_req in ledger actions tab keeps PT-9 available even after picking M-RM
+        create_card = _mcp("builder_roleplay", {"mode": "open_form", "actor_id": "act-pl1", "action_name": "create_mat_req"})
+
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        page_a = tmp_path / "r7_a.html"
+        page_a.write_text(
+            _build_harness_html(
+                client_js_src,
+                [{"label": "trans", "toolName": "mcp__openontology-builder__builder_present_view", "result": trans_card}],
+            ),
+            encoding="utf-8",
+        )
+        page_b = tmp_path / "r7_b.html"
+        page_b.write_text(
+            _build_harness_html(
+                client_js_src,
+                [{"label": "create_req", "toolName": "mcp__openontology-builder__builder_roleplay", "result": create_card}],
+            ),
+            encoding="utf-8",
+        )
+
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 960})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                # Verify Part A on single-record card: switch actor -> click accept_order -> pick C-1 -> submit
+                page.goto(page_a.as_uri(), wait_until="load")
+                card0 = page.locator('[data-oo-object-view="true"]').first
+                card0.locator('[data-oo-objectview-actor="true"]').select_option("int:act-pl1")
+                card0.locator('[data-oo-launch-governed-action="accept_order"]').click()
+                card0.locator('[data-oo-param-input="customer_id"]').select_option("C-1")
+                card0.locator('[data-oo-submit-action="commit"]').click()
+                page.wait_for_timeout(400)
+                assert "请先补充必填项" not in card0.inner_text(), card0.inner_text()
+                assert "已受理" in card0.inner_text(), card0.inner_text()
+
+                # Verify Part B on embedded create_mat_req: select M-RM -> prod_task_id still has PT-9!
+                page.goto(page_b.as_uri(), wait_until="load")
+                card1 = page.locator('[data-oo-object-view="true"]').first
+                card1.locator('[data-oo-param-input="material_id"]').select_option("M-RM")
+                page.wait_for_timeout(150)
+                pt_opts = card1.locator('[data-oo-param-input="prod_task_id"] option').evaluate_all("els => els.map(e => e.value)")
+                assert "PT-9" in pt_opts, pt_opts
+                assert page_errors == []
+            finally:
+                browser.close()
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
+
+
+def test_playwright_quantity_label_has_no_yuan_suffix_and_split_pane_preserves_actor_after_commit(
+    tmp_path: Path,
+) -> None:
+    """Round-8 WO-4 ratchet: quantity/stock fields never append '(元)' while currency total_amount does, and Reception Counter split-pane keeps right-pane 当前视角 after commit."""
+    pw = pytest.importorskip("playwright.sync_api")
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    try:
+        import urllib.request
+        import json as _json
+
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{handle.base_url}/mcp/builder",
+                method="POST",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_r8_fix", "title_zh": "单位与分栏视角保持测试", "starter": "blank_with_workcard"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "planner", "label_zh": "生产计划员", "kind": "internal"},
+                    {"op": "add_role", "name": "desk", "label_zh": "客服接待", "kind": "internal", "accepts_external": True, "allowed_delegate_roles": ["planner"]},
+                    {"op": "add_role", "name": "ext_cust", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "ProdReq",
+                        "label_zh": "生产任务单",
+                        "primary_key": "req_id",
+                        "initial_statuses": ["待受理", "已受理"],
+                        "transitions": {"待受理": ["已受理"], "已受理": []},
+                        "fields": [
+                            {"name": "total_qty", "label_zh": "总需求量", "field_type": "int", "required": True},
+                            {"name": "safety_stock", "label_zh": "安全库存", "field_type": "int", "default": 20},
+                            {"name": "total_amount", "label_zh": "订单总额", "field_type": "float", "default": 100.0},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "ProdReq",
+                        "action_name": "create_prod_req",
+                        "label_zh": "提交订货申请",
+                        "allowed_roles": ["desk", "planner"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext_cust"],
+                    },
+                    {
+                        "op": "add_transition_action",
+                        "object_type": "ProdReq",
+                        "action_name": "accept_prod_req",
+                        "label_zh": "受理生产任务",
+                        "from_statuses": ["待受理"],
+                        "to_status": "已受理",
+                        "allowed_roles": ["planner"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-liu", "display_name": "刘洋", "role": "desk", "clearance_tags": ["*"]},
+                    {"actor_id": "act-zhang", "display_name": "张敏", "role": "planner", "clearance_tags": ["*"]},
+                ],
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_seed_sample",
+            {
+                "object_type": "ProdReq",
+                "records": [{"req_id": "PT-2001", "total_qty": 150, "safety_stock": 20, "total_amount": 5000.0, "status": "待受理"}],
+            },
+        )["ok"]
+
+        rc_card = _mcp("builder_present_view", {"view_kind": "reception_counter"})
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        page_file = tmp_path / "r8_split.html"
+        page_file.write_text(
+            _build_harness_html(
+                client_js_src,
+                [{"label": "rc", "toolName": "mcp__openontology-builder__builder_present_view", "result": rc_card}],
+            ),
+            encoding="utf-8",
+        )
+
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 960})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.goto(page_file.as_uri(), wait_until="load")
+
+                rc = page.locator('[data-oo-reception-counter="true"]').first
+                rc.wait_for(timeout=15000)
+                # 1) Reception Counter form renders 总需求量 & 安全库存 WITHOUT (元), while 订单总额 HAS (元)
+                rc_txt = rc.inner_text()
+                assert "总需求量" in rc_txt, rc_txt
+                assert "总需求量（元）" not in rc_txt, rc_txt
+                assert "安全库存（元）" not in rc_txt, rc_txt
+                assert "订单总额（元）" in rc_txt, rc_txt
+
+                # 2) Open split-screen 沉浸试跑 -> 左右对照演练 -> switch right pane 当前视角 to 张敏 (act-zhang) -> commit accept_prod_req -> actor stays int:act-zhang!
+                rc.locator('[data-oo-open-immersive-drill="true"]').click()
+                page.locator('[data-oo-toggle-split-mode="true"]').click()
+                right_pane = page.locator('[data-oo-split-internal-pane="true"]').first
+                right_pane.wait_for(timeout=10000)
+                right_pane.locator('[data-oo-objectview-actor="true"]').select_option("int:act-zhang")
+                right_pane.locator('button:has-text("📋 业务数据")').click()
+                right_pane.locator('text=PT-2001').first.click()
+                right_pane.locator('[data-oo-launch-governed-action="accept_prod_req"]').click()
+                right_pane.locator('[data-oo-submit-action="commit"]').click()
+                page.wait_for_timeout(500)
+
+                cur_actor_val = right_pane.locator('[data-oo-objectview-actor="true"]').input_value()
+                assert cur_actor_val == "int:act-zhang", f"Expected right-pane actor to stay int:act-zhang after commit, got {cur_actor_val}"
+                assert page_errors == [], page_errors
+            finally:
+                browser.close()
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
+
+
+def test_clearing_required_field_in_negotiation_form_drops_stale_draft_value(
+    tmp_path: Path,
+) -> None:
+    """Round-9 WO-4 ratchet: clearing a required text field in Reception Counter drops the prior draft value instead of reusing stale text, and immersive modal uses opaque dark backdrop."""
+    pw = pytest.importorskip("playwright.sync_api")
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    try:
+        import urllib.request
+        import json as _json
+
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{handle.base_url}/mcp/builder",
+                method="POST",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_r9_clear", "title_zh": "必填清空与遮罩测试", "starter": "blank_with_workcard"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "客服接待", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "ext_cust", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "OrderIntake",
+                        "label_zh": "排产申请单",
+                        "primary_key": "req_id",
+                        "fields": [
+                            {"name": "purpose_note", "label_zh": "用途说明", "field_type": "str", "required": True},
+                            {"name": "qty", "label_zh": "需求数量", "field_type": "int", "required": True},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "OrderIntake",
+                        "action_name": "submit_intake",
+                        "label_zh": "提交排产申请",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext_cust"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-desk", "display_name": "林晓", "role": "desk", "clearance_tags": ["*"]}]},
+        )["ok"]
+
+        rc_card = _mcp("builder_present_view", {"view_kind": "reception_counter"})
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        page_file = tmp_path / "r9_clear.html"
+        page_file.write_text(
+            _build_harness_html(
+                client_js_src,
+                [{"label": "rc", "toolName": "mcp__openontology-builder__builder_present_view", "result": rc_card}],
+            ),
+            encoding="utf-8",
+        )
+
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.goto(page_file.as_uri(), wait_until="load")
+
+                rc = page.locator('[data-oo-reception-counter="true"]').first
+                rc.wait_for(timeout=15000)
+
+                # Fill both required fields -> verify generates proposal
+                rc.locator('[data-oo-counter-param="purpose_note"]').fill("新增产线试制")
+                rc.locator('[data-oo-counter-param="qty"]').fill("6")
+                rc.locator('[data-oo-submit-counter-form="true"]').click()
+                rc.locator('[data-oo-counter-proposal="true"]').wait_for(timeout=10000)
+
+                # Click revise, clear purpose_note completely -> re-verify must block missing 用途说明, NOT keep stale text!
+                rc.locator('[data-oo-revise-proposal="true"]').click()
+                rc.locator('[data-oo-counter-param="purpose_note"]').fill("")
+                rc.locator('[data-oo-submit-counter-form="true"]').click()
+                page.wait_for_timeout(400)
+
+                rc_txt = rc.inner_text()
+                assert "用途说明" in rc_txt
+                assert rc.locator('[data-oo-counter-param="purpose_note"]').input_value() == ""
+                assert "新增产线试制" not in (rc.locator('[data-oo-counter-proposal="true"]').inner_text() if rc.locator('[data-oo-counter-proposal="true"]').count() else "")
+
+                # Immersive modal backdrop opacity >= 0.95 to avoid peeking modeling header strip
+                rc.locator('[data-oo-open-immersive-drill="true"]').click()
+                modal_bg = page.locator('[data-oo-immersive-modal="true"]').evaluate("el => getComputedStyle(el).backgroundColor")
+                assert "0.96" in modal_bg, modal_bg
+                assert page_errors == [], page_errors
+            finally:
+                browser.close()
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
+
+
+def test_counter_protocol_scoped_field_labels_avoid_cross_object_collision_and_subject_date_highlight(
+    tmp_path: Path,
+) -> None:
+    """Round-11 WO-4 ratchet:
+    1) Two domain objects sharing field names ('qty', 'purpose') keep object-scoped Chinese labels in missing-field replies & proposal summaries.
+    2) Cross-field date rejection highlights ONLY the earliest subject field (计划完工日期), not 计划开工日期."""
+    pw = pytest.importorskip("playwright.sync_api")
+    from datetime import date, timedelta
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    try:
+        import urllib.request
+        import json as _json
+
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{handle.base_url}/mcp/builder",
+                method="POST",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_r11_scope", "title_zh": "跨对象同名字段作用域测试", "starter": "blank_with_workcard"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "客户接待员", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "ext_cust", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "OrderReq",
+                        "label_zh": "订货申请",
+                        "primary_key": "req_id",
+                        "fields": [
+                            {"name": "qty", "label_zh": "申请数量", "field_type": "int", "required": True},
+                            {"name": "purpose", "label_zh": "用途说明", "field_type": "str", "required": True},
+                            {"name": "planned_start_date", "label_zh": "计划开工日期", "field_type": "date", "default": "2026-12-05"},
+                            {"name": "planned_end_date", "label_zh": "计划完工日期", "field_type": "date", "default": "2026-12-10"},
+                        ],
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "PickSlip",
+                        "label_zh": "领料出库单",
+                        "primary_key": "slip_id",
+                        "fields": [
+                            {"name": "qty", "label_zh": "领料数量", "field_type": "int", "required": True},
+                            {"name": "purpose", "label_zh": "领料用途", "field_type": "str", "required": True},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "object_type": "OrderReq",
+                        "action_name": "create_order_req",
+                        "label_zh": "提交订货申请",
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": True,
+                        "allowed_external_roles": ["ext_cust"],
+                        "write_fields": ["qty", "purpose", "planned_start_date", "planned_end_date"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-desk", "display_name": "周晓彤", "role": "desk", "clearance_tags": ["*"]}]},
+        )["ok"]
+        logic_code = (
+            "from open_ontology.spec import InvariantError\n\n"
+            "def register_custom_logic(ov):\n"
+            "    def check_dates(batch, params):\n"
+            "        st = getattr(params, 'planned_start_date', None)\n"
+            "        ed = getattr(params, 'planned_end_date', None)\n"
+            "        if st and ed and ed < st:\n"
+            "            raise InvariantError('计划完工日期不得早于计划开工日期。', code='BAD_END_DATE')\n"
+            "    ov.add_precondition('create_order_req', check_dates, description='计划完工日期不得早于计划开工日期')\n"
+        )
+        assert _mcp("builder_custom_logic", {"op": "write", "code": logic_code})["ok"]
+
+        rc_card = _mcp("builder_present_view", {"view_kind": "reception_counter"})
+        open_form = _mcp(
+            "builder_roleplay",
+            {
+                "mode": "open_form",
+                "actor_id": "act-desk",
+                "action_name": "create_order_req",
+                "params": {"qty": 10, "purpose": "产线补料", "planned_start_date": "2026-12-05", "planned_end_date": "2026-12-01"},
+            },
+        )
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        page_rc = tmp_path / "r11_rc.html"
+        page_rc.write_text(
+            _build_harness_html(client_js_src, [{"label": "rc", "toolName": "mcp__openontology-builder__builder_present_view", "result": rc_card}]),
+            encoding="utf-8",
+        )
+        page_lg = tmp_path / "r11_lg.html"
+        page_lg.write_text(
+            _build_harness_html(client_js_src, [{"label": "lg", "toolName": "mcp__openontology-builder__builder_roleplay", "result": open_form}]),
+            encoding="utf-8",
+        )
+
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                # Part 1: Reception counter missing-field reply & summary keep OrderReq labels (申请数量/用途说明), NOT PickSlip (领料数量/领料用途)
+                page.goto(page_rc.as_uri(), wait_until="load")
+                rc = page.locator('[data-oo-reception-counter="true"]').first
+                rc.wait_for(timeout=15000)
+                rc.locator('[data-oo-counter-param="qty"]').fill("12")
+                rc.locator('[data-oo-submit-counter-form="true"]').click()
+                page.wait_for_timeout(350)
+                rc_txt_missing = rc.inner_text()
+                assert "用途说明" in rc_txt_missing and "领料用途" not in rc_txt_missing, rc_txt_missing
+
+                rc.locator('[data-oo-counter-param="purpose"]').fill("产线扩容订单")
+                rc.locator('[data-oo-submit-counter-form="true"]').click()
+                rc.locator('[data-oo-counter-proposal="true"]').wait_for(timeout=10000)
+                prop_txt = rc.locator('[data-oo-counter-proposal="true"]').inner_text()
+                assert "申请数量" in prop_txt and "用途说明" in prop_txt, prop_txt
+                assert "领料数量" not in prop_txt and "领料用途" not in prop_txt, prop_txt
+
+                # Part 2: Cross-field date error marks ONLY 计划完工日期, NOT 计划开工日期
+                page.goto(page_lg.as_uri(), wait_until="load")
+                lg = page.locator('[data-oo-object-view="true"]').first
+                lg.wait_for(timeout=15000)
+                lg.locator('[data-oo-submit-action="commit"]').click()
+                page.wait_for_timeout(400)
+                lg_txt = lg.inner_text()
+                assert "请检查或补充「计划完工日期」" in lg_txt, lg_txt
+                assert "请检查或补充「计划开工日期」" not in lg_txt, lg_txt
+                assert page_errors == [], page_errors
+            finally:
+                browser.close()
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
 
 
 
 
+
+
+
+
+
+
+
+
+def test_external_create_intake_excludes_optional_internal_reply_and_followup_fields(tmp_path) -> None:
+    """Ratchet WO-4 Round 11 P1: Adding optional internal fields (like progress_reply or fields
+    written by internal-only handling actions) must NOT leak onto external create form when write_fields was omitted.
+    """
+    import json
+    from open_ontology.builder_mcp import BuilderMCPServer
+    from open_ontology.counter_protocol import resolve_external_intake_param_names
+    from examples.enterprise_console_app import build_console_service
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        srv = BuilderMCPServer(svc)
+
+        def _mcp(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(srv.call_tool(tool, args)["content"][0]["text"])
+
+        assert _mcp(
+            "builder_create_ontology",
+            {"model_id": "intake_leak_guard", "title_zh": "外部表单内部字段隔离", "starter": "blank_with_workcard"},
+        )["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "业务受理", "kind": "internal", "accepts_external": True},
+                    {"op": "add_role", "name": "ext", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                    {
+                        "op": "add_object_type",
+                        "name": "ServiceOrder",
+                        "label_zh": "委托单",
+                        "primary_key": "so_id",
+                        "fields": [
+                            {"name": "title", "label_zh": "需求标题", "field_type": "str", "required": True},
+                            {"name": "qty", "label_zh": "数量", "field_type": "int", "required": True},
+                            {"name": "customer_note", "label_zh": "客户备注", "field_type": "str", "default": ""},
+                        ],
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "create_service_order",
+                        "label_zh": "提交委托",
+                        "object_type": "ServiceOrder",
+                        "allowed_roles": ["desk"],
+                        "allowed_external_roles": ["ext"],
+                        "allow_external_origin": True,
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_field", "object_type": "ServiceOrder", "field_name": "progress_reply", "label_zh": "进度回复", "field_type": "str", "default": ""},
+                    {"op": "add_field", "object_type": "ServiceOrder", "field_name": "internal_dispatch_code", "label_zh": "内部派工号", "field_type": "str", "default": ""},
+                    {
+                        "op": "add_update_action",
+                        "object_type": "ServiceOrder",
+                        "action_name": "reply_order_progress",
+                        "label_zh": "回复委托进度",
+                        "write_fields": ["progress_reply", "internal_dispatch_code"],
+                        "allowed_roles": ["desk"],
+                        "allow_external_origin": False,
+                    },
+                ]
+            },
+        )["ok"]
+
+        act_def = svc.runtime.spec.actions["create_service_order"]
+        visible = resolve_external_intake_param_names(
+            svc.runtime.spec,
+            act_def,
+            "ext",
+            display=svc._merged_display(),
+        )
+        assert "title" in visible and "qty" in visible and "customer_note" in visible, visible
+        assert "progress_reply" not in visible, visible
+        assert "internal_dispatch_code" not in visible, visible
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_playwright_fk_dropdown_dedupes_pk_title_and_hides_redundant_active_dict_status(
+    tmp_path,
+) -> None:
+    """Ratchet DSH session Turn 12 UI bug: single-select FK dropdown must dedupe PK == title
+    ('华东厂区' instead of '华东厂区 · 华东厂区') and omit redundant ' · 启用' on active master-data dicts
+    while preserving inactive status ('PL-SOUTH · 华南厂区 · 停用').
+    """
+    pw = pytest.importorskip("playwright.sync_api")
+    import json as _json
+    import urllib.request
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    base_url = handle.base_url
+    try:
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base_url}/mcp/builder",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_fk_dedup", "title_zh": "下拉去重校验", "starter": "blank"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "desk", "label_zh": "受理员", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "PlantDict",
+                        "label_zh": "厂区",
+                        "primary_key": "plant_id",
+                        "fields": [
+                            {"name": "city", "label_zh": "城市", "field_type": "str", "default": ""},
+                            {"name": "plant_name", "label_zh": "厂区名称", "field_type": "str", "required": True},
+                        ],
+                        "initial_statuses": ["启用"],
+                        "transitions": {"启用": ["停用"], "停用": []},
+                    },
+                    {
+                        "op": "add_object_type",
+                        "name": "RepairTicket",
+                        "label_zh": "报修单",
+                        "primary_key": "rep_id",
+                        "fields": [{"name": "desc", "label_zh": "说明", "field_type": "str", "required": True}],
+                    },
+                    {
+                        "op": "add_link",
+                        "object_type": "RepairTicket",
+                        "field_name": "site",
+                        "label_zh": "所在厂区",
+                        "target_object_type": "PlantDict",
+                        "required": True,
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "create_repair_ticket",
+                        "label_zh": "登记报修",
+                        "object_type": "RepairTicket",
+                        "allowed_roles": ["desk"],
+                        "write_fields": ["desc", "site"],
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {"op": "add", "actors": [{"actor_id": "act-desk", "display_name": "王受理", "role": "desk", "clearance_tags": ["*"]}]},
+        )["ok"]
+        assert _mcp(
+            "builder_seed_sample",
+            {
+                "object_type": "PlantDict",
+                "records": [
+                    {"plant_id": "华东厂区", "city": "苏州", "plant_name": "华东厂区", "status": "启用"},
+                    {"plant_id": "PL-SOUTH", "city": "东莞", "plant_name": "华南厂区", "status": "停用"},
+                ],
+            },
+        )["ok"]
+
+        open_form = _mcp(
+            "builder_roleplay",
+            {"mode": "open_form", "actor_id": "act-desk", "action_name": "create_repair_ticket"},
+        )
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        html_path = tmp_path / "fk_dedup.html"
+        html_path.write_text(
+            _build_harness_html(client_js_src, [{"label": "fk", "toolName": "mcp__openontology-builder__builder_roleplay", "result": open_form}]),
+            encoding="utf-8",
+        )
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.goto(html_path.as_uri(), wait_until="load")
+                lg = page.locator('[data-oo-object-view="true"]').first
+                lg.wait_for(timeout=15000)
+                opt_texts = lg.locator('[data-oo-param-input="site"] option').all_inner_texts()
+                assert "华东厂区" in opt_texts, opt_texts
+                assert not any("华东厂区 · 华东厂区" in t or " · 启用" in t for t in opt_texts), opt_texts
+                assert "PL-SOUTH · 华南厂区 · 停用" in opt_texts, opt_texts
+                assert page_errors == [], page_errors
+            finally:
+                browser.close()
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
+
+
+def test_playwright_copilot_onboard_locks_mutating_caps_and_lists_human_and_agent_staff(
+    tmp_path,
+) -> None:
+    """Ratchet Run-1 P1/P2: selecting COPILOT readonly mode in actor onboard UI must lock & uncheck
+    all mutating capability checkboxes, display readonly notice, omit mutating caps on submit, and
+    mark both human and mounted agent rows in [data-oo-actors-table].
+    """
+    pw = pytest.importorskip("playwright.sync_api")
+    import json as _json
+    import urllib.request
+    from pathlib import Path
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import start_console_server
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    handle = start_console_server(svc, host="127.0.0.1", port=0, enabled_surfaces=("builder", "app"))
+    base_url = handle.base_url
+    try:
+        def _mcp(tool_name: str, args: dict) -> dict:
+            req = urllib.request.Request(
+                f"{base_url}/mcp/builder",
+                data=_json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = _json.loads(resp.read().decode("utf-8"))
+            return _json.loads(raw["result"]["content"][0]["text"])
+
+        assert _mcp("builder_create_ontology", {"model_id": "pw_copilot_lock", "title_zh": "只读授权校验", "starter": "blank"})["ok"]
+        assert _mcp(
+            "builder_apply_batch",
+            {
+                "ops": [
+                    {"op": "add_role", "name": "reviewer", "label_zh": "运营主管", "kind": "internal"},
+                    {
+                        "op": "add_object_type",
+                        "name": "VenueBooking",
+                        "label_zh": "预订申请",
+                        "primary_key": "bk_id",
+                        "fields": [{"name": "note", "label_zh": "备注", "field_type": "str", "required": True}],
+                        "initial_statuses": ["待审核"],
+                        "transitions": {"待审核": ["已确认"], "已确认": []},
+                    },
+                    {
+                        "op": "add_create_action",
+                        "action_name": "submit_bk",
+                        "label_zh": "提交申请",
+                        "object_type": "VenueBooking",
+                        "allowed_roles": ["reviewer"],
+                        "write_fields": ["note"],
+                    },
+                    {
+                        "op": "add_transition_action",
+                        "action_name": "approve_bk",
+                        "label_zh": "审核确认",
+                        "object_type": "VenueBooking",
+                        "allowed_roles": ["reviewer"],
+                        "from_statuses": ["待审核"],
+                        "to_status": "已确认",
+                    },
+                ]
+            },
+        )["ok"]
+        assert _mcp(
+            "builder_manage_actors",
+            {
+                "op": "add",
+                "actors": [
+                    {"actor_id": "act-hu-1", "display_name": "李静", "role": "reviewer", "clearance_tags": ["*"]},
+                    {"actor_id": "act-hu-2", "display_name": "王海", "role": "reviewer", "clearance_tags": ["*"]},
+                ],
+            },
+        )["ok"]
+
+        with urllib.request.urlopen(f"{base_url}/api/builder/studio/state", timeout=10) as resp:
+            st_before = _json.loads(resp.read().decode("utf-8"))
+        rev_role = next(r for r in st_before["roles"] if r["name"] == "reviewer")
+        mut_caps = [c["capability_id"] for c in rev_role["workbench_capabilities"] if c.get("mutating")]
+        ro_caps = [c["capability_id"] for c in rev_role["workbench_capabilities"] if not c.get("mutating")]
+        assert len(mut_caps) >= 1 and len(ro_caps) >= 1
+
+        pres = _mcp("builder_present_view", {"view_kind": "object_view", "actor_id": "act-hu-1"})
+        client_js_src = (Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+        html_path = tmp_path / "copilot_lock.html"
+        html_path.write_text(
+            _build_harness_html(client_js_src, [{"label": "ledger", "toolName": "mcp__openontology-builder__builder_present_view", "result": pres}]),
+            encoding="utf-8",
+        )
+        page_errors: list[str] = []
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 960})
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.goto(html_path.as_uri(), wait_until="load")
+                lg = page.locator('[data-oo-card-layer="m0-ledger"]').first
+                lg.wait_for(timeout=15000)
+
+                lg.locator('[data-oo-objectview-actors-tab="true"]').click()
+                lg.locator('[data-oo-actors-table="true"]').wait_for(timeout=10000)
+                human_rows = lg.locator('[data-oo-human-actor-row]').count()
+                assert human_rows == 2
+
+                lg.locator('[data-oo-toggle-onboard="true"]').click()
+                lg.locator('[data-oo-actor-onboard-form="true"]').wait_for(timeout=5000)
+                lg.locator('[data-oo-onboard-autonomy="true"]').select_option("COPILOT")
+
+                notice = lg.locator('[data-oo-copilot-readonly-notice="true"]')
+                notice.wait_for(timeout=5000)
+                assert "只读" in notice.inner_text()
+
+                for mcid in mut_caps:
+                    cb = lg.locator(f'[data-oo-cap-checkbox="{mcid}"]')
+                    assert cb.is_disabled() is True, mcid
+                    assert cb.is_checked() is False, mcid
+                for rcid in ro_caps:
+                    cb = lg.locator(f'[data-oo-cap-checkbox="{rcid}"]')
+                    assert cb.is_disabled() is False, rcid
+                    assert cb.is_checked() is True, rcid
+
+                lg.locator('[data-oo-onboard-name="true"]').fill("老周")
+                lg.locator('[data-oo-submit-onboard="true"]').click()
+                lg.locator('[data-oo-mounted-actor-row]').first.wait_for(timeout=10000)
+                assert lg.locator('[data-oo-actors-table="true"] tbody tr').count() == 3
+                assert page_errors == [], page_errors
+            finally:
+                browser.close()
+
+        with urllib.request.urlopen(f"{base_url}/api/builder/studio/state", timeout=10) as resp:
+            st_after = _json.loads(resp.read().decode("utf-8"))
+        mounted = st_after["mounted_actors"]
+        assert len(mounted) == 1
+        assert mounted[0]["autonomy_mode"] == "COPILOT"
+        assert set(mounted[0]["allowed_capabilities"]).isdisjoint(set(mut_caps))
+    finally:
+        handle.stop()
+        svc.close()
+        svc.runtime.close()
+
+
+def test_playwright_simtest_card_warns_partial_pass_when_coverage_insufficient(
+    tmp_path: Any,
+) -> None:
+    """Ratchet: OoInlineSimtestCard shows amber PARTIAL_PASS badge when verdict==PASS and coverage_sufficient==false."""
+    from pathlib import Path
+    from scripts.judge_builder_ui_and_shell import _build_harness_html
+    pw = pytest.importorskip("playwright.sync_api")
+
+    client_js_src = (
+        Path(__file__).resolve().parents[1] / "dsh_plugin" / "lib" / "client.js"
+    ).read_text(encoding="utf-8")
+    payload = {
+        "ok": True,
+        "mode": "derived",
+        "verdict": "PASS",
+        "overall_verdict": "PASS",
+        "coverage_sufficient": False,
+        "coverage_warning": "【仅局部抽检 · 覆盖不足告警】本次仿真总覆盖率仅 32%（未达 60% 充分门槛）。",
+        "coverage": {"coverage_pct": 32, "covered_count": 8, "total_count": 25, "dimensions": []},
+        "path_attainment": {"fsm_edges_hit": 2, "fsm_edges_total": 4, "fsm_path_attainment_pct": 50},
+        "db_execution_stats": {
+            "committed_domain_actions": 2,
+            "created_records": 1,
+            "domain_updates": 1,
+            "state_transitions": 1,
+            "work_item_actions": 3,
+        },
+        "scenario_results": [],
+    }
+    html_path = tmp_path / "simtest_partial_pass.html"
+    html_path.write_text(
+        _build_harness_html(
+            client_js_src,
+            [{"label": "simtest", "toolName": "mcp__openontology-builder__builder_simtest_run", "result": payload}],
+        ),
+        encoding="utf-8",
+    )
+    page_errors: list[str] = []
+    with pw.sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 860})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(html_path.as_uri(), wait_until="load")
+
+            card = page.locator('[data-oo-simtest-card="PASS"]')
+            card.wait_for(timeout=15000)
+
+            verdict_badge = card.locator('[data-oo-simtest-verdict-badge="PARTIAL_PASS"]')
+            verdict_badge.wait_for(timeout=5000)
+            assert "oo-badge-warn" in (verdict_badge.get_attribute("class") or "")
+            assert verdict_badge.inner_text() == "综合结论：局部通过（覆盖不足，未达验收门槛）"
+            assert card.locator('[data-oo-simtest-mode="derived"]').inner_text() == "模型派生验证"
+
+            db_txt = card.locator('[data-oo-simtest-dbstats="true"]').inner_text()
+            assert "真实落库：2 笔动作 · 新建 1 条 · 状态推进 1 次" in db_txt
+            assert "待办协同 3 笔" in db_txt
+
+            pa_txt = card.locator('[data-oo-simtest-path-attainment="true"]').inner_text()
+            assert pa_txt == "状态路径达成：50% (2/4)"
+            assert page_errors == [], page_errors
+        finally:
+            browser.close()

@@ -108,11 +108,11 @@ _SCREEN_INSPECT_JS = """([activeIdx, newCardStartIdx]) => {
   }
   const root = document.getElementById('chat-cards');
   if (!root) {
-    return { card_count: 0, active_card_index: -1, is_modal_open: false, all_cards: [], visual_notes: [], screen_text: '（当前屏幕还没有弹出任何卡片）', clickables: [], selects: [], inputs: [], scrollable_dirs: [] };
+    return { card_count: 0, active_card_index: -1, is_modal_open: false, all_cards: [], visual_notes: [], scrollable_dirs: [], screen_text: '（当前屏幕还没有弹出任何卡片）', clickables: [], selects: [], inputs: [], card_kind: 'none', card_notice: '', card_view: null };
   }
   const cardEls = Array.from(root.children);
   if (cardEls.length === 0) {
-    return { card_count: 0, active_card_index: -1, is_modal_open: false, all_cards: [], visual_notes: [], screen_text: '（当前屏幕还没有弹出任何卡片）', clickables: [], selects: [], inputs: [], scrollable_dirs: [] };
+    return { card_count: 0, active_card_index: -1, is_modal_open: false, all_cards: [], visual_notes: [], scrollable_dirs: [], screen_text: '（当前屏幕还没有弹出任何卡片）', clickables: [], selects: [], inputs: [], card_kind: 'none', card_notice: '', card_view: null };
   }
   const idx = (activeIdx >= 0 && activeIdx < cardEls.length) ? activeIdx : (cardEls.length - 1);
   const activeCard = cardEls[idx];
@@ -242,26 +242,818 @@ _SCREEN_INSPECT_JS = """([activeIdx, newCardStartIdx]) => {
     addClickable(el, 'card_or_row', txt, false);
   }
 
+  const readLabelInfo = (node) => {
+    if (!node) return { text: '', hasStar: false };
+    const hasStar = Boolean(node.querySelector && node.querySelector('.oo-req-star'));
+    const outParts = [];
+    const walkLbl = (n) => {
+      if (!n) return;
+      if (n.nodeType === 3) {
+        const t = (n.nodeValue || '').trim();
+        if (t) outParts.push(t);
+        return;
+      }
+      if (n.nodeType !== 1) return;
+      const tg = (n.tagName || '').toUpperCase();
+      if (['SCRIPT', 'STYLE', 'TITLE', 'INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tg)) return;
+      if (n.classList && n.classList.contains('oo-badge')) return;
+      const st = window.getComputedStyle(n);
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+      for (const ch of n.childNodes) walkLbl(ch);
+    };
+    walkLbl(node);
+    return {
+      text: outParts.join(' ').replace(/\\s+/g, ' ').trim(),
+      hasStar,
+    };
+  };
+
+  const isPlausibleCaptionEl = (cand) => {
+    if (!isVisible(cand)) return false;
+    const tg = (cand.tagName || '').toUpperCase();
+    if (!['LABEL', 'SPAN', 'DIV', 'P', 'SMALL', 'STRONG', 'H4', 'H5', 'H6'].includes(tg)) return false;
+    if (cand.classList && cand.classList.contains('oo-badge')) return false;
+    if (cand.querySelector('input, select, textarea, table, svg')) return false;
+    const r = cand.getBoundingClientRect();
+    if (r.height > 64) return false;
+    const info = readLabelInfo(cand);
+    return info.text.length >= 1 && info.text.length <= 80;
+  };
+
+  const extractFieldMeta = (el) => {
+    let rawText = '';
+    let hasStar = false;
+
+    const lbIds = (el.getAttribute('aria-labelledby') || '').trim().split(/\\s+/).filter(Boolean);
+    if (lbIds.length > 0) {
+      const lbParts = [];
+      for (const id of lbIds) {
+        const refEl = document.getElementById(id);
+        if (refEl) {
+          const info = readLabelInfo(refEl);
+          if (info.hasStar) hasStar = true;
+          if (info.text) lbParts.push(info.text);
+        }
+      }
+      rawText = lbParts.join(' ').trim();
+    }
+
+    if (!rawText) {
+      const al = (el.getAttribute('aria-label') || '').trim();
+      if (al) rawText = al;
+    }
+
+    if (!rawText) {
+      const lblEls = [];
+      if (el.labels && el.labels.length > 0) {
+        for (const lb of Array.from(el.labels)) lblEls.push(lb);
+      }
+      const closestLbl = el.closest('label');
+      if (closestLbl && !lblEls.includes(closestLbl)) lblEls.push(closestLbl);
+      if (lblEls.length > 0) {
+        const lbParts = [];
+        for (const lb of lblEls) {
+          const info = readLabelInfo(lb);
+          if (info.hasStar) hasStar = true;
+          if (info.text) lbParts.push(info.text);
+        }
+        rawText = lbParts.join(' ').trim();
+      }
+    }
+
+    if (!rawText) {
+      const box = el.closest('.oo-field-box');
+      if (box) {
+        const cap = box.querySelector('label, .oo-field-label');
+        if (cap && !cap.querySelector('input, select, textarea')) {
+          const info = readLabelInfo(cap);
+          if (info.hasStar) hasStar = true;
+          if (info.text) rawText = info.text;
+        }
+      }
+    }
+
+    if (!rawText) {
+      const prev = el.previousElementSibling;
+      if (isPlausibleCaptionEl(prev)) {
+        const info = readLabelInfo(prev);
+        if (info.hasStar) hasStar = true;
+        if (info.text) rawText = info.text;
+      }
+    }
+
+    if (!rawText && el.parentElement) {
+      const ctrlCount = Array.from(el.parentElement.querySelectorAll('input, select, textarea')).filter(isVisible).length;
+      if (ctrlCount === 1) {
+        const prevWrap = el.parentElement.previousElementSibling;
+        if (isPlausibleCaptionEl(prevWrap)) {
+          const info = readLabelInfo(prevWrap);
+          if (info.hasStar) hasStar = true;
+          if (info.text) rawText = info.text;
+        }
+      }
+    }
+
+    const starInText = /\\*/.test(rawText);
+    const required = Boolean(el.required || el.getAttribute('aria-required') === 'true' || hasStar || starInText);
+    const label = rawText
+      .replace(/\\s*\\*\\s*/g, ' ')
+      .replace(/\\s+([（(])/g, '$1')
+      .replace(/[：:]\\s*$/, '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 64);
+    return { label, required };
+  };
+
+  const selectIdxMap = new WeakMap();
+  const selectObjMap = new WeakMap();
   const selects = Array.from(scopeEl.querySelectorAll('select'))
     .filter(isVisible)
-    .map((s, i) => ({
-      idx: i,
-      current: s.options[s.selectedIndex] ? s.options[s.selectedIndex].text.trim() : '',
-      options: Array.from(s.options)
-        .map((o) => (o.disabled ? `${o.text.trim()} [已禁用]` : o.text.trim()))
-        .slice(0, 16),
-    }));
+    .map((s, i) => {
+      const meta = extractFieldMeta(s);
+      const obj = {
+        idx: i,
+        label: meta.label,
+        required: meta.required,
+        current: s.options[s.selectedIndex] ? s.options[s.selectedIndex].text.trim() : '',
+        options: Array.from(s.options)
+          .map((o) => (o.disabled ? `${o.text.trim()} [已禁用]` : o.text.trim()))
+          .slice(0, 16),
+      };
+      selectIdxMap.set(s, i);
+      selectObjMap.set(s, obj);
+      return obj;
+    });
 
-  const inputs = Array.from(scopeEl.querySelectorAll('input, textarea'))
-    .filter(isVisible)
-    .map((inp, i) => ({
+  const inputIdxMap = new WeakMap();
+  const inputObjMap = new WeakMap();
+  const allVisibleInputs = Array.from(scopeEl.querySelectorAll('input, textarea')).filter(isVisible);
+  const inputsFull = allVisibleInputs.map((inp, i) => {
+    const meta = extractFieldMeta(inp);
+    const obj = {
       idx: i,
+      label: meta.label,
+      required: meta.required,
       tag: inp.tagName.toLowerCase(),
       type: inp.type || 'text',
       placeholder: inp.placeholder || '',
       value: inp.type === 'checkbox' ? String(inp.checked) : String(inp.value || ''),
-    }))
-    .slice(0, 14);
+    };
+    inputIdxMap.set(inp, i);
+    inputObjMap.set(inp, obj);
+    return obj;
+  });
+  const inputs = inputsFull.slice(0, 14);
+
+  const getElemId = (el) => (el && el.getAttribute && el.getAttribute('data-oo-judge-id')) || '';
+  const cleanText = (el, maxLen = 160) => {
+    if (!el || !isVisible(el)) return '';
+    return String(el.innerText || el.textContent || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, maxLen);
+  };
+  const toSelectCtrl = (selEl) => {
+    if (!selEl || !isVisible(selEl) || !selectObjMap.has(selEl)) return null;
+    const o = selectObjMap.get(selEl);
+    return {
+      sel: o.idx,
+      label: o.label || '',
+      req: Boolean(o.required),
+      val: o.current || '',
+      opts: o.options || [],
+    };
+  };
+  const toFieldCtrl = (el, extraOpts = {}) => {
+    if (!el || !isVisible(el)) return null;
+    if (el.hasAttribute('data-oo-locked-param')) {
+      const box = el.closest('.oo-field-box');
+      const cap = box ? box.querySelector('label, .oo-field-label') : null;
+      const lbl = cap ? readLabelInfo(cap).text.replace(/\\s*\\*\\s*/g, ' ').trim() : String(el.getAttribute('data-oo-locked-param') || '');
+      return {
+        label: lbl.slice(0, 64),
+        val: cleanText(el, 120),
+        locked: true,
+      };
+    }
+    if (el.hasAttribute('data-oo-multi-link-picker')) {
+      const box = el.closest('.oo-field-box');
+      const cap = box ? box.querySelector('label, .oo-field-label') : null;
+      const capInfo = cap ? readLabelInfo(cap) : { text: '', hasStar: false };
+      const req = Boolean(capInfo.hasStar || /\\*/.test(capInfo.text));
+      const lbl = (capInfo.text || String(el.getAttribute('data-oo-multi-link-picker') || ''))
+        .replace(/\\s*\\*\\s*/g, ' ')
+        .replace(/\\s+([（(])/g, '$1')
+        .replace(/[：:]\\s*$/, '')
+        .trim()
+        .slice(0, 64);
+      const chips = Array.from(el.querySelectorAll('[data-oo-multi-link-option]'))
+        .filter(isVisible)
+        .slice(0, 24)
+        .map((b) => ({
+          id: getElemId(b),
+          label: cleanText(b, 64).replace(/^✓\\s*/, ''),
+          on: b.getAttribute('data-selected') === 'true',
+        }))
+        .filter((c) => c.label);
+      return {
+        label: lbl,
+        req,
+        chips,
+      };
+    }
+    if (el.tagName === 'SELECT' && selectObjMap.has(el)) {
+      const o = selectObjMap.get(el);
+      return {
+        label: o.label || '',
+        req: Boolean(o.required),
+        sel: o.idx,
+        val: o.current || '',
+        opts: o.options || [],
+        locked: Boolean(el.disabled),
+        synced: Boolean(extraOpts.synced),
+      };
+    }
+    if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && inputObjMap.has(el)) {
+      const o = inputObjMap.get(el);
+      return {
+        label: o.label || '',
+        req: Boolean(o.required),
+        in: o.idx,
+        val: o.value || '',
+        locked: Boolean(el.disabled),
+        synced: Boolean(extraOpts.synced),
+        placeholder: o.label ? '' : (o.placeholder || ''),
+      };
+    }
+    return null;
+  };
+  const extractFormBox = (rootEl) => {
+    if (!rootEl || !isVisible(rootEl)) return null;
+    const actionChoices = Array.from(rootEl.querySelectorAll('[data-oo-action-choice]'))
+      .filter(isVisible)
+      .slice(0, 16)
+      .map((b) => ({
+        id: getElemId(b),
+        label: cleanText(b, 64),
+        on: b.getAttribute('data-active') === 'true',
+      }));
+    const activeChoice = actionChoices.find((c) => c.on);
+    const fields = [];
+    const seenFieldEl = new Set();
+    const rawCtrls = Array.from(
+      rootEl.querySelectorAll('[data-oo-locked-param], [data-oo-multi-link-picker], input, textarea, select')
+    ).filter(isVisible);
+    for (const c of rawCtrls) {
+      if (seenFieldEl.has(c)) continue;
+      if (c.hasAttribute('data-oo-param-search')) continue;
+      const inPicker = c.closest('[data-oo-multi-link-picker]');
+      if (inPicker && c !== inPicker) continue;
+      if (c.hasAttribute('data-oo-actor-ref-select') && c.closest('[data-oo-functions-runner]')) continue;
+      seenFieldEl.add(c);
+      const fc = toFieldCtrl(c);
+      if (fc) fields.push(fc);
+    }
+    const submitBtn =
+      rootEl.querySelector('[data-oo-submit-action="commit"]') ||
+      rootEl.querySelector('[data-oo-submit-add-field]') ||
+      rootEl.querySelector('[data-oo-submit-onboard]') ||
+      rootEl.querySelector('[data-oo-submit-counter-form]');
+    const blockedEl = rootEl.querySelector('[data-oo-preblocked-escalation="true"]');
+    const receiptEl = rootEl.querySelector('[data-oo-receipt]');
+    return {
+      action: activeChoice ? activeChoice.label : '',
+      action_choices: actionChoices,
+      fields,
+      submit: submitBtn && isVisible(submitBtn) ? getElemId(submitBtn) : '',
+      blocked: cleanText(blockedEl, 200),
+      receipt: cleanText(receiptEl, 240),
+    };
+  };
+
+  const extractNotice = (cardEl) => {
+    const noticeSelectors = [
+      '[data-oo-card-error="true"]',
+      '[data-oo-field-error="true"]',
+      '[data-oo-field-notice="true"]',
+      '[data-oo-inbox-notice="true"]',
+      '[data-oo-staff-notice="true"]',
+      '[data-oo-copilot-readonly-notice="true"]',
+      '[data-oo-handoff-notice="true"]',
+      '[data-oo-drift-notice="true"]',
+      '[data-oo-actor-switched-notice]',
+      '.oo-error',
+    ];
+    const msgs = [];
+    for (const sel of noticeSelectors) {
+      for (const el of Array.from(cardEl.querySelectorAll(sel)).filter(isVisible)) {
+        const t = cleanText(el, 180);
+        if (t && !msgs.includes(t)) msgs.push(t);
+      }
+    }
+    return msgs.join(' | ').slice(0, 320);
+  };
+
+  const extractStructuredCardView = (rootEl) => {
+    const findLayer = (selector) =>
+      rootEl.matches(selector) ? rootEl : rootEl.querySelector(selector);
+
+    const rcEl = findLayer('[data-oo-reception-counter="true"], [data-oo-card-layer="external-counter"]');
+    if (rcEl && isVisible(rcEl)) {
+      const instSel = rcEl.querySelector('[data-oo-instance-select="true"]');
+      const instBadge = rcEl.querySelector('[data-oo-instance-badge]');
+      const extSel = rcEl.querySelector('[data-oo-reception-external-role="true"]');
+      const actions = Array.from(rcEl.querySelectorAll('[data-oo-counter-action-pill]'))
+        .filter(isVisible)
+        .slice(0, 12)
+        .map((b) => ({
+          id: getElemId(b),
+          label: cleanText(b, 64),
+          on: b.getAttribute('data-active') === 'true',
+        }));
+      const catalog = Array.from(rcEl.querySelectorAll('[data-oo-disclosure-record-id]'))
+        .filter(isVisible)
+        .slice(0, 20)
+        .map((el) => ({
+          id: getElemId(el),
+          label: cleanText(el, 100),
+          on: el.getAttribute('data-selected') === 'true',
+        }))
+        .filter((x) => x.label);
+      const leftFields = Array.from(rcEl.querySelectorAll('[data-oo-counter-param]'))
+        .filter(isVisible)
+        .slice(0, 20)
+        .map((el) => toFieldCtrl(el, { synced: Boolean(el.closest('[data-oo-synced-by-chat="true"]')) }))
+        .filter(Boolean);
+      const expandOptBtn = rcEl.querySelector('[data-oo-toggle-reception-optional="true"]');
+      const submitFormBtn = rcEl.querySelector('[data-oo-submit-counter-form="true"]');
+      const leftForm =
+        leftFields.length > 0 || (submitFormBtn && isVisible(submitFormBtn)) || (expandOptBtn && isVisible(expandOptBtn))
+          ? {
+              fields: leftFields,
+              expand_optional: expandOptBtn && isVisible(expandOptBtn) ? getElemId(expandOptBtn) : '',
+              submit: submitFormBtn && isVisible(submitFormBtn) ? getElemId(submitFormBtn) : '',
+            }
+          : null;
+      const turns = Array.from(rcEl.querySelectorAll('[data-oo-counter-user-msg="true"], [data-oo-turn-phase]'))
+        .filter(isVisible)
+        .slice(-16)
+        .map((el) => ({
+          who: el.hasAttribute('data-oo-counter-user-msg') ? 'user' : 'counter',
+          phase: String(el.getAttribute('data-oo-turn-phase') || ''),
+          text: cleanText(el, 240),
+        }))
+        .filter((t) => t.text);
+      const chatInputEl = rcEl.querySelector('[data-oo-reception-input="true"]');
+      const sendChatBtn = rcEl.querySelector('[data-oo-send-negotiation-turn="true"]');
+      const confirmBtn = rcEl.querySelector('[data-oo-confirm-proposal="true"]');
+      const reviseBtn = rcEl.querySelector('[data-oo-revise-proposal="true"]');
+      const receiptEl = rcEl.querySelector('[data-oo-materialized-receipt="true"]');
+      const rightChat =
+        turns.length > 0 || (chatInputEl && isVisible(chatInputEl)) || (confirmBtn && isVisible(confirmBtn)) || (receiptEl && isVisible(receiptEl))
+          ? {
+              turns,
+              in: chatInputEl && isVisible(chatInputEl) && inputIdxMap.has(chatInputEl) ? inputIdxMap.get(chatInputEl) : null,
+              send: sendChatBtn && isVisible(sendChatBtn) ? getElemId(sendChatBtn) : '',
+              confirm: confirmBtn && isVisible(confirmBtn) ? getElemId(confirmBtn) : '',
+              revise: reviseBtn && isVisible(reviseBtn) ? getElemId(reviseBtn) : '',
+              receipt: cleanText(receiptEl, 240),
+            }
+          : null;
+      return {
+        card_kind: 'external-counter',
+        card_notice: extractNotice(rcEl),
+        card_view: {
+          kind: 'external-counter',
+          ledger: toSelectCtrl(instSel),
+          ledger_text: instSel && isVisible(instSel) ? '' : cleanText(instBadge, 64),
+          ext_role: toSelectCtrl(extSel),
+          counter_role: cleanText(rcEl.querySelector('[data-oo-reception-counter-role="true"]'), 80),
+          banner: cleanText(rcEl.querySelector('[data-oo-reception-isolation-banner="true"]'), 160),
+          actions,
+          catalog,
+          left_form: leftForm,
+          right_chat: rightChat,
+        },
+      };
+    }
+
+    const stEl = findLayer('[data-oo-simtest-card]');
+    if (stEl && isVisible(stEl)) {
+      const scenariosEl = stEl.querySelector('[data-oo-simtest-scenarios="true"]');
+      const scenarioLines = [];
+      if (scenariosEl && isVisible(scenariosEl)) {
+        for (const ch of Array.from(scenariosEl.children).slice(1, 25)) {
+          const t = cleanText(ch, 200);
+          if (t) scenarioLines.push(t);
+        }
+        if (scenarioLines.length === 0) {
+          const fallbackSc = cleanText(scenariosEl, 1000);
+          if (fallbackSc) scenarioLines.push(fallbackSc);
+        }
+      }
+      const cexEl = stEl.querySelector('[data-oo-simtest-counterexamples="true"]');
+      const cexLines = [];
+      if (cexEl && isVisible(cexEl)) {
+        for (const ch of Array.from(cexEl.children).slice(0, 12)) {
+          const t = cleanText(ch, 220);
+          if (t) cexLines.push(t);
+        }
+      }
+      return {
+        card_kind: 'simtest-report',
+        card_notice: extractNotice(stEl),
+        card_view: {
+          kind: 'simtest-report',
+          verdict: String(stEl.getAttribute('data-oo-simtest-card') || ''),
+          mode: cleanText(stEl.querySelector('[data-oo-simtest-mode]'), 80),
+          ledger: cleanText(stEl.querySelector('[data-oo-simtest-ledger]'), 80),
+          db_stats: cleanText(stEl.querySelector('[data-oo-simtest-dbstats="true"]'), 240),
+          warnings: Array.from(stEl.querySelectorAll('[data-oo-simtest-warning="true"]')).filter(isVisible).map((w) => cleanText(w, 220)).filter(Boolean),
+          scenarios: scenarioLines,
+          counterexamples: cexLines,
+        },
+      };
+    }
+
+    const bpEl = findLayer('[data-oo-card-layer="m1-blueprint"]');
+    if (bpEl && isVisible(bpEl)) {
+      const topTabBar = bpEl.querySelector('.oo-seg');
+      const tabs = topTabBar
+        ? Array.from(topTabBar.querySelectorAll('.oo-seg-btn'))
+            .filter(isVisible)
+            .map((b) => ({ id: getElemId(b), label: cleanText(b, 48), on: b.getAttribute('data-active') === 'true' }))
+        : [];
+      const nodes = Array.from(bpEl.querySelectorAll('[data-oo-domain-node]'))
+        .filter(isVisible)
+        .slice(0, 30)
+        .map((el) => ({
+          id: getElemId(el),
+          label: cleanText(el, 64) || String(el.getAttribute('data-oo-domain-node') || ''),
+        }));
+      const edges = Array.from(bpEl.querySelectorAll('[data-oo-fsm-action]'))
+        .filter(isVisible)
+        .slice(0, 30)
+        .map((el) => ({
+          id: getElemId(el),
+          label: cleanText(el, 64) || String(el.getAttribute('data-oo-fsm-action') || ''),
+        }));
+      const inspEl = bpEl.querySelector('[data-oo-domain-inspector]');
+      let inspector = null;
+      if (inspEl && isVisible(inspEl)) {
+        const fldRows = [];
+        for (const tr of Array.from(inspEl.querySelectorAll('table tbody tr')).filter(isVisible).slice(0, 24)) {
+          const t = cleanText(tr, 100);
+          if (t) fldRows.push(t);
+        }
+        const childLinks = Array.from(inspEl.querySelectorAll('[data-oo-child-detail-row]'))
+          .filter(isVisible)
+          .slice(0, 12)
+          .map((row) => {
+            const gotoBtn = row.querySelector('[data-oo-goto-child-ot]');
+            return {
+              label: cleanText(row, 80) || String(row.getAttribute('data-oo-child-detail-row') || ''),
+              goto: gotoBtn && isVisible(gotoBtn) ? getElemId(gotoBtn) : '',
+            };
+          });
+        const addBtn = inspEl.querySelector('[data-oo-open-add-field="true"]');
+        const addFormEl = inspEl.querySelector('[data-oo-add-field-form="true"]');
+        const inspTitle = cleanText(inspEl.querySelector('.oo-card-title'), 64)
+          .replace(/^业务对象详情\\s*·\\s*/, '')
+          .trim();
+        inspector = {
+          obj: inspTitle || String(inspEl.getAttribute('data-oo-domain-inspector') || ''),
+          fields: fldRows,
+          children: childLinks,
+          add_btn: addBtn && isVisible(addBtn) ? getElemId(addBtn) : '',
+          add_form: extractFormBox(addFormEl),
+        };
+      }
+      const rolesPanel = bpEl.querySelector('[data-oo-roles-panel="true"]');
+      const roles = [];
+      let sopEditor = null;
+      if (rolesPanel && isVisible(rolesPanel)) {
+        const roleRows = Array.from(rolesPanel.querySelectorAll('table tbody tr')).filter(isVisible);
+        if (roleRows.length > 0) {
+          for (const tr of roleRows.slice(0, 20)) {
+            const nameCell = tr.querySelector('td strong') || tr.querySelector('td');
+            const dispName = cleanText(nameCell, 64);
+            const prevEl = tr.querySelector('[data-oo-role-sop-preview]');
+            const editBtn = tr.querySelector('[data-oo-edit-role-sop]');
+            if (dispName) {
+              roles.push({
+                name: dispName,
+                sop: prevEl && isVisible(prevEl) ? cleanText(prevEl, 120) : '',
+                edit: editBtn && isVisible(editBtn) ? getElemId(editBtn) : '',
+              });
+            }
+          }
+        } else {
+          for (const btn of Array.from(rolesPanel.querySelectorAll('[data-oo-edit-role-sop]')).filter(isVisible).slice(0, 16)) {
+            const tr = btn.closest('tr');
+            const nameCell = tr ? (tr.querySelector('td strong') || tr.querySelector('td')) : null;
+            const rAttr = String(btn.getAttribute('data-oo-edit-role-sop') || '');
+            const prevEl = rAttr ? rolesPanel.querySelector(`[data-oo-role-sop-preview="${rAttr}"]`) : null;
+            roles.push({
+              name: cleanText(nameCell, 64) || rAttr,
+              sop: cleanText(prevEl, 120),
+              edit: getElemId(btn),
+            });
+          }
+        }
+        const edEl = rolesPanel.querySelector('[data-oo-role-sop-editor="true"]');
+        if (edEl && isVisible(edEl)) {
+          const sopIn = edEl.querySelector('[data-oo-role-sop-input="true"]');
+          const sopSave = edEl.querySelector('[data-oo-save-role-sop="true"]');
+          sopEditor = {
+            in: sopIn && isVisible(sopIn) && inputIdxMap.has(sopIn) ? inputIdxMap.get(sopIn) : null,
+            val: sopIn ? String(sopIn.value || '') : '',
+            save: sopSave && isVisible(sopSave) ? getElemId(sopSave) : '',
+          };
+        }
+      }
+      const logicPanel = bpEl.querySelector('[data-oo-logic-panel="true"]');
+      let subtabs = [];
+      let logicItems = [];
+      if (logicPanel && isVisible(logicPanel)) {
+        subtabs = Array.from(logicPanel.querySelectorAll('[data-oo-logic-tab]'))
+          .filter(isVisible)
+          .map((b) => ({ id: getElemId(b), label: cleanText(b, 48), on: b.getAttribute('data-active') === 'true' }));
+        for (const tr of Array.from(logicPanel.querySelectorAll('table tbody tr')).filter(isVisible).slice(0, 20)) {
+          const t = cleanText(tr, 140);
+          if (t) logicItems.push(t);
+        }
+      }
+      return {
+        card_kind: 'm1-blueprint',
+        card_notice: extractNotice(bpEl),
+        card_view: {
+          kind: 'm1-blueprint',
+          tabs,
+          stale: Boolean(bpEl.matches('[data-oo-stale-blueprint="true"]') || bpEl.querySelector('[data-oo-stale-blueprint="true"]')),
+          nodes,
+          edges,
+          inspector,
+          roles,
+          sop_editor: sopEditor,
+          subtabs,
+          items: logicItems,
+        },
+      };
+    }
+
+    const lgEl = findLayer('[data-oo-card-layer="m0-ledger"]');
+    if (lgEl && isVisible(lgEl)) {
+      const instSel = lgEl.querySelector('[data-oo-instance-select="true"]');
+      const instBadge = lgEl.querySelector('[data-oo-instance-badge]');
+      const actorSel = lgEl.querySelector('[data-oo-objectview-actor="true"]');
+      const tabBtns = Array.from(
+        lgEl.querySelectorAll('[data-oo-objectview-data-tab], [data-oo-objectview-actions-tab], [data-oo-objectview-functions-tab], [data-oo-objectview-inbox-tab], [data-oo-objectview-actors-tab]')
+      )
+        .filter(isVisible)
+        .map((b) => ({
+          id: getElemId(b),
+          label: cleanText(b, 48),
+          on: b.getAttribute('data-active') === 'true',
+          attr:
+            b.hasAttribute('data-oo-objectview-actions-tab')
+              ? 'actions'
+              : b.hasAttribute('data-oo-objectview-functions-tab')
+                ? 'functions'
+                : b.hasAttribute('data-oo-objectview-inbox-tab')
+                  ? 'inbox'
+                  : b.hasAttribute('data-oo-objectview-actors-tab')
+                    ? 'actors'
+                    : 'data',
+        }));
+      const activeTab = tabBtns.find((t) => t.on);
+      const tabs = tabBtns.map(({ id, label, on }) => ({ id, label, on }));
+      const objects = Array.from(lgEl.querySelectorAll('[data-oo-objectview-ot]'))
+        .filter(isVisible)
+        .slice(0, 20)
+        .map((b) => ({
+          id: getElemId(b),
+          label: cleanText(b, 48),
+          on: b.getAttribute('data-active') === 'true',
+        }));
+
+      let panel = null;
+      const extPanel = lgEl.querySelector('[data-oo-external-ledger-panel]');
+      const actPanel = lgEl.querySelector('[data-oo-ledger-actions-panel="true"]');
+      const fnPanel = lgEl.querySelector('[data-oo-ledger-functions-panel="true"]');
+      const inbPanel = lgEl.querySelector('[data-oo-ledger-inbox-panel="true"]');
+      const acsPanel = lgEl.querySelector('[data-oo-actors-panel="true"]');
+
+      if (extPanel && isVisible(extPanel)) {
+        const tgtSel = extPanel.querySelector('[data-oo-external-target-select="true"]');
+        const msgIn = extPanel.querySelector('[data-oo-external-message="true"]');
+        const sendBtn = extPanel.querySelector('[data-oo-send-external-btn="true"]');
+        panel = {
+          section: 'external',
+          target: toSelectCtrl(tgtSel),
+          msg_in: msgIn && isVisible(msgIn) && inputIdxMap.has(msgIn) ? inputIdxMap.get(msgIn) : null,
+          send: sendBtn && isVisible(sendBtn) ? getElemId(sendBtn) : '',
+          summary: cleanText(extPanel, 240),
+        };
+      } else if ((activeTab && activeTab.attr === 'actions') || (actPanel && isVisible(actPanel))) {
+        const wb = (actPanel || lgEl).querySelector('[data-oo-counter-workbench="true"]') || actPanel || lgEl;
+        panel = {
+          section: 'actions',
+          form: extractFormBox(wb),
+        };
+      } else if ((activeTab && activeTab.attr === 'functions') || (fnPanel && isVisible(fnPanel))) {
+        const fr = lgEl.querySelector('[data-oo-functions-runner]') || fnPanel;
+        const fnSel = fr ? fr.querySelector('[data-oo-function-select="true"]') : null;
+        const fnRun = fr ? fr.querySelector('[data-oo-run-function-btn="true"]') : null;
+        const fnRes = fr ? fr.querySelector('[data-oo-function-result]') : null;
+        const fnFields = fr
+          ? Array.from(fr.querySelectorAll('input, textarea, select'))
+              .filter((c) => isVisible(c) && c !== fnSel)
+              .map((c) => toFieldCtrl(c))
+              .filter(Boolean)
+          : [];
+        panel = {
+          section: 'functions',
+          fn_select: toSelectCtrl(fnSel),
+          fields: fnFields,
+          run: fnRun && isVisible(fnRun) ? getElemId(fnRun) : '',
+          result_status: fnRes && isVisible(fnRes) ? String(fnRes.getAttribute('data-oo-function-result') || '') : '',
+          result: cleanText(fnRes, 300),
+        };
+      } else if ((activeTab && activeTab.attr === 'inbox') || (inbPanel && isVisible(inbPanel))) {
+        const rootInb = inbPanel || lgEl;
+        const pendingDomain = Array.from(rootInb.querySelectorAll('[data-oo-pending-domain-open]'))
+          .filter(isVisible)
+          .slice(0, 15)
+          .map((btn) => ({
+            id: getElemId(btn),
+            label: cleanText(btn.closest('div, li, tr') || btn, 120),
+          }));
+        const items = Array.from(rootInb.querySelectorAll('[data-oo-inbox-card]'))
+          .filter(isVisible)
+          .slice(0, 20)
+          .map((c) => {
+            const btns = [];
+            for (const selBtn of ['[data-oo-inbox-claim]', '[data-oo-inbox-complete]', '[data-oo-inbox-reject]', '[data-oo-inbox-reject-confirm]']) {
+              const b = c.querySelector(selBtn);
+              if (b && isVisible(b)) btns.push({ id: getElemId(b), label: cleanText(b, 48) });
+            }
+            return {
+              item_id: String(c.getAttribute('data-oo-inbox-card') || ''),
+              summary: cleanText(c, 220),
+              advice: cleanText(c.querySelector('[data-oo-copilot-advice="true"]'), 160),
+              btns,
+            };
+          });
+        panel = {
+          section: 'inbox',
+          pending_domain: pendingDomain,
+          items,
+        };
+      } else if ((activeTab && activeTab.attr === 'actors') || (acsPanel && isVisible(acsPanel))) {
+        const rootAcs = acsPanel || lgEl;
+        const onbBtn = rootAcs.querySelector('[data-oo-toggle-onboard="true"]');
+        const onbForm = rootAcs.querySelector('[data-oo-actor-onboard-form="true"]');
+        const actorTableRows = Array.from(rootAcs.querySelectorAll('[data-oo-actors-table="true"] tbody tr')).filter(isVisible);
+        const actorRows = actorTableRows.length > 0
+          ? actorTableRows
+          : Array.from(rootAcs.querySelectorAll('[data-oo-mounted-actor-row], [data-oo-human-actor-row]')).filter(isVisible);
+        const staff = actorRows
+          .slice(0, 30)
+          .map((r) => {
+            const chatBtn = r.querySelector('[data-oo-actor-chat-btn]');
+            const stBtn = r.querySelector('[data-oo-actor-status-btn]');
+            return {
+              actor_id: '',
+              summary: cleanText(r, 140),
+              chat: chatBtn && isVisible(chatBtn) ? getElemId(chatBtn) : '',
+              toggle: stBtn && isVisible(stBtn) ? getElemId(stBtn) : '',
+            };
+          });
+        const drawer = rootAcs.querySelector('[data-oo-actor-chat-drawer="true"]');
+        let chatDrawer = null;
+        if (drawer && isVisible(drawer)) {
+          const msgBox = drawer.querySelector('[data-oo-actor-chat-messages="true"]');
+          const msgs = msgBox
+            ? Array.from(msgBox.children).filter(isVisible).slice(-12).map((m) => cleanText(m, 220)).filter(Boolean)
+            : [];
+          const dIn = drawer.querySelector('[data-oo-actor-chat-input="true"]');
+          const dSend = drawer.querySelector('[data-oo-actor-chat-send="true"]');
+          chatDrawer = {
+            msgs,
+            in: dIn && isVisible(dIn) && inputIdxMap.has(dIn) ? inputIdxMap.get(dIn) : null,
+            send: dSend && isVisible(dSend) ? getElemId(dSend) : '',
+            pending: Boolean(drawer.querySelector('[data-oo-actor-chat-pending="true"]')),
+          };
+        }
+        panel = {
+          section: 'actors',
+          onboard_btn: onbBtn && isVisible(onbBtn) ? getElemId(onbBtn) : '',
+          onboard_form: extractFormBox(onbForm),
+          staff,
+          chat: chatDrawer,
+        };
+      } else {
+        const searchIn = lgEl.querySelector('[data-oo-objectview-search="true"]');
+        const dossierEl = lgEl.querySelector('[data-oo-objectview-dossier="true"]');
+        const embEl = lgEl.querySelector('[data-oo-embedded-workbench="true"]');
+        const newBtns = Array.from(lgEl.querySelectorAll('[data-oo-launch-governed-action]'))
+          .filter((b) => isVisible(b) && (!dossierEl || !dossierEl.contains(b)))
+          .slice(0, 8)
+          .map((b) => ({ id: getElemId(b), label: cleanText(b, 64) }));
+        const rows = Array.from(lgEl.querySelectorAll('[data-oo-catalog-item]'))
+          .filter(isVisible)
+          .slice(0, 25)
+          .map((item) => ({
+            id: getElemId(item),
+            summary: cleanText(item, 140),
+          }));
+        let detail = null;
+        if (dossierEl && isVisible(dossierEl)) {
+          const fields = {};
+          for (const rf of Array.from(dossierEl.querySelectorAll('[data-oo-readonly-field]')).filter(isVisible).slice(0, 30)) {
+            const kName = String(rf.getAttribute('data-oo-readonly-field') || '');
+            const children = Array.from(rf.children);
+            const kLbl = children[0] ? cleanText(children[0], 48) : kName;
+            const vTxt = children[1] ? cleanText(children[1], 140) : cleanText(rf, 140);
+            if (kLbl) fields[kLbl] = vTxt;
+          }
+          const mdSections = Array.from(dossierEl.querySelectorAll('[data-oo-master-detail-section]'))
+            .filter(isVisible)
+            .slice(0, 12)
+            .map((sec) => {
+              const addChildBtn = sec.querySelector('[data-oo-add-child-row], [data-oo-enable-add-child-row]');
+              const childRows = Array.from(sec.querySelectorAll('[data-oo-open-child-row]'))
+                .filter(isVisible)
+                .slice(0, 20)
+                .map((btn) => ({
+                  pk: String(btn.getAttribute('data-oo-open-child-row') || ''),
+                  summary: cleanText(btn.closest('tr') || btn.parentElement, 160),
+                  open: getElemId(btn),
+                }));
+              const secHdr = cleanText(sec.firstElementChild || sec, 64) || String(sec.getAttribute('data-oo-master-detail-section') || '');
+              return {
+                label: secHdr,
+                add: addChildBtn && isVisible(addChildBtn) ? getElemId(addChildBtn) : '',
+                rows: childRows,
+              };
+            });
+          const actBox = dossierEl.querySelector('[data-oo-objectview-actions="true"]');
+          const detailActs = actBox
+            ? Array.from(actBox.querySelectorAll('[data-oo-launch-governed-action]'))
+                .filter(isVisible)
+                .slice(0, 12)
+                .map((b) => ({ id: getElemId(b), label: cleanText(b, 64) }))
+            : [];
+          for (const lk of Array.from(dossierEl.querySelectorAll('[data-oo-status-locked="true"]')).filter(isVisible).slice(0, 10)) {
+            detailActs.push({
+              id: '',
+              label: cleanText(lk, 80),
+              locked: '当前状态不可用',
+            });
+          }
+          const backBtn = dossierEl.querySelector('[data-oo-back-to-parent]');
+          detail = {
+            fields,
+            children: mdSections,
+            actions: detailActs,
+            back_parent: backBtn && isVisible(backBtn) ? getElemId(backBtn) : '',
+          };
+        }
+        panel = {
+          section: 'data',
+          search_in: searchIn && isVisible(searchIn) && inputIdxMap.has(searchIn) ? inputIdxMap.get(searchIn) : null,
+          new_btns: newBtns,
+          rows,
+          detail,
+          embedded_form: embEl && isVisible(embEl) ? extractFormBox(embEl) : null,
+        };
+      }
+
+      return {
+        card_kind: 'm0-ledger',
+        card_notice: extractNotice(lgEl),
+        card_view: {
+          kind: 'm0-ledger',
+          ledger: toSelectCtrl(instSel),
+          ledger_text: instSel && isVisible(instSel) ? '' : cleanText(instBadge, 64),
+          actor: toSelectCtrl(actorSel),
+          tabs,
+          objects,
+          panel,
+        },
+      };
+    }
+
+    return {
+      card_kind: 'unknown',
+      card_notice: extractNotice(rootEl),
+      card_view: null,
+    };
+  };
+
+  const structured = extractStructuredCardView(scopeEl);
 
   const visualNotes = [];
   const scrollableDirs = new Set();
@@ -313,6 +1105,9 @@ _SCREEN_INSPECT_JS = """([activeIdx, newCardStartIdx]) => {
     clickables,
     selects,
     inputs,
+    card_kind: structured.card_kind,
+    card_notice: structured.card_notice,
+    card_view: structured.card_view,
   };
 }"""
 
@@ -443,6 +1238,20 @@ class _MCPCardCaptureMiddleware(BaseHTTPMiddleware):
                     parsed = json.loads(content[0]["text"])
                     if isinstance(parsed, dict) and parsed.get("ok") is True:
                         if req_tool_name.endswith("builder_roleplay") and parsed.get("mode") != "open_form":
+                            return Response(
+                                content=full_body,
+                                status_code=resp.status_code,
+                                headers=dict(resp.headers),
+                                media_type=resp.media_type,
+                            )
+                        if req_tool_name.endswith("builder_simtest_run") and (
+                            (parsed.get("status") and parsed.get("status") != "completed")
+                            or (
+                                not parsed.get("verdict")
+                                and not parsed.get("overall_verdict")
+                                and not parsed.get("coverage")
+                            )
+                        ):
                             return Response(
                                 content=full_body,
                                 status_code=resp.status_code,

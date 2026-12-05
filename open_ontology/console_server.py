@@ -399,8 +399,16 @@ def _enrich_action_params_schema(
             for b in (pschema.get("anyOf") or ())
             if isinstance(b, Mapping) and b.get("type") != "null"
         ]
-        if len(branches) == 1 and isinstance(branches[0].get("enum"), list):
-            pschema["enum"] = list(branches[0]["enum"])
+        if len(branches) == 1:
+            br = branches[0]
+            if isinstance(br.get("enum"), list):
+                pschema["enum"] = list(br["enum"])
+            if br.get("format") in ("date", "date-time", "time") and not pschema.get("format"):
+                pschema["format"] = br["format"]
+            if br.get("property_kind") == "actor_ref" and not pschema.get("property_kind"):
+                pschema["property_kind"] = "actor_ref"
+                if br.get("actor_role") and not pschema.get("actor_role"):
+                    pschema["actor_role"] = br["actor_role"]
     if act_def is not None and getattr(act_def, "implementation_kind", None) == "rule":
         param_enums: dict[str, list[Any]] = {}
         for rule in getattr(act_def, "submission_criteria", ()) or ():
@@ -421,19 +429,48 @@ def _format_validation_error_zh(
     exc: ValidationError | RequestValidationError,
     display: Mapping[str, Any] | None = None,
 ) -> str:
-    fields_map = (display or {}).get("fields") or {}
+    fields_map = dict((display or {}).get("fields") or {})
+    overrides_map = (display or {}).get("field_overrides") or {}
     parts: list[str] = []
     for err in exc.errors():
-        loc = [str(x) for x in (err.get("loc") or ()) if str(x) not in ("body", "params")]
-        fname = loc[-1] if loc else ""
-        label = str(fields_map.get(fname) or fname or "输入参数")
+        loc_raw = [x for x in (err.get("loc") or ()) if str(x) not in ("body", "params")]
+        str_parts = [x for x in loc_raw if isinstance(x, str)]
+        fname = str_parts[-1] if str_parts else (str(loc_raw[-1]) if loc_raw else "")
+        parent_name = str_parts[-2] if len(str_parts) >= 2 else ""
+        child_label = str(
+            (overrides_map.get(f"{parent_name}.{fname}") if parent_name else None)
+            or (fields_map.get(f"{parent_name}.{fname}") if parent_name else None)
+            or fields_map.get(fname)
+            or fname
+            or "输入参数"
+        )
+        parent_label = str(fields_map.get(parent_name) or "") if parent_name else ""
+        if parent_label and parent_label != child_label:
+            label = f"{parent_label} · {child_label}"
+        else:
+            label = child_label
         etype = str(err.get("type") or "")
+        ctx = err.get("ctx") or {}
         if "missing" in etype:
             parts.append(f"「{label}」为必填项")
+        elif etype == "greater_than_equal" and "ge" in ctx:
+            parts.append(f"「{label}」不能小于 {ctx['ge']}")
+        elif etype == "greater_than" and "gt" in ctx:
+            parts.append(f"「{label}」必须大于 {ctx['gt']}")
+        elif etype == "less_than_equal" and "le" in ctx:
+            parts.append(f"「{label}」不能大于 {ctx['le']}")
+        elif etype == "less_than" and "lt" in ctx:
+            parts.append(f"「{label}」必须小于 {ctx['lt']}")
+        elif etype == "string_too_short" and "min_length" in ctx:
+            parts.append(f"「{label}」长度不能少于 {ctx['min_length']} 个字符")
+        elif etype == "string_too_long" and "max_length" in ctx:
+            parts.append(f"「{label}」长度不能超过 {ctx['max_length']} 个字符")
         elif any(k in etype for k in ("int", "float", "decimal")):
             parts.append(f"「{label}」须为有效数值")
         elif "bool" in etype:
             parts.append(f"「{label}」须为布尔值")
+        elif "date" in etype or "time" in etype:
+            parts.append(f"「{label}」日期时间格式有误")
         else:
             parts.append(f"「{label}」格式不符合要求")
     uniq = list(dict.fromkeys(parts))
@@ -1126,9 +1163,11 @@ class ConsoleService:
         actor_adapters: ActorAdapterRegistry | None = None,
         quick_orders: Sequence[Mapping[str, Any]] = (),
         auto_start_workers: bool = False,
+        archetype_packs: Mapping[str, tuple[OntologySpec, str]] | None = None,
     ) -> None:
         self.runtime = runtime
         self.org_directory = org_directory
+        self.archetype_packs: dict[str, tuple[OntologySpec, str]] = dict(archetype_packs or {})
         self.demo_actor_switch = bool(demo_actor_switch)
         self.app_title = str(app_title)
         self.app_subtitle = str(app_subtitle)
@@ -2164,17 +2203,19 @@ class ConsoleService:
                 else:
                     ownership = "ontology_owned"
 
-                fields_out.append(
-                    {
-                        "name": fname,
-                        "display_label": flabel,
-                        "type": str(fld.get("type", "Any")),
-                        "required": bool(fld.get("required", False)),
-                        "is_primary_key": fname == str(ot["primary_key"]),
-                        "is_status_field": bool(status_field and fname == status_field),
-                        "ownership": ownership,
-                    }
-                )
+                f_entry = {
+                    "name": fname,
+                    "display_label": flabel,
+                    "type": str(fld.get("type", "Any")),
+                    "required": bool(fld.get("required", False)),
+                    "is_primary_key": fname == str(ot["primary_key"]),
+                    "is_status_field": bool(status_field and fname == status_field),
+                    "ownership": ownership,
+                }
+                if fld.get("value_type"):
+                    f_entry["value_type"] = str(fld["value_type"])
+                    f_entry["multiple"] = bool(fld.get("multiple", False))
+                fields_out.append(f_entry)
 
             ot_status = (
                 "draft_added"
@@ -2183,13 +2224,22 @@ class ConsoleService:
                 if ot_name in draft_modified_types
                 else "base"
             )
+            arch_name = next(
+                (sc for sc in tdef.superclasses if sc in target_spec.abstract_type_defs),
+                None,
+            )
             object_types_out.append(
                 {
                     "name": ot_name,
                     "display_label": str(obj_labels.get(ot_name) or ot_name),
                     "description": clean_doc,
                     "extends": bp_ot_map[ot_name].extends if ot_name in bp_ot_map else None,
+                    "superclasses": list(tdef.superclasses),
+                    "append_only": bool(tdef.append_only),
+                    "archetype": arch_name,
+                    "archetype_label": str(obj_labels.get(arch_name) or arch_name) if arch_name else "",
                     "primary_key": str(ot["primary_key"]),
+                    "title_field": bp_ot_map[ot_name].title_field if ot_name in bp_ot_map else ot.get("title_field"),
                     "status_field": status_field,
                     "initial_statuses": initial_statuses,
                     "transitions": transitions,
@@ -2241,6 +2291,8 @@ class ConsoleService:
                     "cardinality_label": str(card_labels.get(card, card)),
                     "min_cardinality": int(rel_meta.min_cardinality) if rel_meta is not None else 0,
                     "max_cardinality": rel_meta.max_cardinality if rel_meta is not None else None,
+                    "required": bool(rel_meta.required) if rel_meta is not None else False,
+                    "composition": bool(prop.get("composition", False)) or bool(getattr(rel_meta, "composition", False)),
                     "inverse_name": prop.get("inverse_name"),
                     "description": str(prop.get("description") or ""),
                     "draft_status": lnk_status,
@@ -2281,6 +2333,30 @@ class ConsoleService:
             for rb in bp.role_defs
         ]
 
+        value_types_out = [
+            {
+                "name": vt.name,
+                "display_label": vt.display_label,
+                "description": vt.description,
+                "nested_value_types": list(vt.nested_value_types),
+                "fields": [
+                    {
+                        "name": vf.name,
+                        "display_label": str(
+                            field_overrides.get(f"{vt.name}.{vf.name}")
+                            or field_labels.get(vf.name)
+                            or vf.name
+                        ),
+                        "type": vf.field_type,
+                        "required": bool(vf.required),
+                        **({"value_type": vf.value_type, "multiple": bool(vf.multiple)} if vf.value_type else {}),
+                    }
+                    for vf in vt.fields
+                ],
+            }
+            for vt in bp.value_types
+        ]
+
         return {
             "ok": True,
             "spec_name": spec_name,
@@ -2298,6 +2374,7 @@ class ConsoleService:
                 "fsm_object_count": fsm_object_count,
             },
             "roles": roles_out,
+            "value_types": value_types_out,
             "object_types": object_types_out,
             "disjoint_types": [[a, b] for a, b in bp.disjoint_types],
             "links": links_out,

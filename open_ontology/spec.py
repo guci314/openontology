@@ -17,8 +17,10 @@ No SQL and no mutation lives here.
 
 from __future__ import annotations
 
+import collections.abc as _cabc
 import copy
 from dataclasses import dataclass
+import sys as _sys
 import types as _types
 from typing import (
     Annotated,
@@ -47,7 +49,10 @@ from pydantic.fields import FieldInfo
 
 __all__ = [
     "Actor",
+    "ActorRef",
     "AutoID",
+    "ValueObject",
+    "ValueTypeDef",
     "OntologyObject",
     "ObjectType",
     "ObjectTypeDef",
@@ -69,6 +74,7 @@ __all__ = [
     "PermissionDeniedError",
     "ObjectNotFoundError",
     "UnknownObjectTypeError",
+    "UnknownValueTypeError",
     "UnknownObjectPropertyError",
     "UnknownRoleError",
     "ActionNotFoundError",
@@ -79,6 +85,10 @@ __all__ = [
     "ConcurrencyConflictError",
     "GovernanceViolationError",
     "ReindexConflictError",
+    "extract_actor_ref_meta",
+    "extract_object_property_details",
+    "extract_object_property_meta",
+    "extract_value_object_meta",
 ]
 
 
@@ -103,6 +113,10 @@ class ObjectNotFoundError(OpenOntologyError):
 
 class UnknownObjectTypeError(OpenOntologyError):
     """Raised when a class / type name is not registered in the spec."""
+
+
+class UnknownValueTypeError(OpenOntologyError):
+    """Raised when a value type is not registered in the spec."""
 
 
 class UnknownObjectPropertyError(OpenOntologyError):
@@ -219,6 +233,134 @@ def _compute_security_tags(obj: Any, security_tag_fields: Sequence[str]) -> list
         if not added:
             tags.append(f"{field_name}:__unassigned__")
     return sorted(dict.fromkeys(tags))
+
+
+class ValueObject(BaseModel):
+    """Identity-less, immutable Pydantic value carrier owned by an :class:`OntologyObject`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @classmethod
+    def value_type_name(cls) -> str:
+        return cls.__name__
+
+    @classmethod
+    def value_superclasses(cls) -> list[str]:
+        """Return parent ``ValueObject`` subclass names along MRO (excluding ``ValueObject`` itself)."""
+        return [
+            base.__name__
+            for base in cls.__mro__[1:]
+            if isinstance(base, type)
+            and issubclass(base, ValueObject)
+            and base is not ValueObject
+        ]
+
+    def to_properties(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+class ValueTypeDef(BaseModel):
+    """Immutable M2 descriptor for one registered :class:`ValueObject` inside an ``OntologySpec``."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    name: str
+    model_cls: type[ValueObject]
+    superclasses: tuple[str, ...] = ()
+    nested_value_types: tuple[str, ...] = ()
+    description: str = ""
+
+
+_VALUE_FORBIDDEN_ENTITY_ATTRS: tuple[str, ...] = (
+    "__primary_key__",
+    "__transitions__",
+    "__initial_statuses__",
+    "__status_field__",
+    "__deletable_statuses__",
+    "__aggregate_root__",
+    "__append_only__",
+    "__owned__",
+    "__read_only_source__",
+    "__security_tag_fields__",
+    "__masked_fields__",
+    "__indexed_fields__",
+)
+
+
+def _unwrap_annotated_optional(ann: Any) -> Any:
+    while True:
+        origin = get_origin(ann)
+        if origin is Annotated:
+            args = get_args(ann)
+            ann = args[0] if args else ann
+            continue
+        if origin in (Union, _types.UnionType):
+            non_none = [a for a in get_args(ann) if a is not type(None)]
+            if len(non_none) == 1:
+                ann = non_none[0]
+                continue
+        return ann
+
+
+def _iter_embedded_model_classes(annotation: Any) -> list[type[BaseModel]]:
+    """Collect embedded ``BaseModel`` subclasses inside ``annotation`` in declaration order."""
+    out: list[type[BaseModel]] = []
+    seen: set[type[BaseModel]] = set()
+
+    def _visit(ann: Any) -> None:
+        if ann is None or ann is type(None):
+            return
+        if isinstance(ann, type) and issubclass(ann, BaseModel):
+            if ann not in seen:
+                seen.add(ann)
+                out.append(ann)
+            return
+        origin = get_origin(ann)
+        if origin is Annotated:
+            args = get_args(ann)
+            if args:
+                _visit(args[0])
+            return
+        if origin in (Union, _types.UnionType, list, tuple, set, frozenset, _cabc.Sequence, _cabc.Iterable):
+            for arg in get_args(ann):
+                if arg is not Ellipsis:
+                    _visit(arg)
+            return
+        if origin in (dict, _cabc.Mapping):
+            args = get_args(ann)
+            for arg in args:
+                _visit(arg)
+
+    _visit(annotation)
+    return out
+
+
+def extract_value_object_meta(info_or_ann: Any) -> tuple[type[ValueObject], bool] | None:
+    """Return ``(value_cls, multiple)`` if ``info_or_ann`` targets a concrete :class:`ValueObject`."""
+    raw_ann = info_or_ann.annotation if isinstance(info_or_ann, FieldInfo) else info_or_ann
+    if raw_ann is None:
+        return None
+    ann = _unwrap_annotated_optional(raw_ann)
+    multiple = False
+    origin = get_origin(ann)
+    if origin in (list, tuple, set, frozenset, _cabc.Sequence):
+        args = get_args(ann)
+        if not args:
+            return None
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                elem = args[0]
+            elif len(args) == 1:
+                elem = args[0]
+            else:
+                return None
+        else:
+            elem = args[0]
+        multiple = True
+        ann = _unwrap_annotated_optional(elem)
+    if isinstance(ann, type) and issubclass(ann, ValueObject) and ann is not ValueObject:
+        return ann, multiple
+    return None
 
 
 class OntologyObject(BaseModel):
@@ -571,11 +713,86 @@ AutoID = Annotated[
 
 
 @dataclass(frozen=True)
+class _ActorRefMeta:
+    role: str | None = None
+
+
+class ActorRef(str):
+    """Pydantic-native actor identifier field annotation (optionally role-scoped via ``ActorRef['role']``)."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, _source: Any, handler: Any) -> Any:
+        return handler(str)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
+        js = dict(handler(core_schema))
+        js.update({"type": "string", "property_kind": "actor_ref"})
+        return js
+
+    @classmethod
+    def __class_getitem__(cls, role: str) -> Any:
+        clean_role = str(role or "").strip()
+        if clean_role:
+            return Annotated[
+                str,
+                _ActorRefMeta(role=clean_role),
+                WithJsonSchema(
+                    {
+                        "type": "string",
+                        "property_kind": "actor_ref",
+                        "actor_role": clean_role,
+                    }
+                ),
+            ]
+        return Annotated[
+            str,
+            _ActorRefMeta(role=None),
+            WithJsonSchema({"type": "string", "property_kind": "actor_ref"}),
+        ]
+
+
+def _extract_actor_ref_from_annotation(annotation: Any) -> tuple[bool, str | None]:
+    if annotation is None:
+        return False, None
+    if annotation is ActorRef:
+        return True, None
+    found = _walk_annotation_meta(annotation, _ActorRefMeta)
+    if isinstance(found, _ActorRefMeta):
+        return True, found.role
+    origin = get_origin(annotation)
+    if origin in (Union, _types.UnionType):
+        for arg in get_args(annotation):
+            if arg is type(None):
+                continue
+            hit, role = _extract_actor_ref_from_annotation(arg)
+            if hit:
+                return True, role
+    return False, None
+
+
+def extract_actor_ref_meta(info: FieldInfo) -> tuple[bool, str | None]:
+    """Return ``(is_actor_ref, scoped_role)`` from a Pydantic ``FieldInfo``."""
+    for meta in info.metadata:
+        if isinstance(meta, _ActorRefMeta):
+            return True, meta.role
+    hit, role = _extract_actor_ref_from_annotation(info.annotation)
+    if hit:
+        return True, role
+    extra = info.json_schema_extra
+    if isinstance(extra, dict) and extra.get("property_kind") == "actor_ref":
+        raw_role = str(extra.get("actor_role") or "").strip()
+        return True, (raw_role or None)
+    return False, None
+
+
+@dataclass(frozen=True)
 class _ObjectPropertyMeta:
     range: str
     multiple: bool = False
     property_name: str | None = None
     owned: bool | None = None
+    composition: bool = False
 
 
 def _resolve_target_name(target: Any) -> str:
@@ -629,17 +846,29 @@ def extract_auto_id_meta(info: FieldInfo) -> bool:
     return False
 
 
-def extract_object_property_meta(info: FieldInfo) -> tuple[str, bool] | None:
+def extract_object_property_details(info: FieldInfo) -> _ObjectPropertyMeta | None:
+    """Extract full ``_ObjectPropertyMeta`` (including ``composition``) from a FieldInfo."""
     for meta in info.metadata:
         if isinstance(meta, _ObjectPropertyMeta):
-            return meta.range, meta.multiple
+            return meta
     found = _walk_annotation_meta(info.annotation, _ObjectPropertyMeta)
     if isinstance(found, _ObjectPropertyMeta):
-        return found.range, found.multiple
+        return found
     extra = info.json_schema_extra
     if isinstance(extra, dict) and extra.get("property_kind") == "object" and extra.get("range"):
-        return str(extra["range"]), bool(extra.get("multiple", False))
+        return _ObjectPropertyMeta(
+            range=str(extra["range"]),
+            multiple=bool(extra.get("multiple", False)),
+            composition=bool(extra.get("composition", False)),
+        )
     return None
+
+
+def extract_object_property_meta(info: FieldInfo) -> tuple[str, bool] | None:
+    details = extract_object_property_details(info)
+    if details is None:
+        return None
+    return details.range, details.multiple
 
 
 class ObjectProperty(BaseModel):
@@ -649,6 +878,7 @@ class ObjectProperty(BaseModel):
 
         assignee: ObjectProperty[Member] | None = None
         waits_for: ObjectProperty[tuple[Card, ...]] = ()
+        parent_id: ObjectProperty.composed_of(Parent)
 
     As an explicit M2 descriptor (for many-to-many or unattached relations)::
 
@@ -664,8 +894,30 @@ class ObjectProperty(BaseModel):
         "one-to-one", "one-to-many", "many-to-one", "many-to-many"
     ] = "many-to-many"
     owned: bool = False
+    composition: bool = False
     field: str | None = None
     description: str = ""
+
+    @classmethod
+    def composed_of(cls, item: Any) -> Any:
+        """Annotate a single-parent FK whose lifecycle is owned as 1:N composition."""
+        origin = get_origin(item)
+        if origin in (tuple, list, set, frozenset):
+            raise TypeError("ObjectProperty.composed_of(Parent) expects a single parent ObjectType")
+        target_name = _resolve_target_name(item)
+        return Annotated[
+            str,
+            _ObjectPropertyMeta(range=target_name, multiple=False, composition=True),
+            WithJsonSchema(
+                {
+                    "type": "string",
+                    "property_kind": "object",
+                    "range": target_name,
+                    "multiple": False,
+                    "composition": True,
+                }
+            ),
+        ]
 
     @field_validator("domain", "range", mode="before")
     @classmethod
@@ -1333,6 +1585,8 @@ class OntologySpec:
         self.object_types: dict[str, type[OntologyObject]] = {}
         self.abstract_type_defs: dict[str, ObjectTypeDef] = {}
         self.object_type_defs: dict[str, ObjectTypeDef] = {}
+        self.value_types: dict[str, type[ValueObject]] = {}
+        self.value_type_defs: dict[str, ValueTypeDef] = {}
         self.object_properties: dict[str, ObjectProperty] = {}
         self.interfaces: dict[str, InterfaceType] = {}
         self.roles: dict[str, RoleDef] = {}
@@ -1363,6 +1617,8 @@ class OntologySpec:
         _merge_spec_registry(self.object_types, parent.object_types, kind="object type", identity=True)
         _merge_spec_registry(self.abstract_type_defs, parent.abstract_type_defs, kind="abstract type def")
         _merge_spec_registry(self.object_type_defs, parent.object_type_defs, kind="object type def")
+        _merge_spec_registry(self.value_types, parent.value_types, kind="value type", identity=True)
+        _merge_spec_registry(self.value_type_defs, parent.value_type_defs, kind="value type def")
         _merge_spec_registry(self.object_properties, parent.object_properties, kind="object property")
         _merge_spec_registry(self.interfaces, parent.interfaces, kind="interface")
         _merge_spec_registry(self.roles, parent.roles, kind="role")
@@ -1394,13 +1650,31 @@ class OntologySpec:
 
     def _rebuild_model(self, model_cls: type[BaseModel]) -> None:
         if not getattr(model_cls, "__pydantic_complete__", True):
+            frame_ns: dict[str, Any] = {}
+            try:
+                f = _sys._getframe(1)
+                for _ in range(8):
+                    if f is None:
+                        break
+                    for k, v in f.f_locals.items():
+                        if isinstance(v, type) and issubclass(v, BaseModel):
+                            frame_ns.setdefault(k, v)
+                    for k, v in f.f_globals.items():
+                        if not k.startswith("__"):
+                            frame_ns.setdefault(k, v)
+                    f = f.f_back
+            except Exception:
+                frame_ns = {}
             ns: dict[str, Any] = {
+                **frame_ns,
                 "ObjectProperty": ObjectProperty,
                 "AutoID": AutoID,
+                "ActorRef": ActorRef,
                 **self.abstract_types,
                 **self.object_types,
+                **self.value_types,
             }
-            if issubclass(model_cls, OntologyObject):
+            if issubclass(model_cls, (OntologyObject, ValueObject)):
                 ns[model_cls.__name__] = model_cls
             model_cls.model_rebuild(force=True, _types_namespace=ns)
 
@@ -1431,8 +1705,14 @@ class OntologySpec:
         extensions: Mapping[str, Any] | Any = _UNSET,
     ) -> Any:
         def _register(target_cls: type[OntologyObject]) -> type[OntologyObject]:
+            if isinstance(target_cls, type) and issubclass(target_cls, ValueObject):
+                raise TypeError("object_type() expects an OntologyObject subclass, not a ValueObject")
             if not (isinstance(target_cls, type) and issubclass(target_cls, OntologyObject)):
                 raise TypeError("object_type() expects an OntologyObject subclass")
+            if target_cls.__name__ in self.value_types:
+                raise ValueError(
+                    f"conflicting object type {target_cls.__name__!r}: already registered as a ValueObject"
+                )
             self._rebuild_model(target_cls)
             type_def = _build_object_type_def(
                 target_cls,
@@ -1481,6 +1761,7 @@ class OntologySpec:
                         "(masked_fields ⊥ indexed_fields side-channel gate)",
                         code="MASKED_FIELD_INDEX_FORBIDDEN",
                     )
+            self._validate_and_register_object_value_fields(type_def)
             if type_def.abstract:
                 self.abstract_type_defs[target_cls.__name__] = type_def
                 self.abstract_types[target_cls.__name__] = target_cls
@@ -1502,10 +1783,10 @@ class OntologySpec:
     ) -> dict[str, ObjectProperty]:
         extracted: dict[str, ObjectProperty] = {}
         for field_name, info in cls.model_fields.items():
-            meta = extract_object_property_meta(info)
-            if meta is None:
+            details = extract_object_property_details(info)
+            if details is None:
                 continue
-            range_name, multiple = meta
+            range_name, multiple = details.range, details.multiple
             if owned_spec is True:
                 is_owned = True
             elif isinstance(owned_spec, dict):
@@ -1519,6 +1800,7 @@ class OntologySpec:
                 range=range_name,
                 cardinality="many-to-many" if multiple else "many-to-one",
                 owned=is_owned,
+                composition=bool(details.composition),
                 field=field_name,
                 description=info.description or "",
             )
@@ -1571,6 +1853,174 @@ class OntologySpec:
     def add_object_type(self, cls: type[OntologyObject]) -> type[OntologyObject]:
         return self.object_type(cls)
 
+    # -- value objects -----------------------------------------------------
+    def _validate_and_register_object_value_fields(self, type_def: ObjectTypeDef) -> None:
+        cls = type_def.model_cls
+        for fname, info in cls.model_fields.items():
+            vt_meta = extract_value_object_meta(info)
+            embedded_vts = [
+                mcls
+                for mcls in _iter_embedded_model_classes(info.annotation)
+                if issubclass(mcls, ValueObject) and mcls is not ValueObject
+            ]
+            if vt_meta is None and not embedded_vts:
+                continue
+            if fname == type_def.primary_key:
+                raise InvariantError(
+                    f"object type {type_def.name}.{fname!r} is a ValueObject field and cannot be primary_key",
+                    code="VALUE_OBJECT_CANNOT_BE_PRIMARY_KEY",
+                )
+            if type_def.status_field and fname == type_def.status_field:
+                raise InvariantError(
+                    f"object type {type_def.name}.{fname!r} is a ValueObject field and cannot be status_field",
+                    code="VALUE_OBJECT_CANNOT_BE_STATUS_FIELD",
+                )
+            if fname in type_def.indexed_fields:
+                raise InvariantError(
+                    f"object type {type_def.name}.{fname!r} is a ValueObject field and cannot be indexed",
+                    code="VALUE_OBJECT_CANNOT_BE_INDEXED",
+                )
+            if fname in type_def.security_tag_fields:
+                raise InvariantError(
+                    f"object type {type_def.name}.{fname!r} is a ValueObject field and cannot be a security tag field",
+                    code="VALUE_OBJECT_CANNOT_BE_SECURITY_TAG",
+                )
+            seen_vts: list[type[ValueObject]] = []
+            if vt_meta is not None:
+                seen_vts.append(vt_meta[0])
+            for vcls in embedded_vts:
+                if vcls not in seen_vts:
+                    seen_vts.append(vcls)
+            for vcls in seen_vts:
+                self._register_value_type(vcls)
+
+    def _register_value_type(
+        self,
+        target_cls: type[ValueObject],
+        *,
+        description: str | None = None,
+        visiting: set[str] | None = None,
+    ) -> type[ValueObject]:
+        if isinstance(target_cls, type) and issubclass(target_cls, OntologyObject):
+            raise TypeError("value_type() expects a ValueObject subclass, not an OntologyObject")
+        if not (isinstance(target_cls, type) and issubclass(target_cls, ValueObject) and target_cls is not ValueObject):
+            raise TypeError("value_type() expects a concrete ValueObject subclass")
+        vt_name = target_cls.__name__
+        active_visiting = set(visiting or ())
+        if vt_name in active_visiting:
+            raise InvariantError(
+                f"value type {vt_name!r} contains a cyclic ValueObject reference",
+                code="VALUE_OBJECT_CYCLE_FORBIDDEN",
+            )
+        if target_cls.model_config.get("frozen") is not True:
+            raise InvariantError(
+                f"value type {vt_name!r} must keep frozen=True immutability",
+                code="VALUE_OBJECT_MUST_BE_FROZEN",
+            )
+        if target_cls.model_config.get("extra") != "forbid":
+            raise InvariantError(
+                f"value type {vt_name!r} must keep extra='forbid'",
+                code="VALUE_OBJECT_MUST_FORBID_EXTRA",
+            )
+        for base in target_cls.__mro__:
+            if base is ValueObject or not (isinstance(base, type) and issubclass(base, ValueObject)):
+                continue
+            for forbidden_attr in _VALUE_FORBIDDEN_ENTITY_ATTRS:
+                if forbidden_attr in base.__dict__:
+                    raise InvariantError(
+                        f"value type {vt_name!r} cannot declare entity metadata {forbidden_attr!r}",
+                        code="VALUE_OBJECT_FORBIDS_IDENTITY",
+                    )
+        if vt_name in self.object_types or vt_name in self.abstract_types:
+            raise ValueError(
+                f"conflicting value type {vt_name!r}: already registered as an OntologyObject"
+            )
+        if vt_name in self.value_types:
+            existing = self.value_types[vt_name]
+            if existing is not target_cls:
+                raise ValueError(f"conflicting value type {vt_name!r} in OntologySpec")
+            return existing
+
+        self._rebuild_model(target_cls)
+        active_visiting.add(vt_name)
+        nested_names: list[str] = []
+        for fname, info in target_cls.model_fields.items():
+            if extract_object_property_details(info) is not None:
+                raise InvariantError(
+                    f"value type {vt_name}.{fname!r} cannot declare ObjectProperty relations",
+                    code="VALUE_OBJECT_FORBIDS_OBJECT_PROPERTY",
+                )
+            if extract_auto_id_meta(info):
+                raise InvariantError(
+                    f"value type {vt_name}.{fname!r} cannot declare AutoID",
+                    code="VALUE_OBJECT_FORBIDS_AUTO_ID",
+                )
+            for mcls in _iter_embedded_model_classes(info.annotation):
+                if issubclass(mcls, OntologyObject):
+                    raise InvariantError(
+                        f"value type {vt_name}.{fname!r} cannot embed OntologyObject {mcls.__name__!r}",
+                        code="VALUE_OBJECT_FORBIDS_OBJECT_EMBED",
+                    )
+                if mcls is ValueObject:
+                    raise TypeError(
+                        f"value type {vt_name}.{fname!r} must reference a concrete ValueObject subclass"
+                    )
+                if issubclass(mcls, ValueObject):
+                    if mcls.__name__ in active_visiting:
+                        raise InvariantError(
+                            f"value type {vt_name}.{fname!r} creates a cyclic ValueObject reference to {mcls.__name__!r}",
+                            code="VALUE_OBJECT_CYCLE_FORBIDDEN",
+                        )
+                    self._register_value_type(mcls, visiting=active_visiting)
+                    if mcls.__name__ not in nested_names:
+                        nested_names.append(mcls.__name__)
+
+        eff_desc = str(
+            description if description is not None else (getattr(target_cls, "__doc__", "") or "")
+        ).strip()
+        vdef = ValueTypeDef(
+            name=vt_name,
+            model_cls=target_cls,
+            superclasses=tuple(target_cls.value_superclasses()),
+            nested_value_types=tuple(nested_names),
+            description=eff_desc,
+        )
+        self.value_type_defs[vt_name] = vdef
+        self.value_types[vt_name] = target_cls
+        return target_cls
+
+    def value_type(
+        self,
+        cls: type[ValueObject] | None = None,
+        *,
+        description: str | None = None,
+    ) -> Any:
+        def _register(target_cls: type[ValueObject]) -> type[ValueObject]:
+            return self._register_value_type(target_cls, description=description)
+
+        if cls is None:
+            return _register
+        return _register(cls)
+
+    def add_value_type(self, cls: type[ValueObject]) -> type[ValueObject]:
+        return self._register_value_type(cls)
+
+    def get_value_type(self, cls_or_name: type[ValueObject] | str) -> type[ValueObject]:
+        if isinstance(cls_or_name, str):
+            if cls_or_name not in self.value_types:
+                raise UnknownValueTypeError(f"unknown value type: {cls_or_name!r}")
+            return self.value_types[cls_or_name]
+        if not (isinstance(cls_or_name, type) and issubclass(cls_or_name, ValueObject)):
+            raise UnknownValueTypeError(f"not a ValueObject subclass: {cls_or_name!r}")
+        name = cls_or_name.__name__
+        if name not in self.value_types:
+            raise UnknownValueTypeError(f"value type not registered: {name!r}")
+        return self.value_types[name]
+
+    def get_value_type_def(self, cls_or_name: type[ValueObject] | str) -> ValueTypeDef:
+        cls = self.get_value_type(cls_or_name)
+        return self.value_type_defs[cls.__name__]
+
     def register_object_type_def(self, type_def: ObjectTypeDef) -> ObjectTypeDef:
         if type_def.read_only_source and type_def.is_fully_owned:
             raise ValueError(
@@ -1584,6 +2034,7 @@ class OntologySpec:
                 "(masked_fields ⊥ indexed_fields side-channel gate)",
                 code="MASKED_FIELD_INDEX_FORBIDDEN",
             )
+        self._validate_and_register_object_value_fields(type_def)
         if type_def.abstract:
             self.abstract_type_defs[type_def.name] = type_def
             self.abstract_types[type_def.name] = type_def.model_cls

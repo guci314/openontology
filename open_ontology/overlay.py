@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from .spec import ActionDef, InvariantError, ObjectProperty, ObjectType, ObjectTypeDef, OntologySpec, extract_object_property_meta
+from .spec import ActionDef, InvariantError, ObjectProperty, ObjectType, ObjectTypeDef, OntologySpec, ValueObject, extract_object_property_details
 
 __all__ = ["OverlayBuilder"]
 
@@ -81,6 +81,9 @@ class OverlayBuilder:
     def get_object_type(self, name: str) -> type[ObjectType]:
         return self._spec.get_object_type(name)
 
+    def get_any_object_type(self, name: str) -> type[ObjectType]:
+        return self._spec.get_any_type_def(name).model_cls
+
     def add_role(self, name: str, description: str = "", *, kind: Literal["internal", "external"] = "internal", accepts_external: bool = False, allowed_target_roles: Sequence[str] = (), allowed_delegate_roles: Sequence[str] = ()) -> "OverlayBuilder":
         clean = str(name).strip()
         if not clean or clean in self._spec.roles:
@@ -127,6 +130,12 @@ class OverlayBuilder:
         self._spec.object_type(cls)
         return cls
 
+    def add_value_type(self, cls: type[ValueObject]) -> type[ValueObject]:
+        vt_name = cls.__name__
+        if vt_name in self._spec.value_types or vt_name in self._spec.object_types or vt_name in self._spec.abstract_types:
+            raise InvariantError(f"value type {vt_name!r} already exists in spec", code="OVERLAY_TYPE_COLLISION")
+        return self._spec.value_type(cls)
+
     def add_disjoint_types(self, type_a: type[ObjectType] | str, type_b: type[ObjectType] | str) -> "OverlayBuilder":
         a, b = self._ot_name(type_a), self._ot_name(type_b)
         cls_a, cls_b = self._spec.get_object_type(a), self._spec.get_object_type(b)
@@ -171,7 +180,10 @@ class OverlayBuilder:
             owned_map = cur_def.owned_field_defaults()
             for fn in owned_fields:
                 raw_def = extra_fields[fn][1] if fn in extra_fields else cur_cls.model_fields[fn].default
-                owned_map[fn] = None if raw_def is ... else raw_def
+                if hasattr(raw_def, "is_required") and hasattr(raw_def, "default"):
+                    owned_map[fn] = None if (raw_def.is_required() or raw_def.default_factory is not None or raw_def.default.__class__.__name__ == "PydanticUndefinedType") else raw_def.default
+                else:
+                    owned_map[fn] = None if raw_def is ... else raw_def
             next_owned = owned_map if owned_map else False
         merged_masked = dict(cur_def.masked_fields)
         if masked_fields:
@@ -189,16 +201,16 @@ class OverlayBuilder:
         self._spec.register_object_type_def(final_def)
         owned_set = set(owned_fields)
         for fname in extra_fields:
-            meta = extract_object_property_meta(extended.model_fields[fname])
-            if meta is not None:
-                target_range, multiple = meta
+            details = extract_object_property_details(extended.model_fields[fname])
+            if details is not None:
                 self._spec.add_object_property(
                     ObjectProperty(
                         name=f"{ot_name}.{fname}",
                         domain=ot_name,
-                        range=target_range,
-                        cardinality="many-to-many" if multiple else "many-to-one",
+                        range=details.range,
+                        cardinality="many-to-many" if details.multiple else "many-to-one",
                         owned=fname in owned_set or final_def.is_fully_owned,
+                        composition=bool(details.composition),
                         field=fname,
                     )
                 )

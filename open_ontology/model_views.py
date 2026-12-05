@@ -25,6 +25,7 @@ from .spec import (
     Actor,
     OntologySpec,
     ScopedViewSpec,
+    extract_actor_ref_meta,
     extract_auto_id_meta,
     extract_object_property_meta,
 )
@@ -49,6 +50,12 @@ def _enrich_params_schema(params_cls: type[Any]) -> dict[str, Any]:
                     pschema["property_kind"] = "object"
                     pschema["range"] = obj_meta[0]
                     pschema["multiple"] = obj_meta[1]
+                else:
+                    is_actor_ref, actor_role = extract_actor_ref_meta(info)
+                    if is_actor_ref:
+                        pschema["property_kind"] = "actor_ref"
+                        if actor_role:
+                            pschema["actor_role"] = actor_role
             # Also hoist from anyOf branches if present
             for branch in pschema.get("anyOf", ()) or ():
                 if not isinstance(branch, dict):
@@ -59,6 +66,12 @@ def _enrich_params_schema(params_cls: type[Any]) -> dict[str, Any]:
                     pschema["property_kind"] = "object"
                     pschema["range"] = branch["range"]
                     pschema["multiple"] = bool(branch.get("multiple", False))
+                elif branch.get("property_kind") == "actor_ref":
+                    pschema["property_kind"] = "actor_ref"
+                    if branch.get("actor_role") and not pschema.get("actor_role"):
+                        pschema["actor_role"] = branch["actor_role"]
+                elif branch.get("format") in ("date", "date-time", "time") and not pschema.get("format"):
+                    pschema["format"] = branch["format"]
     return schema
 
 

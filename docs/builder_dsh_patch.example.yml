@@ -14,7 +14,8 @@
         serverName: openontology-builder
         transport: streamable-http
         url: http://127.0.0.1:8765/mcp/builder
-        toolCallTimeoutMs: 240000
+        # 1 hour upper bound for long-running subagent / isolated full-coverage simulation runs
+        toolCallTimeoutMs: 3600000
 
 # 2. 将仓库 skills/ 目录加入本地 Skill 发现根目录
 - id: skill-filesystem

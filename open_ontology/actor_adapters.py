@@ -24,6 +24,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .aspects import collect_masked_secret_patterns, scrub_masked_secrets_in_text
 from .counter_protocol import (
     CounterNegotiationProtocol,
     NegotiationSession,
@@ -136,6 +137,7 @@ class CounterTurnRequest(BaseModel):
     referenced_records: Sequence[tuple[str, str, int]] | None = None
     display: Mapping[str, Any] | None = None
     agent_mode: str = "auto"
+    interaction_mode: Literal["auto", "chat", "form"] = "auto"
     instance_id: str = "main"
     model_dir: Path | None = None
 
@@ -272,7 +274,8 @@ def redact_text_for_caller(
     cleaned = str(text or "")
     if not cleaned or caller_actor is None or caller_actor.role in ("system", "admin"):
         return cleaned
-    secret_tokens: set[str] = set()
+    secret_literals: set[str] = set()
+    secret_patterns: list[re.Pattern[str]] = []
     try:
         sys_obs = Actor(
             actor_id="caller-redact-obs",
@@ -293,18 +296,17 @@ def redact_text_for_caller(
             for row in runtime.query_objects(cls, sys_obs):
                 for fname in hidden_fields:
                     val = getattr(row, fname, None)
-                    if val is None or isinstance(val, bool):
-                        continue
-                    sval = str(val).strip()
-                    if len(sval) < 3 or sval in ("0", "0.0", "-1", "***", "***MASKED***", "True", "False"):
-                        continue
-                    secret_tokens.add(sval)
+                    lits, pats = collect_masked_secret_patterns(val)
+                    secret_literals.update(lits)
+                    secret_patterns.extend(pats)
     except Exception:
         return cleaned
-    for tok in sorted(secret_tokens, key=len, reverse=True):
-        if tok and tok in cleaned:
-            cleaned = cleaned.replace(tok, "（仅授权可见）")
-    return cleaned
+    return scrub_masked_secrets_in_text(
+        cleaned,
+        secret_literals,
+        secret_patterns,
+        replacement="（仅授权可见）",
+    )
 
 
 def describe_role_workbench(
@@ -351,7 +353,14 @@ def describe_role_workbench(
                 RoleCapability(
                     capability_id="list_requestable_actions",
                     label_zh="查看可申办外部业务",
-                    description="列出外部访客通过本窗口可申请办理的业务及必填参数。",
+                    description="列出外部访客通过本对外接待岗可申请办理的业务及必填参数。",
+                    category="counter",
+                    mutating=False,
+                ),
+                RoleCapability(
+                    capability_id="update_form_draft",
+                    label_zh="聊天回填表单草稿",
+                    description="将对话中确认的选项与参数实时同步到左侧申请表单草稿（不直接落库）。",
                     category="counter",
                     mutating=False,
                 ),
@@ -1041,6 +1050,7 @@ class ActorAdapterRegistry:
         referenced_records: Sequence[tuple[str, str, int]] | None = None,
         display: Mapping[str, Any] | None = None,
         agent_mode: str = "auto",
+        interaction_mode: Literal["auto", "chat", "form"] = "auto",
         model_title: str = "",
     ) -> CounterTurnResult:
         sess_existing = protocol.get_session(session_id)
@@ -1075,6 +1085,7 @@ class ActorAdapterRegistry:
                 referenced_records=referenced_records,
                 display=display,
                 agent_mode=agent_mode,
+                interaction_mode=interaction_mode,
                 instance_id=instance_id,
                 model_dir=mdir,
             )
@@ -1084,6 +1095,28 @@ class ActorAdapterRegistry:
             return res
 
         # Deterministic pure-ontology fallback when no external ActorAdapter is registered
+        if interaction_mode == "chat" and str(utterance or "").strip():
+            turn = run_with_runtime(
+                lambda rt: protocol.consult_turn(
+                    rt,
+                    session_id,
+                    external_actor,
+                    utterance,
+                    peer_data=peer_data,
+                    target_action=target_action,
+                    proposed_params=proposed_params,
+                    referenced_records=referenced_records,
+                    display=display,
+                )
+            )
+            return CounterTurnResult(
+                turn=turn,
+                session=protocol.get_session(session_id),
+                mode_used="deterministic_consult",
+                model_used="",
+                tool_calls_count=0,
+            )
+
         def _det(rt: OntologyRuntime) -> NegotiationTurn:
             return protocol.exchange_turn(
                 rt,

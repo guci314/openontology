@@ -11,17 +11,18 @@ from __future__ import annotations
 import hashlib
 import json
 import types
-from typing import Any, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import PydanticUndefined
 
-from .spec import ObjectType, OntologySpec, extract_object_property_meta
+from .spec import ActorRef, ObjectType, OntologySpec, _ActorRefMeta, extract_object_property_details, extract_value_object_meta
 
 __all__ = [
     "FieldSpec",
     "RelationSpec",
     "RoleBlueprint",
+    "ValueTypeBlueprint",
     "ObjectTypeBlueprint",
     "ActionBlueprint",
     "FunctionBlueprint",
@@ -42,6 +43,8 @@ class FieldSpec(BaseModel):
     primary_key: bool = False
     non_negative: bool = False
     owned: bool = False
+    value_type: str | None = None
+    multiple: bool = False
     description: str = ""
 
 
@@ -56,7 +59,18 @@ class RelationSpec(BaseModel):
     inverse_name: str | None = None
     required: bool = False
     owned: bool = False
+    composition: bool = False
     description: str = ""
+
+
+class ValueTypeBlueprint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    fields: list[FieldSpec] = Field(default_factory=list)
+    nested_value_types: list[str] = Field(default_factory=list)
+    description: str = ""
+    display_label: str = ""
 
 
 class ObjectTypeBlueprint(BaseModel):
@@ -64,6 +78,7 @@ class ObjectTypeBlueprint(BaseModel):
 
     name: str
     extends: str | None = None
+    superclasses: list[str] = Field(default_factory=list)
     primary_key: str = "id"
     title_field: str | None = None
     aggregate_root: bool = False
@@ -140,6 +155,7 @@ class DeclarativeBlueprint(BaseModel):
     imports: list[str] = Field(default_factory=list)
     roles: list[str] = Field(default_factory=list)
     role_defs: list[RoleBlueprint] = Field(default_factory=list)
+    value_types: list[ValueTypeBlueprint] = Field(default_factory=list)
     object_types: list[ObjectTypeBlueprint] = Field(default_factory=list)
     disjoint_types: list[tuple[str, str]] = Field(default_factory=list)
     actions: list[ActionBlueprint] = Field(default_factory=list)
@@ -151,7 +167,16 @@ class DeclarativeBlueprint(BaseModel):
 def _annotation_type_name(ann: Any) -> str:
     if ann is None or ann is type(None):
         return "None"
+    if ann is ActorRef:
+        return "ActorRef"
     origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        for meta in args[1:]:
+            if isinstance(meta, _ActorRefMeta):
+                return f"ActorRef[{meta.role!r}]" if meta.role else "ActorRef"
+        if args:
+            return _annotation_type_name(args[0])
     if origin in (Union, types.UnionType):
         non_none = [a for a in get_args(ann) if a is not type(None)]
         if len(non_none) == 1:
@@ -169,6 +194,8 @@ def _annotation_type_name(ann: Any) -> str:
 def _json_safe_default(value: Any) -> Any:
     if value is PydanticUndefined or value is ...:
         return None
+    if isinstance(value, BaseModel):
+        return _json_safe_default(value.model_dump(mode="json"))
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     if isinstance(value, (list, tuple)):
@@ -178,21 +205,33 @@ def _json_safe_default(value: Any) -> Any:
     return str(value)
 
 
+def _build_field_spec(
+    fname: str,
+    info: Any,
+    *,
+    primary_key: bool = False,
+    non_negative: bool = False,
+    owned: bool = False,
+) -> FieldSpec:
+    vt_meta = extract_value_object_meta(info)
+    return FieldSpec(
+        name=fname,
+        field_type=_annotation_type_name(info.annotation),
+        required=bool(info.is_required()),
+        default=_json_safe_default(info.default),
+        primary_key=primary_key,
+        non_negative=non_negative,
+        owned=owned,
+        value_type=vt_meta[0].__name__ if vt_meta is not None else None,
+        multiple=bool(vt_meta[1]) if vt_meta is not None else False,
+        description=str(info.description or ""),
+    )
+
+
 def _extract_model_params(params_cls: type[BaseModel] | None) -> list[FieldSpec]:
     if params_cls is None:
         return []
-    out: list[FieldSpec] = []
-    for fname, info in params_cls.model_fields.items():
-        out.append(
-            FieldSpec(
-                name=fname,
-                field_type=_annotation_type_name(info.annotation),
-                required=bool(info.is_required()),
-                default=_json_safe_default(info.default),
-                description=str(info.description or ""),
-            )
-        )
-    return out
+    return [_build_field_spec(fname, info) for fname, info in params_cls.model_fields.items()]
 
 
 def _resolve_extends(tdef: Any, ot_map: dict[str, type[ObjectType]]) -> str | None:
@@ -235,12 +274,12 @@ def export_spec_blueprint(
         fields: list[FieldSpec] = []
         relations: list[RelationSpec] = []
         for fname, info in cls.model_fields.items():
-            meta = extract_object_property_meta(info)
+            details = extract_object_property_details(info)
             is_owned = fully_owned or (fname in owned_defaults)
-            if meta is not None or fname in prop_map:
+            if details is not None or fname in prop_map:
                 decl = prop_map.get(fname) or spec.object_properties.get(f"{ot_name}.{fname}")
-                target = decl.range if decl is not None else meta[0]  # type: ignore[index]
-                card = decl.cardinality if decl is not None else ("many-to-many" if meta and meta[1] else "many-to-one")
+                target = decl.range if decl is not None else details.range  # type: ignore[union-attr]
+                card = decl.cardinality if decl is not None else ("many-to-many" if details and details.multiple else "many-to-one")
                 relations.append(
                     RelationSpec(
                         field=fname,
@@ -251,19 +290,17 @@ def export_spec_blueprint(
                         inverse_name=getattr(decl, "inverse_name", None) if decl is not None else None,
                         required=bool(info.is_required()),
                         owned=bool(decl.owned) if decl is not None else is_owned,
+                        composition=bool(decl.composition) if decl is not None else bool(details.composition if details is not None else False),
                         description=str((decl.description if decl is not None else None) or info.description or ""),
                     )
                 )
             fields.append(
-                FieldSpec(
-                    name=fname,
-                    field_type=_annotation_type_name(info.annotation),
-                    required=bool(info.is_required()),
-                    default=_json_safe_default(info.default),
+                _build_field_spec(
+                    fname,
+                    info,
                     primary_key=(fname == pk_name),
                     non_negative=(fname in non_neg),
                     owned=is_owned,
-                    description=str(info.description or ""),
                 )
             )
 
@@ -275,6 +312,7 @@ def export_spec_blueprint(
             ObjectTypeBlueprint(
                 name=ot_name,
                 extends=_resolve_extends(tdef, ot_map),
+                superclasses=list(tdef.superclasses),
                 primary_key=pk_name,
                 title_field=tdef.title_field,
                 aggregate_root=tdef.aggregate_root,
@@ -358,6 +396,22 @@ def export_spec_blueprint(
         for rname, rdef in sorted(spec.roles.items(), key=lambda kv: kv[0])
     ]
 
+    vt_labels = display.get("value_types", {})
+    value_types: list[ValueTypeBlueprint] = []
+    for vt_name in sorted(spec.value_type_defs):
+        vtdef = spec.value_type_defs[vt_name]
+        vcls = vtdef.model_cls
+        vfields = [_build_field_spec(fname, info) for fname, info in vcls.model_fields.items()]
+        value_types.append(
+            ValueTypeBlueprint(
+                name=vt_name,
+                fields=vfields,
+                nested_value_types=list(vtdef.nested_value_types),
+                description=vtdef.description,
+                display_label=str(vt_labels.get(vt_name) or obj_labels.get(vt_name) or vt_name),
+            )
+        )
+
     return DeclarativeBlueprint(
         model_id=str(model_id),
         version=str(version),
@@ -366,6 +420,7 @@ def export_spec_blueprint(
         imports=[str(x) for x in imports],
         roles=sorted(spec.roles.keys()),
         role_defs=role_defs,
+        value_types=value_types,
         object_types=object_types,
         disjoint_types=disjoint,
         actions=actions,

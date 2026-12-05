@@ -1,8 +1,38 @@
-# Bundle patch for dsh-openontology-builder.
-# Disabled by default in global web profile; enabled on demand by `oo-builder`
-# via `docs/builder_dsh_patch.example.yml`.
+# Self-contained bundle patch for dsh-openontology-builder.
+# Installs both the UI + Host Engine Supervisor and the bundled MCP client.
+# If an explicit manual `mcp-openontology-builder` entry is present and enabled
+# (e.g. via `docs/builder_dsh_patch.example.yml`), `mcp-openontology-builder-bundled`
+# automatically disables itself to preserve backward compatibility cleanly.
 
 - insert:
     - id: ui-openontology-builder
       name: dsh-openontology-builder
-      disabled: true
+      disabled: false
+      config:
+        mode: managed
+        host: 127.0.0.1
+        port: 8765
+        ontologiesDir: ''
+        pythonCommand: ''
+        seedTemplates: true
+
+    - id: mcp-openontology-builder-bundled
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: !!js >-
+        ((entries) => {
+          const uiEntry = entries.find((e) => e.options?.id === 'ui-openontology-builder');
+          const manualMcp = entries.find((e) => e.options?.id === 'mcp-openontology-builder');
+          const uiDisabled = Boolean(uiEntry && uiEntry.options?.disabled);
+          const manualActive = Boolean(manualMcp && !manualMcp.options?.disabled);
+          return uiDisabled || manualActive;
+        })([...loader.entries()])
+      config:
+        serverName: openontology-builder
+        transport: streamable-http
+        url: http://127.0.0.1:8765/mcp/builder
+        toolCallTimeoutMs: 3600000
+        reconnect:
+          enabled: true
+          initialDelayMs: 500
+          maxDelayMs: 5000
+          maxAttempts: 60

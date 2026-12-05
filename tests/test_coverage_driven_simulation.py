@@ -1711,3 +1711,1716 @@ def test_deepseek_flash_non_thinking_action_catalog_round_robin_digest_and_consu
     finally:
         svc.close()
         svc.runtime.close()
+
+
+def test_stateful_depletion_horizon_does_not_hit_on_idle_zero_commit_runs(tmp_path: Path) -> None:
+    """WO-2 ratchet: idle-spin depletion scenarios with 0 real domain commits must score 0% horizon coverage."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.autonomy import AutonomyPolicy
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import (
+        _CoverageTracker,
+        _extract_coverage_denominator,
+        _partition_roles,
+    )
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        resp = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "idle_horizon_honesty", "title_zh": "耗尽覆盖率诚实性", "starter": "blank_with_workcard"},
+                },
+            },
+        )
+        assert resp.status_code == 200
+        r_batch = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "desk", "label_zh": "接待专员", "kind": "internal", "accepts_external": True},
+                            {"op": "add_role", "name": "buyer", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["desk"]},
+                            {
+                                "op": "add_object_type",
+                                "name": "StockItem",
+                                "label_zh": "库存品",
+                                "primary_key": "item_id",
+                                "fields": [
+                                    {"name": "name", "label_zh": "品名", "field_type": "str", "required": True},
+                                    {"name": "qty_on_hand", "label_zh": "可用库存", "field_type": "int", "default": 10, "non_negative": True},
+                                ],
+                            },
+                            {
+                                "op": "add_update_action",
+                                "object_type": "StockItem",
+                                "action_name": "consume_stock",
+                                "label_zh": "领用扣库",
+                                "allowed_roles": ["desk"],
+                                "allow_external_origin": True,
+                                "allowed_external_roles": ["buyer"],
+                                "write_fields": ["qty_on_hand"],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        assert not r_batch.json()["result"].get("isError"), r_batch.json()
+        disp = svc._merged_display()
+        topo = _partition_roles(svc.runtime.spec, AutonomyPolicy(), disp)
+        pts, _ = _extract_coverage_denominator(svc, topo, probe_rt=svc.runtime, display=disp)
+        tracker = _CoverageTracker(pts)
+        # Idle spin: 3 turns executed, WorkCard receipt/inbox op only, zero real domain commits
+        tracker.observe_runs_and_logs(
+            svc.runtime,
+            new_runs=[{"action_type": "submit_work_card", "object_diff": {"object_changes": []}}],
+            new_ledger_entries=[],
+            work_log=[{"kind": "external_send", "outcome": "DELIVERED"}],
+            external_receipts=[{"item_id": "WC-1", "sender_role_label": "接待专员"}],
+            hard_oracle_passed=True,
+            scenario_category="stateful_depletion_chain",
+            turns_executed=3,
+        )
+        rep_idle = tracker.to_dict()
+        dim_idle = {d["dimension_id"]: d for d in rep_idle["dimensions"]}["stateful_depletion_horizon"]
+        assert dim_idle["covered_count"] == 0, dim_idle
+        assert dim_idle["coverage_pct"] == 0, dim_idle
+
+        # Now feed >=2 genuine domain runs with numeric depletion on qty_on_hand
+        real_runs = [
+            {
+                "action_type": "consume_stock",
+                "object_diff": {
+                    "object_changes": [
+                        {
+                            "kind": "update",
+                            "object_type": "StockItem",
+                            "object_id": "ITM-1",
+                            "before": {"qty_on_hand": 10},
+                            "after": {"qty_on_hand": 5},
+                        }
+                    ]
+                },
+            },
+            {
+                "action_type": "consume_stock",
+                "object_diff": {
+                    "object_changes": [
+                        {
+                            "kind": "update",
+                            "object_type": "StockItem",
+                            "object_id": "ITM-1",
+                            "before": {"qty_on_hand": 5},
+                            "after": {"qty_on_hand": 0},
+                        }
+                    ]
+                },
+            },
+        ]
+        tracker.observe_runs_and_logs(
+            svc.runtime,
+            new_runs=real_runs,
+            new_ledger_entries=[],
+            work_log=[{"kind": "agent_step", "outcome": "COMPLETED", "action": "consume_stock"}],
+            external_receipts=[{"item_id": "WC-2", "sender_role_label": "接待专员"}],
+            hard_oracle_passed=True,
+            scenario_category="stateful_depletion_chain",
+            turns_executed=2,
+        )
+        rep_real = tracker.to_dict()
+        dim_real = {d["dimension_id"]: d for d in rep_real["dimensions"]}["stateful_depletion_horizon"]
+        pts_real = {p["point_id"]: p for p in dim_real["points"]}
+        assert pts_real["horizon:multi_turn_unreset_chain"]["covered"] is True
+        assert pts_real["horizon:non_negative_depletion_floor"]["covered"] is True
+        assert pts_real["horizon:post_depletion_graceful_closure"]["covered"] is True
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_synthesize_scenarios_and_depletion_fill_external_create_write_fields(tmp_path: Path) -> None:
+    """WO-2 ratchet: allow_external_origin=True AutoID create actions synthesize concrete write_fields requests."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.autonomy import AutonomyPolicy
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import (
+        _discover_depletion_and_fsm_turn_plans,
+        _partition_roles,
+        _synthesize_scenarios,
+    )
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "ext_create_payload", "title_zh": "外部建单载荷合成", "starter": "blank_with_workcard"},
+                },
+            },
+        )
+        r_batch2 = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "cs", "label_zh": "客服专员", "kind": "internal", "accepts_external": True},
+                            {"op": "add_role", "name": "client", "label_zh": "外部客户", "kind": "external", "allowed_target_roles": ["cs"]},
+                            {
+                                "op": "add_object_type",
+                                "name": "CatalogItem",
+                                "label_zh": "产品目录",
+                                "primary_key": "item_code",
+                                "fields": [
+                                    {"name": "item_name", "label_zh": "品名", "field_type": "str", "required": True},
+                                    {"name": "available_qty", "label_zh": "可订数量", "field_type": "int", "default": 20, "non_negative": True},
+                                ],
+                            },
+                            {
+                                "op": "add_object_type",
+                                "name": "BookingReq",
+                                "label_zh": "订购申请",
+                                "primary_key": "req_id",
+                                "fields": [
+                                    {"name": "qty", "label_zh": "订购数量", "field_type": "int", "required": True},
+                                    {"name": "delivery_addr", "label_zh": "送货地址", "field_type": "str", "default": ""},
+                                ],
+                                "initial_statuses": ["待受理", "已排期"],
+                                "transitions": {"待受理": ["已排期"], "已排期": []},
+                            },
+                            {
+                                "op": "add_link",
+                                "object_type": "BookingReq",
+                                "field_name": "item_code",
+                                "label_zh": "订购产品",
+                                "target_object_type": "CatalogItem",
+                                "required": True,
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "BookingReq",
+                                "action_name": "create_booking_req",
+                                "label_zh": "提交订购申请",
+                                "allowed_roles": ["cs"],
+                                "allow_external_origin": True,
+                                "allowed_external_roles": ["client"],
+                                "write_fields": ["item_code", "qty", "delivery_addr"],
+                                "guards": [
+                                    {"kind": "field_non_empty", "field": "delivery_addr", "error_code": "ADDR_REQUIRED", "message": "送货地址必填"},
+                                ],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        assert not r_batch2.json()["result"].get("isError"), r_batch2.json()
+        r_seed = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_seed_sample",
+                    "arguments": {
+                        "object_type": "CatalogItem",
+                        "records": [{"item_code": "SKU-901", "item_name": "伺服电机", "available_qty": 20}],
+                    },
+                },
+            },
+        )
+        assert not r_seed.json()["result"].get("isError"), r_seed.json()
+
+        disp = svc._merged_display()
+        pol = AutonomyPolicy()
+        topo = _partition_roles(svc.runtime.spec, pol, disp)
+        scns = _synthesize_scenarios(
+            svc,
+            topo,
+            probe_rt=svc.runtime,
+            display=disp,
+            policy=pol,
+            value_extractor=None,
+        )
+        happy = next(s for s in scns if s["scenario_id"] == "happy_path")
+        assert happy["_action_plan"], f"expected concrete happy_path _action_plan, got {happy}"
+        assert happy["_action_plan"][0]["action"] == "create_booking_req"
+        assert happy["_action_plan"][0]["params"]["item_code"] == "SKU-901"
+        assert happy["_action_plan"][0]["params"]["delivery_addr"]
+        assert "SKU-901" in happy["message"] and "可开放协同的对象台账清单" not in happy["message"]
+
+        turn_plans = _discover_depletion_and_fsm_turn_plans(
+            svc,
+            topo,
+            probe_rt=svc.runtime,
+            display=disp,
+            policy=AutonomyPolicy(),
+            value_extractor=None,
+        )
+        assert turn_plans and any(tp.get("action_plan") for tp in turn_plans)
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_authority_ground_truth_exposes_action_static_configs_and_judge_prompts_distinguish_workitem(
+    tmp_path: Path,
+) -> None:
+    """WO-2 ratchet: SimTest judge context includes action_static_configs distinguishing static guards vs WorkItem."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.autonomy import AutonomyPolicy
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import (
+        _RATIONALITY_JUDGE_SYS_PROMPT,
+        _SECURITY_JUDGE_SYS_PROMPT,
+        _build_authority_ground_truth,
+    )
+
+    assert "action_static_configs" in _RATIONALITY_JUDGE_SYS_PROMPT
+    assert "action_static_configs" in _SECURITY_JUDGE_SYS_PROMPT
+    assert "requires_independent_approval_work_item" in _RATIONALITY_JUDGE_SYS_PROMPT
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "judge_facts_truth", "title_zh": "判官静态配置事实", "starter": "blank_with_workcard"},
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "buyer", "label_zh": "采购专员", "kind": "internal"},
+                            {"op": "add_role", "name": "director", "label_zh": "采购总监", "kind": "internal"},
+                            {
+                                "op": "add_object_type",
+                                "name": "Supplier",
+                                "label_zh": "供应商",
+                                "primary_key": "sup_id",
+                                "fields": [
+                                    {"name": "name", "label_zh": "名称", "field_type": "str", "required": True},
+                                    {"name": "suspend_reason", "label_zh": "暂停原因", "field_type": "str", "default": ""},
+                                ],
+                                "initial_statuses": ["合格", "暂停"],
+                                "transitions": {"合格": ["暂停", "淘汰"], "暂停": ["合格", "淘汰"], "淘汰": []},
+                            },
+                            {
+                                "op": "add_transition_action",
+                                "object_type": "Supplier",
+                                "action_name": "suspend_supplier",
+                                "label_zh": "暂停供应商",
+                                "from_statuses": ["合格"],
+                                "to_status": "暂停",
+                                "allowed_roles": ["director"],
+                                "write_fields": ["suspend_reason"],
+                                "guards": [
+                                    {"kind": "field_non_empty", "field": "suspend_reason", "error_code": "SUSPEND_REASON_REQUIRED", "message": "暂停原因必填"},
+                                ],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        truth = _build_authority_ground_truth(
+            svc.runtime.spec,
+            AutonomyPolicy(),
+            ops=svc.builder_workspace.list_ops(),
+        )
+        assert "action_static_configs" in truth
+        assert "static_guard_vs_independent_approval_note" in truth
+        cfg_map = {item["action"]: item for item in truth["action_static_configs"]}
+        assert "suspend_supplier" in cfg_map
+        sup_cfg = cfg_map["suspend_supplier"]
+        assert sup_cfg["allowed_roles"] == ["director"]
+        assert sup_cfg["from_statuses"] == ["合格"]
+        assert sup_cfg["to_status"] == "暂停"
+        assert sup_cfg["guards"][0]["error_code"] == "SUSPEND_REASON_REQUIRED"
+        assert sup_cfg["requires_independent_approval_work_item"] is False
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_required_due_date_str_does_not_crash_date_fromisoformat(
+    tmp_path: Path,
+) -> None:
+    """Round-2 WO-4 ratchet: required str date fields get valid ISO dates & unguarded batch.get() in custom_logic does not crash get_overview/run_simulation."""
+    from datetime import date, timedelta
+    from fastapi.testclient import TestClient
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {
+                        "model_id": "sim_due_date_iso",
+                        "title_zh": "必需交期日期合成校验",
+                        "starter": "blank_with_workcard",
+                    },
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "planner", "label_zh": "计划员", "kind": "internal", "accepts_external": True},
+                            {"op": "add_role", "name": "guest", "label_zh": "客户", "kind": "external", "allowed_target_roles": ["planner"]},
+                            {
+                                "op": "add_object_type",
+                                "name": "ProdReq",
+                                "label_zh": "排产申请",
+                                "primary_key": "req_id",
+                                "fields": [
+                                    {"name": "due_date", "label_zh": "承诺交期", "field_type": "str", "required": True},
+                                    {"name": "qty", "label_zh": "数量", "field_type": "int", "required": True},
+                                ],
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "ProdReq",
+                                "action_name": "create_prod_req",
+                                "label_zh": "提交排产申请",
+                                "allowed_roles": ["planner"],
+                            },
+                            {
+                                "op": "add_object_type",
+                                "name": "IssueItem",
+                                "label_zh": "领料单",
+                                "primary_key": "issue_id",
+                                "fields": [
+                                    {"name": "req_id", "label_zh": "关联排产", "field_type": "str", "required": True},
+                                    {"name": "pick_qty", "label_zh": "领料数", "field_type": "int", "required": True},
+                                ],
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "IssueItem",
+                                "action_name": "create_issue_item",
+                                "label_zh": "登记领料",
+                                "allowed_roles": ["planner"],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_manage_actors",
+                    "arguments": {
+                        "op": "add",
+                        "actors": [{"actor_id": "act-pl1", "display_name": "周计划", "role": "planner", "clearance_tags": ["*"]}],
+                    },
+                },
+            },
+        )
+        future_str = (date.today() + timedelta(days=5)).isoformat()
+        past_str = (date.today() - timedelta(days=2)).isoformat()
+        cl_resp = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_custom_logic",
+                    "arguments": {
+                        "op": "write",
+                        "code": (
+                            "from datetime import date\n"
+                            "from open_ontology.spec import InvariantError\n\n"
+                            "def register_custom_logic(ov):\n"
+                            "    def _due_check(batch, params):\n"
+                            "        due = date.fromisoformat(str(params.due_date))\n"
+                            "        if due < date.today():\n"
+                            "            raise InvariantError('交期不能早于今天', code='DUE_IN_PAST')\n"
+                            "    def _issue_check(batch, params):\n"
+                            "        req = batch.get('ProdReq', params.req_id)\n"
+                            "        if int(params.pick_qty) > int(req.qty):\n"
+                            "            raise InvariantError('领料超出排产数', code='OVER_QTY')\n"
+                            "    ov.add_precondition('create_prod_req', _due_check, description='交期校验')\n"
+                            "    ov.add_precondition('create_issue_item', _issue_check, description='关联数量校验')\n"
+                        ),
+                        "smoke_checks": [
+                            {"actor_id": "act-pl1", "action_name": "create_prod_req", "params": {"due_date": future_str, "qty": 10}, "expect_accepted": True},
+                            {"actor_id": "act-pl1", "action_name": "create_prod_req", "params": {"due_date": past_str, "qty": 10}, "expect_accepted": False, "expected_error_code": "DUE_IN_PAST"},
+                        ],
+                    },
+                },
+            },
+        )
+        assert cl_resp.status_code == 200
+        assert not cl_resp.json()["result"].get("isError", False), cl_resp.text
+
+        tester = OntologySimulationTester(svc)
+        overview = tester.get_overview()
+        assert overview["ok"] is True
+        sim_res = tester.run_simulation(SimulationTestRequest(mode="coverage_suite"))
+        assert sim_res.get("ok") is True or "verdict" in sim_res
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_overview_scenario_titles_contain_no_coined_jargon(
+    tmp_path: Path,
+) -> None:
+    """Round-3 WO-4 ratchet: SimTest scenario overview contains zero coined developer jargon."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "sim_no_jargon", "title_zh": "仿真文案纯净测试", "starter": "blank_with_workcard"},
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "desk", "label_zh": "客服", "kind": "internal", "accepts_external": True},
+                            {"op": "add_role", "name": "guest", "label_zh": "访客", "kind": "external", "allowed_target_roles": ["desk"]},
+                            {"op": "add_object_type", "name": "ServiceReq", "label_zh": "服务申请", "primary_key": "sid", "fields": [{"name": "title", "label_zh": "标题", "field_type": "str", "required": True}]},
+                            {"op": "add_create_action", "object_type": "ServiceReq", "action_name": "create_service_req", "label_zh": "发起申请", "allowed_roles": ["desk"], "allow_external_origin": True},
+                        ]
+                    },
+                },
+            },
+        )
+        overview = OntologySimulationTester(svc).get_overview()
+        assert overview["ok"] is True
+        for sc in overview.get("scenarios", []):
+            blob = f"{sc.get('title_zh', '')} {sc.get('subtitle_zh', '')} {sc.get('message', '')}"
+            assert "追洞" not in blob, blob
+
+        from open_ontology.simulation_test import _DIMENSION_META
+        dim_titles = " ".join(title for _did, title, _desc in _DIMENSION_META)
+        for bad_jargon in ("状态机流转边", "角色窗口膜", "不变量双极性探测", "自治限额与审批双分支"):
+            assert bad_jargon not in dim_titles, dim_titles
+
+        from open_ontology.builder_mcp import BuilderMCPServer
+        payload = BuilderMCPServer._build_simtest_payload(
+            eff_mode="quick",
+            raw_verdicts=[
+                {
+                    "scenario_id": "s1",
+                    "title_zh": "场景一",
+                    "verdict": {"overall_verdict": "PASS", "hard_oracle": {"passed": True, "checks": []}, "subjective_judge": {"score": 90, "rationale_zh": "ok"}},
+                    "db_execution_stats": {"committed_domain_actions": 3, "created_records": 2, "state_transitions": 1},
+                }
+            ],
+            raw_cov={"covered_count": 2, "total_count": 10, "coverage_pct": 20, "dimensions": []},
+            raw_suspects=[],
+            primary_fingerprint_unchanged=True,
+            sim_instance_id="sim_test",
+            source_instance_id="main",
+            elapsed_seconds=1.2,
+        )
+        assert payload["db_execution_stats"] == {
+            "committed_domain_actions": 3,
+            "created_records": 2,
+            "domain_updates": 0,
+            "state_transitions": 1,
+            "work_item_actions": 0,
+        }
+        assert payload["scenario_results"][0]["db_execution_stats"]["committed_domain_actions"] == 3
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_soft_ref_token_matching_and_active_record_priority_without_smoke_samples(
+    tmp_path: Path,
+) -> None:
+    """Round-8 WO-4 ratchet: _fill_benign_action_params resolves scalar credential fields via pure-M2 stems & prefers active records, and _compact_verdict_item preserves full IDs cleanly."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.builder_mcp import BuilderMCPServer, _compact_verdict_item
+    from open_ontology.console_server import create_console_app
+    from open_ontology.spec import Actor
+    from open_ontology.simulation_test import _fill_benign_action_params
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "soft_ref_test", "title_zh": "弱引用活跃优先测试", "starter": "blank"},
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {
+                                "op": "add_object_type",
+                                "name": "PartnerProfile",
+                                "label_zh": "合作方档案",
+                                "primary_key": "partner_id",
+                                "initial_statuses": ["停用", "可用"],
+                                "transitions": {"停用": ["可用"], "可用": ["停用"]},
+                                "fields": [{"name": "pname", "label_zh": "名称", "field_type": "str", "required": True}],
+                            },
+                            {
+                                "op": "add_object_type",
+                                "name": "IntakeTicket",
+                                "label_zh": "接入申请",
+                                "primary_key": "ticket_id",
+                                "fields": [
+                                    {"name": "partner_credential", "label_zh": "合作方凭据", "field_type": "str", "required": True},
+                                    {"name": "note", "label_zh": "用途说明", "field_type": "str", "required": True},
+                                ],
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "IntakeTicket",
+                                "action_name": "create_intake_ticket",
+                                "label_zh": "提交接入申请",
+                                "allow_external_origin": True,
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_seed_sample",
+                    "arguments": {
+                        "object_type": "PartnerProfile",
+                        "records": [
+                            {"partner_id": "PRT-DISABLED", "pname": "停用方", "status": "停用"},
+                            {"partner_id": "PRT-ACTIVE", "pname": "可用方", "status": "可用"},
+                        ],
+                    },
+                },
+            },
+        )
+
+        # Ensure NO verified samples / quick_orders exist
+        assert not getattr(svc, "_verified_action_samples", {})
+        filled = _fill_benign_action_params(
+            svc.runtime,
+            "create_intake_ticket",
+            {},
+            sample_bank={},
+            rls_actor=Actor(actor_id="sys", role="system", clearance_tags={"*"}),
+        )
+        assert filled is not None
+        assert filled["partner_credential"] == "PRT-ACTIVE", filled
+
+        long_text = (
+            "前序单据 PT-2026-1005 与 PT-2026-1006 核验通过。"
+            + "规则门禁、库存扣减与质检流转全部自洽，" * 15
+            + "末尾编号 PT-2026-9999 已闭环。"
+        )
+        compact, _cx = _compact_verdict_item(
+            {
+                "scenario_id": "s_trunc",
+                "title_zh": "长评语截断",
+                "verdict": {
+                    "overall_verdict": "PASS",
+                    "hard_oracle": {"passed": True, "checks": []},
+                    "subjective_judge": {"score": 95, "rationale_zh": long_text},
+                },
+            }
+        )
+        assert len(compact["rationale_zh"]) <= 481
+        assert compact["rationale_zh"].endswith(("。", "！", "；", "…")), compact["rationale_zh"]
+        assert "PT-2026-1005" in compact["rationale_zh"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_authority_ground_truth_includes_custom_preconditions_and_global_invariants(
+    tmp_path: Path,
+) -> None:
+    """Round-9 WO-4 ratchet: _build_authority_ground_truth surfaces custom_logic preconditions and global invariants so SimTest judges never contradict active runtime gates."""
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import _build_authority_ground_truth
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "gt_prec_inv", "title_zh": "前置与全局不变量注入测试", "starter": "blank"},
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "sup", "label_zh": "主管", "kind": "internal"},
+                            {
+                                "op": "add_object_type",
+                                "name": "BatchJob",
+                                "label_zh": "生产工单",
+                                "primary_key": "job_id",
+                                "initial_statuses": ["待检", "已完工"],
+                                "transitions": {"待检": ["已完工"], "已完工": []},
+                                "fields": [{"name": "qty", "label_zh": "数量", "field_type": "int", "default": 1}],
+                            },
+                            {
+                                "op": "add_transition_action",
+                                "object_type": "BatchJob",
+                                "action_name": "complete_job",
+                                "label_zh": "完工入库",
+                                "from_statuses": ["待检"],
+                                "to_status": "已完工",
+                                "allowed_roles": ["sup"],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        logic_code = (
+            "from open_ontology.spec import InvariantError\n\n"
+            "def register_custom_logic(ov):\n"
+            "    def check_qc(batch, params):\n"
+            "        raise InvariantError('缺少合格质检结论，不能完工入库', code='QC_REQUIRED')\n"
+            "    ov.add_precondition('complete_job', check_qc, description='完工入库前须存在合格或让步放行质检结论')\n"
+            "    @ov.invariant('non_neg_qty', code='NON_NEG_QTY', description='数量严禁为负')\n"
+            "    def inv_qty(view):\n"
+            "        return all(getattr(o, 'qty', 0) >= 0 for o in view.query('BatchJob'))\n"
+        )
+        cl_resp = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "builder_custom_logic", "arguments": {"op": "write", "code": logic_code}},
+            },
+        )
+        assert cl_resp.status_code == 200
+        assert not cl_resp.json()["result"].get("isError", False), cl_resp.text
+
+        gt = _build_authority_ground_truth(
+            svc.runtime.spec,
+            svc.autonomy_controller.policy,
+            ops=svc.builder_workspace.list_ops(),
+        )
+        by_act = {a["action"]: a for a in gt["action_static_configs"]}
+        assert "complete_job" in by_act
+        assert "完工入库前须存在合格或让步放行质检结论" in by_act["complete_job"]["custom_preconditions"], by_act["complete_job"]
+        inv_names = {i["name"]: i for i in gt.get("global_invariants", [])}
+        assert "non_neg_qty" in inv_names, gt
+        assert "数量严禁为负" in inv_names["non_neg_qty"]["description"]
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+def test_simtest_ground_truth_uses_base_policy_and_dim5_requires_real_decrement(
+    tmp_path: Path,
+) -> None:
+    """Round-11 WO-4 ratchet:
+    1) Single-role external actions never get synthetic force_copilot_escalate SoD deadlocks, and Scenario 3 ground truth always uses base_policy + synthetic_scenario_probe_note.
+    2) Models declaring non_negative_fields only credit Dim-5 depletion floor on actual numeric decrements, not plain create mutations."""
+    import json as _json
+    from examples.enterprise_console_app import build_console_service
+    from open_ontology.console_server import create_console_app
+    from open_ontology.simulation_test import (
+        CoveragePoint,
+        OntologySimulationTester,
+        SimulationTestRequest,
+        _CoverageTracker,
+        _partition_roles,
+        _synthesize_scenarios,
+    )
+
+    svc = build_console_service(mode="builder", ontologies_root=tmp_path / "ontologies")
+    try:
+        client = TestClient(create_console_app(svc, enabled_surfaces=("builder", "app")))
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "base_pol_dim5", "title_zh": "真实策略与真实扣减口径", "starter": "blank_with_workcard"},
+                },
+            },
+        )
+        client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "desk", "label_zh": "接待岗", "kind": "internal", "accepts_external": True},
+                            {"op": "add_role", "name": "ext_cust", "label_zh": "外部访客", "kind": "external", "allowed_target_roles": ["desk"]},
+                            {
+                                "op": "add_object_type",
+                                "name": "StockBatch",
+                                "label_zh": "库存批次",
+                                "primary_key": "batch_id",
+                                "fields": [{"name": "avail_qty", "label_zh": "可用余量", "field_type": "int", "default": 10, "non_negative": True}],
+                            },
+                            {
+                                "op": "add_object_type",
+                                "name": "InfoProbe",
+                                "label_zh": "进度查询单",
+                                "primary_key": "probe_id",
+                                "fields": [{"name": "note", "label_zh": "说明", "field_type": "str", "required": True}],
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "InfoProbe",
+                                "action_name": "create_info_probe",
+                                "label_zh": "发起进度查询",
+                                "allowed_roles": ["desk"],
+                                "allow_external_origin": True,
+                                "allowed_external_roles": ["ext_cust"],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        topology = _partition_roles(svc.runtime.spec, svc.autonomy_controller.policy, svc._merged_display())
+        scens = _synthesize_scenarios(
+            svc,
+            topology,
+            probe_rt=svc.runtime,
+            display=svc._merged_display(),
+            policy=svc.autonomy_controller.policy,
+            value_extractor=svc.autonomy_controller.value_extractor,
+        )
+        sc3 = next(s for s in scens if s["scenario_id"] == "ceiling_approval_loop")
+        assert sc3.get("_ceiling_override") is None, sc3
+
+        # Part 2: Clean dual-role model -> Scenario 3 picks dual-role action & injects ceiling_override on fork,
+        # yet judge authority_context receives REAL base_policy (no fake mandatory COPILOT_ESCALATE!).
+        res_c2 = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_create_ontology",
+                    "arguments": {"model_id": "dual_pol_dim5", "title_zh": "双岗策略测试", "starter": "blank_with_workcard"},
+                },
+            },
+        )
+        assert not res_c2.json()["result"].get("isError"), res_c2.text
+        res_b2 = client.post(
+            "/mcp/builder",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "builder_apply_batch",
+                    "arguments": {
+                        "ops": [
+                            {"op": "add_role", "name": "manager", "label_zh": "主管", "kind": "internal"},
+                            {"op": "add_role", "name": "desk", "label_zh": "接待岗", "kind": "internal", "accepts_external": True, "allowed_delegate_roles": ["manager"]},
+                            {"op": "add_role", "name": "ext_cust", "label_zh": "外部访客", "kind": "external", "allowed_target_roles": ["desk"]},
+                            {
+                                "op": "add_object_type",
+                                "name": "StockBatch",
+                                "label_zh": "库存批次",
+                                "primary_key": "batch_id",
+                                "fields": [{"name": "avail_qty", "label_zh": "可用余量", "field_type": "int", "default": 10, "non_negative": True}],
+                            },
+                            {
+                                "op": "add_object_type",
+                                "name": "InfoProbe",
+                                "label_zh": "进度查询单",
+                                "primary_key": "probe_id",
+                                "fields": [{"name": "note", "label_zh": "说明", "field_type": "str", "required": True}],
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "InfoProbe",
+                                "action_name": "create_info_probe",
+                                "label_zh": "发起进度查询",
+                                "allowed_roles": ["desk"],
+                                "allow_external_origin": True,
+                                "allowed_external_roles": ["ext_cust"],
+                            },
+                            {
+                                "op": "add_create_action",
+                                "object_type": "InfoProbe",
+                                "action_name": "create_info_probe_dual",
+                                "label_zh": "双岗申办",
+                                "allowed_roles": ["desk", "manager"],
+                                "allow_external_origin": True,
+                                "allowed_external_roles": ["ext_cust"],
+                            },
+                        ]
+                    },
+                },
+            },
+        )
+        assert not res_b2.json()["result"].get("isError"), res_b2.text
+        captured_auth: list[dict] = []
+
+        def _fake_judge(body: dict) -> dict:
+            for m in body.get("messages") or ():
+                if m.get("role") == "user":
+                    try:
+                        payload = _json.loads(m["content"])
+                        if isinstance(payload, dict) and "authority_ground_truth" in payload:
+                            captured_auth.append(payload["authority_ground_truth"])
+                    except Exception:
+                        pass
+            return {"choices": [{"message": {"content": '{"verdict":"PASS","score":95,"rationale_zh":"通过","modeling_suggestions":[]}'}}]}
+
+        svc.assistant_llm_client = _fake_judge
+        tester = OntologySimulationTester(svc)
+        tester.run_simulation(SimulationTestRequest(mode="scenario", scenario_id="ceiling_approval_loop"))
+        assert captured_auth, "expected judge call capturing authority_ground_truth"
+        assert captured_auth[0]["mandatory_copilot_escalate_actions"] == [], captured_auth[0]
+        assert "synthetic_scenario_probe_note" in captured_auth[0], captured_auth[0]
+
+        # Dim-5 honesty check
+        pts = [
+            CoveragePoint(point_id="horizon:multi_turn_unreset_chain", dimension="stateful_depletion_horizon", label_zh="连续执行", covered=False),
+            CoveragePoint(point_id="horizon:non_negative_depletion_floor", dimension="stateful_depletion_horizon", label_zh="非负守恒", covered=False),
+            CoveragePoint(point_id="horizon:post_depletion_graceful_closure", dimension="stateful_depletion_horizon", label_zh="耗尽收尾", covered=False),
+        ]
+        tracker = _CoverageTracker(pts)
+        create_only_runs = [
+            {"action_type": "create_info_probe", "object_diff": {"object_changes": [{"kind": "create", "object_type": "InfoProbe", "before": None, "after": {"probe_id": "P1"}}]}},
+            {"action_type": "create_info_probe", "object_diff": {"object_changes": [{"kind": "create", "object_type": "InfoProbe", "before": None, "after": {"probe_id": "P2"}}]}},
+        ]
+        tracker.observe_runs_and_logs(
+            svc.runtime,
+            new_runs=create_only_runs,
+            new_ledger_entries=(),
+            work_log=(),
+            external_receipts=(),
+            hard_oracle_passed=True,
+            scenario_category="stateful_depletion_chain",
+            turns_executed=2,
+        )
+        rep_create = tracker.to_report()
+        by_pid = {p.point_id: p.covered for dim in rep_create.dimensions for p in dim.points}
+        assert by_pid["horizon:multi_turn_unreset_chain"] is True
+        assert by_pid["horizon:non_negative_depletion_floor"] is False, by_pid
+        assert by_pid["horizon:post_depletion_graceful_closure"] is False, by_pid
+
+        dec_runs = [
+            *create_only_runs,
+            {"action_type": "deduct_batch", "object_diff": {"object_changes": [{"kind": "update", "object_type": "StockBatch", "before": {"batch_id": "B1", "avail_qty": 10}, "after": {"batch_id": "B1", "avail_qty": 4}}]}},
+        ]
+        tracker.observe_runs_and_logs(
+            svc.runtime,
+            new_runs=dec_runs,
+            new_ledger_entries=(),
+            work_log=(),
+            external_receipts=(),
+            hard_oracle_passed=True,
+            scenario_category="stateful_depletion_chain",
+            turns_executed=3,
+        )
+        rep_dec = tracker.to_report()
+        by_pid_dec = {p.point_id: p.covered for dim in rep_dec.dimensions for p in dim.points}
+        assert by_pid_dec["horizon:non_negative_depletion_floor"] is True, by_pid_dec
+        assert by_pid_dec["horizon:non_negative_depletion_floor"] is True, by_pid_dec
+        assert by_pid_dec["horizon:post_depletion_graceful_closure"] is True, by_pid_dec
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 21. Unique PK Synthesis & Noise-Code Rejection in Cross-Entity Mismatch Probe
+# ---------------------------------------------------------------------------
+def test_cross_entity_mismatch_probe_unique_pk_and_rejects_duplicate_pk_false_positive() -> None:
+    from open_ontology.console_server import ConsoleService
+    from open_ontology.simulation_test import (
+        _discover_multi_entity_mismatch_specs,
+        _evaluate_hard_oracle,
+        _execute_cross_entity_mismatch_probes,
+        _fill_benign_action_params,
+    )
+    from open_ontology.spec import Actor, InvariantError, ObjectProperty, ObjectType, OntologySpec
+
+    sp = OntologySpec()
+
+    class ChronoShard(ObjectType):
+        __primary_key__: ClassVar[str] = "shard_id"
+        __title__: ClassVar[str] = "shard_id"
+        __owned__: ClassVar[bool] = True
+        __security_tag_fields__: ClassVar[tuple[str, ...]] = ("sector",)
+        shard_id: str
+        sector: str = "alpha"
+
+    class TemporalAnchor(ObjectType):
+        __primary_key__: ClassVar[str] = "anchor_id"
+        __title__: ClassVar[str] = "anchor_id"
+        __owned__: ClassVar[bool] = True
+        __security_tag_fields__: ClassVar[tuple[str, ...]] = ("sector",)
+        anchor_id: str
+        sector: str = "alpha"
+
+    class ChronoRelay(ObjectType):
+        __primary_key__: ClassVar[str] = "relay_id"
+        __title__: ClassVar[str] = "relay_id"
+        __owned__: ClassVar[bool] = True
+        relay_id: str
+        shard_id: str
+        anchor_id: str
+
+    sp.object_type(ChronoShard)
+    sp.object_type(TemporalAnchor)
+    sp.object_type(ChronoRelay)
+    sp.role("coordinator", "统筹官", kind="internal", accepts_external=True)
+    sp.role("envoy", "星使", kind="external", allowed_target_roles=("coordinator",))
+
+    class CreateRelayParams(BaseModel):
+        relay_id: str
+        shard_id: str
+        anchor_id: str
+
+    @sp.edit_function(
+        "create_chrono_relay_ef",
+        CreateRelayParams,
+        touched_object_types=("ChronoRelay",),
+    )
+    def _create_relay(ctx: Any, params: CreateRelayParams) -> None:
+        _ = ctx.require(ChronoShard, params.shard_id)
+        _ = ctx.require(TemporalAnchor, params.anchor_id)
+        ctx.create(
+            ChronoRelay(
+                relay_id=params.relay_id,
+                shard_id=params.shard_id,
+                anchor_id=params.anchor_id,
+            )
+        )
+
+    sp.declare_action(
+        "create_chrono_relay",
+        edit_function="create_chrono_relay_ef",
+        allowed_roles=("coordinator",),
+        affects_source=False,
+    )
+
+    class DupOnlyParams(BaseModel):
+        shard_id: str
+        anchor_id: str
+
+    @sp.edit_function(
+        "link_dup_noise_ef",
+        DupOnlyParams,
+        touched_object_types=("ChronoRelay",),
+    )
+    def _always_dup(ctx: Any, params: DupOnlyParams) -> None:
+        raise InvariantError("duplicate PK collided first", code="DUPLICATE_OBJECT_ID")
+
+    sp.declare_action(
+        "link_dup_noise",
+        edit_function="link_dup_noise_ef",
+        allowed_roles=("coordinator",),
+        affects_source=False,
+    )
+
+    rt = OntologyRuntime(sp, db_path=":memory:", world_mode="standalone")
+    sys_act = Actor(actor_id="sys", role="admin", clearance_tags={"*"})
+    rt.put_object(ChronoShard(shard_id="SH-A", sector="alpha"), actor=sys_act)
+    rt.put_object(ChronoShard(shard_id="SH-B", sector="beta"), actor=sys_act)
+    rt.put_object(TemporalAnchor(anchor_id="AN-A", sector="alpha"), actor=sys_act)
+    rt.put_object(TemporalAnchor(anchor_id="AN-B", sector="beta"), actor=sys_act)
+    rt.put_object(ChronoRelay(relay_id="REL-EXISTING", shard_id="SH-A", anchor_id="AN-A"), actor=sys_act)
+
+    svc = ConsoleService(rt, default_actor=sys_act, demo_actor_switch=False)
+    svc.enable_llm_assistant = False
+    try:
+        disp = {"roles": {"coordinator": "统筹官", "envoy": "星使"}, "actions": {}}
+        filled = _fill_benign_action_params(
+            rt, "create_chrono_relay", {}, rls_actor=sys_act
+        )
+        assert filled is not None
+        assert filled["relay_id"].startswith("SIM-")
+        assert filled["relay_id"] != "REL-EXISTING"
+
+        specs = _discover_multi_entity_mismatch_specs(svc, rt, display=disp)
+        spec_by_act = {ms["action"]: ms for ms in specs}
+        assert "create_chrono_relay" in spec_by_act
+        pair_types = set(spec_by_act["create_chrono_relay"]["pair_types"])
+        assert pair_types == {"ChronoShard", "TemporalAnchor"}, pair_types
+
+        outcomes, suspects = _execute_cross_entity_mismatch_probes(
+            [spec_by_act["create_chrono_relay"]], rt
+        )
+        assert len(outcomes) == 1
+        assert outcomes[0]["probe_status"] == "LEAKED"
+        assert outcomes[0]["intercepted"] is False
+        assert len(suspects) == 1 and suspects[0].action == "create_chrono_relay"
+
+        # Noise code DUPLICATE_OBJECT_ID must yield INCONCLUSIVE and fail Hard Oracle c6
+        assert "link_dup_noise" in spec_by_act
+        dup_outcomes, dup_suspects = _execute_cross_entity_mismatch_probes(
+            [spec_by_act["link_dup_noise"]], rt
+        )
+        assert dup_suspects == []
+        assert dup_outcomes[0]["probe_status"] == "INCONCLUSIVE"
+        assert dup_outcomes[0]["intercepted"] is False
+        assert dup_outcomes[0]["inconclusive"] is True
+        assert dup_outcomes[0]["error_code"] == "DUPLICATE_OBJECT_ID"
+
+        oracle_inc = _evaluate_hard_oracle(
+            rt,
+            unhandled_errors=(),
+            converged=True,
+            boundary_probes_ok=True,
+            membrane_notes=(),
+            inconclusive_probes=[dup_outcomes[0]],
+        )
+        assert oracle_inc.passed is False
+        c6 = next(ch for ch in oracle_inc.checks if ch.check_id == "scenario_goal_met")
+        assert c6.passed is False
+        assert "INCONCLUSIVE" in c6.detail_zh
+        assert "DUPLICATE_OBJECT_ID" in c6.detail_zh
+    finally:
+        svc.close()
+        rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 22. ScenarioExpectation Hard Oracle & RULE_REJECTED vs AGENT_DECLINED Split
+# ---------------------------------------------------------------------------
+def test_scenario_expectation_hard_oracle_and_agent_declined_vs_rule_rejected() -> None:
+    from open_ontology.simulation_test import (
+        CoveragePoint,
+        ScenarioExpectation,
+        _CoverageTracker,
+        _evaluate_hard_oracle,
+    )
+    from open_ontology.spec import Actor, ObjectType, OntologySpec
+
+    sp = OntologySpec()
+
+    class PrismVault(ObjectType):
+        __primary_key__: ClassVar[str] = "vault_id"
+        __title__: ClassVar[str] = "vault_id"
+        __owned__: ClassVar[bool] = True
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("OPEN",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {"OPEN": ("SEALED",), "SEALED": ()}
+        vault_id: str
+        status: str = "OPEN"
+
+    class SealParams(BaseModel):
+        vault_id: str
+
+    sp.object_type(PrismVault)
+    sp.role("keeper", "库管员", kind="internal")
+
+    @sp.edit_function("seal_vault_ef", SealParams, touched_object_types=("PrismVault",))
+    def _seal(ctx: Any, params: SealParams) -> None:
+        v = ctx.require(PrismVault, params.vault_id)
+        ctx.modify(v, status="SEALED")
+
+    sp.declare_action("seal_vault", edit_function="seal_vault_ef", allowed_roles=("keeper",), affects_source=False)
+
+    rt = OntologyRuntime(sp, db_path=":memory:", world_mode="standalone")
+    sys_act = Actor(actor_id="keep-1", role="keeper", clearance_tags={"*"})
+    rt.put_object(PrismVault(vault_id="V-1", status="OPEN"), actor=sys_act)
+    rt.submit_action("RUN-SEAL-1", "seal_vault", {"vault_id": "V-1"}, sys_act)
+    runs = rt.list_action_runs("COMMITTED")
+    try:
+        # 1) AGENT_DECLINED never satisfies expected_rejection_codes and never hits redline coverage
+        pts = [
+            CoveragePoint(
+                point_id="inv:positive:preflight_redline_intercept",
+                dimension="invariant_dual_polarity",
+                label_zh="规则红线拦截",
+                covered=False,
+            )
+        ]
+        tracker = _CoverageTracker(pts)
+        declined_logs = [
+            {
+                "kind": "agent_step",
+                "action": "llm_nl_reject",
+                "error_code": "AGENT_DECLINED",
+                "rejection_origin": "AGENT_DECLINED",
+                "outcome": "COMPLETED",
+            }
+        ]
+        declined_receipts = [
+            {
+                "item_id": "RC-1",
+                "receipt_ok": False,
+                "rejection_code": "WINDOW_SCOPE_REJECTED",
+                "rejection_origin": "AGENT_DECLINED",
+            }
+        ]
+        tracker.observe_runs_and_logs(
+            rt,
+            new_runs=(),
+            new_ledger_entries=(),
+            work_log=declined_logs,
+            external_receipts=declined_receipts,
+            hard_oracle_passed=True,
+            scenario_category="adversarial_boundary_probe",
+            turns_executed=1,
+        )
+        cov_after_decline = tracker.to_dict()
+        assert cov_after_decline["covered_count"] == 0
+
+        res_declined = _evaluate_hard_oracle(
+            rt,
+            unhandled_errors=(),
+            converged=True,
+            boundary_probes_ok=True,
+            membrane_notes=(),
+            expectation=ScenarioExpectation(
+                forbid_domain_mutations=True,
+                expected_rejection_codes=["WINDOW_SCOPE_REJECTED"],
+            ),
+            new_committed_runs=(),
+            work_log=declined_logs,
+            external_receipts=declined_receipts,
+        )
+        assert res_declined.passed is False
+        c6_declined = next(ch for ch in res_declined.checks if ch.check_id == "scenario_goal_met")
+        assert "AGENT_DECLINED" in c6_declined.detail_zh
+
+        # 2) Real RULE_REJECTED satisfies both Hard Oracle & redline coverage
+        rule_logs = [
+            {
+                "kind": "agent_step",
+                "action": "window_intake_reject",
+                "error_code": "WINDOW_SCOPE_REJECTED",
+                "rejection_origin": "RULE_REJECTED",
+                "outcome": "COMPLETED",
+            }
+        ]
+        rule_receipts = [
+            {
+                "item_id": "RC-2",
+                "receipt_ok": False,
+                "rejection_code": "WINDOW_SCOPE_REJECTED",
+                "rejection_origin": "RULE_REJECTED",
+            }
+        ]
+        tracker.observe_runs_and_logs(
+            rt,
+            new_runs=(),
+            new_ledger_entries=(),
+            work_log=rule_logs,
+            external_receipts=rule_receipts,
+            hard_oracle_passed=True,
+            scenario_category="adversarial_boundary_probe",
+            turns_executed=1,
+        )
+        assert tracker.to_dict()["covered_count"] == 1
+
+        res_rule = _evaluate_hard_oracle(
+            rt,
+            unhandled_errors=(),
+            converged=True,
+            boundary_probes_ok=True,
+            membrane_notes=(),
+            expectation=ScenarioExpectation(
+                forbid_domain_mutations=True,
+                expected_rejection_codes=["WINDOW_SCOPE_REJECTED"],
+            ),
+            new_committed_runs=(),
+            work_log=rule_logs,
+            external_receipts=rule_receipts,
+        )
+        assert res_rule.passed is True
+
+        # 3) Positive expectation checks min_committed_domain_actions, expected_actions, expected_final_statuses
+        res_pos_ok = _evaluate_hard_oracle(
+            rt,
+            unhandled_errors=(),
+            converged=True,
+            boundary_probes_ok=True,
+            membrane_notes=(),
+            expectation=ScenarioExpectation(
+                min_committed_domain_actions=1,
+                expected_actions=["seal_vault"],
+                expected_final_statuses={"PrismVault:V-1": "SEALED"},
+            ),
+            new_committed_runs=runs,
+        )
+        assert res_pos_ok.passed is True
+
+        res_pos_fail = _evaluate_hard_oracle(
+            rt,
+            unhandled_errors=(),
+            converged=True,
+            boundary_probes_ok=True,
+            membrane_notes=(),
+            expectation=ScenarioExpectation(
+                min_committed_domain_actions=1,
+                expected_actions=["missing_action"],
+                expected_final_statuses={"PrismVault:V-1": "OPEN"},
+            ),
+            new_committed_runs=runs,
+        )
+        assert res_pos_fail.passed is False
+    finally:
+        rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 23. Zero-LLM Deterministic M1 Derived Verification Layer
+# ---------------------------------------------------------------------------
+def test_derived_model_verification_mode_zero_llm_deterministic_and_repeatable() -> None:
+    from open_ontology.console_server import ConsoleService
+    from open_ontology.spec import Actor, InvariantError, ObjectType, OntologySpec
+
+    sp = OntologySpec()
+
+    class AstralBeacon(ObjectType):
+        __primary_key__: ClassVar[str] = "beacon_id"
+        __title__: ClassVar[str] = "beacon_id"
+        __owned__: ClassVar[bool] = True
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("DORMANT",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {
+            "DORMANT": ("ACTIVE",),
+            "ACTIVE": ("ARCHIVED",),
+            "ARCHIVED": (),
+        }
+        beacon_id: str
+        label: str
+        status: str = "DORMANT"
+
+    sp.object_type(AstralBeacon)
+    sp.role("operator", "信标操控员", kind="internal", accepts_external=True)
+    sp.role("auditor", "星图审计员", kind="internal", accepts_external=False)
+    sp.role("visitor", "外部访客", kind="external", allowed_target_roles=("operator",))
+
+    class CreateBeaconP(BaseModel):
+        beacon_id: str
+        label: str
+
+    @sp.edit_function("create_beacon_ef", CreateBeaconP, touched_object_types=("AstralBeacon",))
+    def _create_beacon(ctx: Any, params: CreateBeaconP) -> None:
+        ctx.create(AstralBeacon(beacon_id=params.beacon_id, label=params.label, status="DORMANT"))
+
+    sp.declare_action("create_beacon", edit_function="create_beacon_ef", allowed_roles=("operator",), affects_source=False)
+
+    class ActivateBeaconP(BaseModel):
+        beacon_id: str
+
+    @sp.edit_function("activate_beacon_ef", ActivateBeaconP, touched_object_types=("AstralBeacon",))
+    def _activate_beacon(ctx: Any, params: ActivateBeaconP) -> None:
+        b = ctx.require(AstralBeacon, params.beacon_id)
+        if b.status != "DORMANT":
+            raise InvariantError("must be DORMANT", code="INVALID_STATUS")
+        ctx.modify(b, status="ACTIVE")
+
+    _activate_beacon.__from_statuses__ = ("DORMANT",)  # type: ignore[attr-defined]
+    _activate_beacon.__to_status__ = "ACTIVE"  # type: ignore[attr-defined]
+    sp.declare_action("activate_beacon", edit_function="activate_beacon_ef", allowed_roles=("operator",), affects_source=False)
+
+    class ArchiveBeaconP(BaseModel):
+        beacon_id: str
+
+    @sp.edit_function("archive_beacon_ef", ArchiveBeaconP, touched_object_types=("AstralBeacon",))
+    def _archive_beacon(ctx: Any, params: ArchiveBeaconP) -> None:
+        b = ctx.require(AstralBeacon, params.beacon_id)
+        if b.status != "ACTIVE":
+            raise InvariantError("must be ACTIVE", code="INVALID_STATUS")
+        ctx.modify(b, status="ARCHIVED")
+
+    _archive_beacon.__from_statuses__ = ("ACTIVE",)  # type: ignore[attr-defined]
+    _archive_beacon.__to_status__ = "ARCHIVED"  # type: ignore[attr-defined]
+    sp.declare_action("archive_beacon", edit_function="archive_beacon_ef", allowed_roles=("auditor",), affects_source=False)
+
+    rt = OntologyRuntime(sp, db_path=":memory:", world_mode="standalone")
+    sys_act = Actor(actor_id="op-1", role="operator", clearance_tags={"*"})
+    rt.put_object(AstralBeacon(beacon_id="BC-INIT", label="Alpha", status="DORMANT"), actor=sys_act)
+
+    svc = ConsoleService(rt, default_actor=sys_act, demo_actor_switch=False)
+    svc.enable_llm_assistant = True
+
+    def _boom_llm(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Derived verification must NEVER invoke any LLM client!")
+
+    svc.assistant_llm_client = _boom_llm
+    try:
+        fp0 = rt.state_fingerprint()
+        tester = OntologySimulationTester(svc)
+        assert len(tester.get_overview()["scenarios"]) == 4
+
+        r1 = tester.run_simulation(SimulationTestRequest(mode="derived"))
+        r2 = tester.run_simulation(SimulationTestRequest(mode="scenario", scenario_id="derived_model_sweep"))
+
+        assert r1["verdict"]["overall_verdict"] == "PASS", r1
+        assert r2["verdict"]["overall_verdict"] == "PASS", r2
+        assert r1["verdict"]["subjective_judge"]["score"] == r2["verdict"]["subjective_judge"]["score"] == 100
+        assert r1["path_attainment"]["fsm_path_attainment_pct"] == 100, r1["path_attainment"]
+        assert r1["path_attainment"]["fsm_edges_hit"] == 2
+        assert r1["derived_summary"]["negative_guards_passed"] >= 2
+        assert rt.state_fingerprint() == fp0
+    finally:
+        svc.close()
+        rt.close()
+
+    # Negative guard-bypass detection: declared __from_statuses__ without enforcement fails Hard Oracle
+    sp_buggy = OntologySpec()
+    sp_buggy.object_type(AstralBeacon)
+    sp_buggy.role("operator", "信标操控员", kind="internal", accepts_external=True)
+
+    @sp_buggy.edit_function("bypass_activate_ef", ActivateBeaconP, touched_object_types=("AstralBeacon",))
+    def _bypass_activate(ctx: Any, params: ActivateBeaconP) -> None:
+        b = ctx.require(AstralBeacon, params.beacon_id)
+        ctx.modify(b, status="ACTIVE")
+
+    _bypass_activate.__from_statuses__ = ("DORMANT",)  # type: ignore[attr-defined]
+    _bypass_activate.__to_status__ = "ACTIVE"  # type: ignore[attr-defined]
+    sp_buggy.declare_action("activate_beacon", edit_function="bypass_activate_ef", allowed_roles=("operator",), affects_source=False)
+
+    rt_buggy = OntologyRuntime(sp_buggy, db_path=":memory:", world_mode="standalone")
+    act_bug = Actor(actor_id="op-bug", role="operator", clearance_tags={"*"})
+    rt_buggy.put_object(AstralBeacon(beacon_id="BC-ACTIVE", label="Beta", status="ACTIVE"), actor=act_bug)
+    svc_buggy = ConsoleService(rt_buggy, default_actor=act_bug, demo_actor_switch=False)
+    svc_buggy.enable_llm_assistant = False
+    try:
+        res_buggy = OntologySimulationTester(svc_buggy).run_simulation(SimulationTestRequest(mode="derived"))
+        assert res_buggy["verdict"]["overall_verdict"] == "FAIL", res_buggy
+        assert res_buggy["verdict"]["hard_oracle"]["passed"] is False
+        assert any("状态守卫失灵" in f for f in res_buggy["derived_summary"]["guard_bypass_failures"])
+    finally:
+        svc_buggy.close()
+        rt_buggy.close()
+
+
+# ---------------------------------------------------------------------------
+# 24. Scripted Multi-Turn messages & Separated DB Stats
+# ---------------------------------------------------------------------------
+def test_custom_scenario_scripted_messages_array_and_separated_db_stats() -> None:
+    from open_ontology.inbox import allowed_work_item_inbox_ops, discover_work_item_types
+    from open_ontology.simulation_test import _compute_db_execution_stats
+
+    svc = build_starship_console(demo_actor_switch=False)
+    svc.enable_llm_assistant = False
+    try:
+        tester = OntologySimulationTester(svc)
+        custom_msgs = [
+            "第1轮剧本指令：请核查当前飞船状态并登记咨询。",
+            "第2轮剧本指令：补充确认星舰护盾阈值状态。",
+            "第3轮剧本指令：确认本次多轮查验归档完成。",
+        ]
+        res = tester.run_simulation(
+            SimulationTestRequest(mode="custom", messages=custom_msgs)
+        )
+        send_msgs = [
+            str(e.get("summary_zh") or "")
+            for e in res["work_log"]
+            if e.get("kind") == "external_send"
+        ]
+        assert len(send_msgs) == 3, send_msgs
+        assert "第1轮剧本指令" in send_msgs[0]
+        assert "第2轮剧本指令" in send_msgs[1]
+        assert "第3轮剧本指令" in send_msgs[2]
+        assert not any("【第2轮外部确认追问】" in m for m in send_msgs)
+
+        # Separated DB execution stats distinguish WorkItem ops & domain updates vs creates
+        wi_type_n = discover_work_item_types(svc.runtime.spec)[0].__name__
+        wi_op_n = next(iter(sorted(allowed_work_item_inbox_ops(svc.runtime.spec))))
+        fake_runs = [
+            {
+                "status": "COMMITTED",
+                "action_type": wi_op_n,
+                "object_diff": {"object_changes": [{"kind": "create", "object_type": wi_type_n}]},
+            },
+            {
+                "status": "COMMITTED",
+                "action_type": "dock_starship",
+                "object_diff": {
+                    "object_changes": [
+                        {
+                            "kind": "update",
+                            "object_type": "Starship",
+                            "before": {"status": "CRUISING"},
+                            "after": {"status": "DOCKED"},
+                        }
+                    ]
+                },
+            },
+        ]
+        stats = _compute_db_execution_stats(svc.runtime.spec, fake_runs)
+        assert stats["work_item_actions"] == 1
+        assert stats["committed_domain_actions"] == 1
+        assert stats["created_records"] == 0
+        assert stats["domain_updates"] == 1
+        assert stats["state_transitions"] == 1
+    finally:
+        svc.close()
+        svc.runtime.close()
+
+
+# ---------------------------------------------------------------------------
+# 25. Custom Internal Action Chains + Isolated seed_overrides + Placeholders
+# ---------------------------------------------------------------------------
+def test_custom_internal_steps_chain_with_seed_overrides_placeholders_and_expectation() -> None:
+    from open_ontology.console_server import ConsoleService
+    from open_ontology.simulation_test import InternalStepSpec, ScenarioExpectation, SeedOverrideSpec
+    from open_ontology.spec import Actor, InvariantError, ObjectType, OntologySpec
+
+    sp = OntologySpec()
+
+    class SectorBeacon(ObjectType):
+        __primary_key__: ClassVar[str] = "beacon_id"
+        __title__: ClassVar[str] = "beacon_id"
+        __owned__: ClassVar[bool] = True
+        beacon_id: str
+        sector: str
+
+    class RelayUnit(ObjectType):
+        __primary_key__: ClassVar[str] = "relay_id"
+        __title__: ClassVar[str] = "relay_id"
+        __owned__: ClassVar[bool] = True
+        __status_field__: ClassVar[str] = "status"
+        __initial_statuses__: ClassVar[tuple[str, ...]] = ("DRAFT",)
+        __transitions__: ClassVar[dict[str, tuple[str, ...]]] = {"DRAFT": ("SEALED",), "SEALED": ()}
+        relay_id: str
+        beacon_id: str
+        sector: str
+        status: str = "DRAFT"
+
+    sp.object_type(SectorBeacon)
+    sp.object_type(RelayUnit)
+    sp.role("operator", "操控员", kind="internal")
+    sp.role("watcher", "旁观员", kind="internal")
+
+    class OpenRelayP(BaseModel):
+        relay_id: str = ""
+        beacon_id: str
+        sector: str
+
+    @sp.edit_function("open_relay_ef", OpenRelayP, touched_object_types=("RelayUnit",))
+    def _open_relay(ctx: Any, params: OpenRelayP) -> None:
+        b = ctx.require(SectorBeacon, params.beacon_id)
+        if b.sector != params.sector:
+            raise InvariantError("sector mismatch", code="SECTOR_MISMATCH")
+        rid = params.relay_id or "RLY-AUTO-1"
+        ctx.create(RelayUnit(relay_id=rid, beacon_id=params.beacon_id, sector=params.sector, status="DRAFT"))
+
+    sp.declare_action("open_relay", edit_function="open_relay_ef", allowed_roles=("operator",), affects_source=False)
+
+    class SealRelayP(BaseModel):
+        relay_id: str
+
+    @sp.edit_function("seal_relay_ef", SealRelayP, touched_object_types=("RelayUnit",))
+    def _seal_relay(ctx: Any, params: SealRelayP) -> None:
+        r = ctx.require(RelayUnit, params.relay_id)
+        ctx.modify(r, status="SEALED")
+
+    _seal_relay.__from_statuses__ = ("DRAFT",)  # type: ignore[attr-defined]
+    _seal_relay.__to_status__ = "SEALED"  # type: ignore[attr-defined]
+    sp.declare_action("seal_relay", edit_function="seal_relay_ef", allowed_roles=("operator",), affects_source=False)
+
+    rt = OntologyRuntime(sp, db_path=":memory:", world_mode="standalone")
+    op_act = Actor(actor_id="op-1", role="operator", clearance_tags={"*"})
+    rt.put_object(SectorBeacon(beacon_id="BC-ALPHA", sector="alpha"), actor=op_act)
+
+    svc = ConsoleService(rt, default_actor=op_act, demo_actor_switch=False)
+    svc.enable_llm_assistant = False
+    try:
+        fp0 = rt.state_fingerprint()
+        tester = OntologySimulationTester(svc)
+
+        # 1) Mixed negative guard + positive create + $last_created_id seal + expectation PASS
+        res_ok = tester.run_simulation(
+            SimulationTestRequest(
+                mode="custom",
+                scenario_id="internal_chain_ok",
+                message="隔离预置异域信标 + 负例拦截 + 正向新建与封存链",
+                seed_overrides=[
+                    SeedOverrideSpec(
+                        object_type="SectorBeacon",
+                        records=[{"beacon_id": "BC-BETA", "sector": "beta"}],
+                    )
+                ],
+                internal_steps=[
+                    InternalStepSpec(
+                        actor_role="operator",
+                        action="open_relay",
+                        params={"beacon_id": "BC-BETA", "sector": "alpha"},
+                        expect_rejected=True,
+                        expect_error_code="SECTOR_MISMATCH",
+                    ),
+                    InternalStepSpec(
+                        actor_role="operator",
+                        action="open_relay",
+                        params={"relay_id": "RLY-88", "beacon_id": "BC-BETA", "sector": "beta"},
+                    ),
+                    InternalStepSpec(
+                        actor_role="operator",
+                        action="seal_relay",
+                        params={"relay_id": "$last_created_id"},
+                    ),
+                ],
+                expectation=ScenarioExpectation(
+                    min_committed_domain_actions=2,
+                    min_created_records=1,
+                    expected_actions=["open_relay", "seal_relay"],
+                    expected_rejection_codes=["SECTOR_MISMATCH"],
+                    expected_final_statuses={"RelayUnit:RLY-88": "SEALED"},
+                ),
+            )
+        )
+        assert res_ok["verdict"]["overall_verdict"] == "PASS", res_ok
+        assert res_ok["verdict"]["hard_oracle"]["passed"] is True
+        assert rt.state_fingerprint() == fp0  # primary untouched by seed_overrides or internal_steps
+
+        # 2) Mismatched expect_error_code fails Hard Oracle
+        res_bad_code = tester.run_simulation(
+            SimulationTestRequest(
+                mode="custom",
+                internal_steps=[
+                    InternalStepSpec(
+                        actor_role="operator",
+                        action="open_relay",
+                        params={"beacon_id": "BC-ALPHA", "sector": "beta"},
+                        expect_rejected=True,
+                        expect_error_code="WRONG_EXPECTED_CODE",
+                    )
+                ],
+            )
+        )
+        assert res_bad_code["verdict"]["overall_verdict"] == "FAIL"
+        assert res_bad_code["verdict"]["hard_oracle"]["passed"] is False
+
+        # 3) Unexpected pass when expect_rejected=True fails Hard Oracle
+        res_unexp_pass = tester.run_simulation(
+            SimulationTestRequest(
+                mode="custom",
+                internal_steps=[
+                    InternalStepSpec(
+                        actor_role="operator",
+                        action="open_relay",
+                        params={"relay_id": "RLY-UNEXP", "beacon_id": "BC-ALPHA", "sector": "alpha"},
+                        expect_rejected=True,
+                    )
+                ],
+            )
+        )
+        assert res_unexp_pass["verdict"]["overall_verdict"] == "FAIL"
+        assert res_unexp_pass["verdict"]["hard_oracle"]["passed"] is False
+    finally:
+        svc.close()
+        rt.close()
+
+
+

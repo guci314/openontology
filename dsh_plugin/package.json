@@ -1,7 +1,20 @@
 {
   "name": "dsh-openontology-builder",
   "version": "0.1.0",
-  "description": "Zero-sidebar bank-counter inline Domain Object diagrams, multi-edge FSM flows, and live Action Form cards for DeepSeek Harness.",
+  "description": "Self-contained OpenOntology Builder plugin for DeepSeek Harness (inline Domain Object diagrams, multi-edge FSM flows, interactive Action Forms, bundled MCP engine, and ontology-builder skill).",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "openontology",
+    "ontology",
+    "domain-modeling",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -13,7 +26,12 @@
   "files": [
     "lib/index.js",
     "lib/client.js",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "skills/ontology-builder/SKILL.md",
+    "wheels",
+    "templates",
+    "README.md",
+    "README.zh.md"
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
@@ -37,7 +55,9 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-tool",
-        "@deepseek-ai/dsh-client-ui-slots"
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-commands"
       ]
     }
   },

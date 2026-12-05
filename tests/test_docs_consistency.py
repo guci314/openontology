@@ -42,6 +42,7 @@ def test_glossary_defines_core_terms_and_identity_boundary():
     assert "工作空间身份" in text and "业务对象身份" in text
     assert "聚合根" in text
     assert "workspace_root" in text
+    assert "对外接待岗" in text and "外部角色" in text and "内部后台岗" in text and "接待柜台" in text
 
 
 def test_architecture_doc_stays_m2_and_rejects_old_framing():

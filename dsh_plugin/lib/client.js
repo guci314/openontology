@@ -261,6 +261,11 @@ window.__ModuleLoader__.load({
   background: #eff6ff;
   color: #1d4ed8;
 }
+.oo-req-star {
+  color: #dc2626;
+  font-weight: 700;
+  margin-left: 3px;
+}
 .oo-table {
   width: 100%;
   border-collapse: collapse;
@@ -277,6 +282,11 @@ window.__ModuleLoader__.load({
   font-weight: 600;
   background: #f8fafc;
   white-space: nowrap;
+}
+.oo-counter-pane-chat .oo-table th:first-child,
+.oo-counter-pane-chat .oo-table td:first-child {
+  white-space: nowrap;
+  width: 1%;
 }
 .oo-form-grid {
   display: grid;
@@ -312,6 +322,57 @@ window.__ModuleLoader__.load({
 .oo-textarea {
   min-height: 68px;
   resize: vertical;
+}
+.oo-counter-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 780px) {
+  .oo-counter-split {
+    grid-template-columns: 1fr;
+  }
+}
+.oo-counter-pane {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.oo-counter-pane-chat {
+  background: #f8fafc;
+}
+.oo-field-help-btn {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 700;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.oo-field-help-btn:hover {
+  border-color: #2563eb;
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+.oo-field-synced {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
 }
 .oo-receipt {
   margin-top: 10px;
@@ -367,6 +428,164 @@ window.__ModuleLoader__.load({
   font-size: 12px;
   overflow-x: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.oo-cmd-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid var(--dsw-alias-border-l3, #cbd5e1);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, #f8fafc);
+  color: var(--dsw-alias-label-primary, #0f172a);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.oo-cmd-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.oo-cmd-dock-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.oo-cmd-dock-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-base, #ffffff);
+  border: 1px solid var(--dsw-alias-border-l3, #cbd5e1);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #0f172a);
+}
+.oo-cmd-dock-status {
+  font-size: 11px;
+  color: #b45309;
+  font-weight: 600;
+}
+.oo-cmd-dock-err {
+  font-size: 11px;
+  color: #dc2626;
+  font-weight: 600;
+}
+.oo-cmd-dock-toggle {
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, #64748b);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.oo-cmd-dock-toggle:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(148, 163, 184, 0.16));
+  color: var(--dsw-alias-label-primary, #0f172a);
+}
+.oo-cmd-dock-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.oo-cmd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l3, #cbd5e1);
+  background: var(--dsw-alias-bg-base, #ffffff);
+  color: var(--dsw-alias-label-primary, #0f172a);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.oo-cmd-pill:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, #eff6ff);
+  border-color: #3b82f6;
+}
+.oo-cmd-pill:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.oo-cmd-pill-running {
+  border-color: #f59e0b;
+  background: #fffbeb;
+  color: #b45309;
+  font-weight: 600;
+}
+.oo-cmd-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.oo-cmd-more-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 120;
+  min-width: 260px;
+  max-height: min(360px, 50vh);
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, #cbd5e1);
+  background: var(--dsw-alias-bg-base, #ffffff);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.oo-cmd-more-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #0f172a);
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+.oo-cmd-more-item:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, #f1f5f9);
+}
+.oo-cmd-more-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.oo-cmd-more-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.oo-cmd-more-title {
+  font-weight: 600;
+  font-size: 12px;
+}
+.oo-cmd-more-desc {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, #64748b);
+}
+.oo-cmd-slash-hint {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, #64748b);
+  white-space: nowrap;
 }
 `;
 
@@ -451,17 +670,74 @@ window.__ModuleLoader__.load({
       return f.name;
     }
 
-    function formatClearanceTagZh(snap, tag) {
+    function formatClearanceTagDetail(snap, tag) {
       const raw = String(tag || "").trim();
-      if (!raw) return "";
-      if (raw === "*") return "全部业务行";
+      if (!raw) return { text: "", valKey: "", isFallbackDim: false };
+      if (raw === "*") return { text: "全部业务行", valKey: "*", isFallbackDim: false };
       const colonIdx = raw.indexOf(":");
       if (colonIdx > 0) {
-        const dim = raw.slice(0, colonIdx);
-        const val = raw.slice(colonIdx + 1);
-        return `${resolveFieldLabelZh(snap, dim)}:${val}`;
+        const dim = raw.slice(0, colonIdx).trim();
+        const val = raw.slice(colonIdx + 1).trim();
+        let dimZh = resolveFieldLabelZh(snap, dim);
+        let valZh = val;
+        let matchedLinkOt = "";
+        for (const o of snap?.object_types || []) {
+          const fld = (o.fields || []).find((f) => f.name === dim && f.link_target);
+          if (fld?.link_target) {
+            matchedLinkOt = fld.link_target;
+            break;
+          }
+        }
+        if (matchedLinkOt) {
+          const resolved = resolveLinkedRecordLabel(snap, matchedLinkOt, val, null, false);
+          if (resolved && resolved !== val) valZh = resolved;
+        } else {
+          for (const o of snap?.object_types || []) {
+            const pk = o.primary_key || "id";
+            const rows = snap?.visible_records_by_type?.[o.name] || [];
+            if (Array.isArray(rows) && rows.some((r) => String(r?.[pk] ?? "") === val)) {
+              const resolved = resolveLinkedRecordLabel(snap, o.name, val, null, false);
+              if (resolved && resolved !== val) valZh = resolved;
+              break;
+            }
+          }
+        }
+        const isRawEnglishDim = !dimZh || (dimZh === dim && /^[a-z][a-z0-9_]*$/i.test(dim));
+        return {
+          text: isRawEnglishDim ? `仅限：${valZh}` : `${dimZh}：${valZh}`,
+          valKey: valZh || val,
+          isFallbackDim: isRawEnglishDim,
+        };
       }
-      return resolveFieldLabelZh(snap, raw);
+      const resolvedSingle = resolveFieldLabelZh(snap, raw);
+      const isRawEng = !resolvedSingle || (resolvedSingle === raw && /^[a-z][a-z0-9_]*$/i.test(raw));
+      return {
+        text: isRawEng ? "受限范围" : resolvedSingle,
+        valKey: raw,
+        isFallbackDim: isRawEng,
+      };
+    }
+
+    function formatClearanceTagZh(snap, tag) {
+      return formatClearanceTagDetail(snap, tag).text;
+    }
+
+    function formatClearanceTagsZh(snap, tags) {
+      const parsed = (Array.isArray(tags) ? tags : [])
+        .map((t) => formatClearanceTagDetail(snap, t))
+        .filter((d) => Boolean(d.text));
+      const namedValKeys = new Set(
+        parsed.filter((d) => !d.isFallbackDim && d.valKey).map((d) => d.valKey)
+      );
+      const out = [];
+      const seen = new Set();
+      for (const d of parsed) {
+        if (d.isFallbackDim && d.valKey && namedValKeys.has(d.valKey)) continue;
+        if (seen.has(d.text)) continue;
+        seen.add(d.text);
+        out.push(d.text);
+      }
+      return out;
     }
 
     function roleConfidentialityInfo(snap, roleName) {
@@ -503,6 +779,28 @@ window.__ModuleLoader__.load({
         );
       }
       return jsx("span", { className: "oo-badge oo-badge-neutral", children: "🔒 保密字段脱敏" }, keyStr);
+    }
+
+    function shouldAppendYuanUnit(fieldName, label) {
+      const lbl = String(label || "").trim();
+      if (
+        /([（(][^）)]*[）)]|(?:元|￥|¥|%|折|率|天|小时|分钟|次|个|台|名|人数|单数|件|片|颗|套|批))$/.test(
+          lbl
+        )
+      ) {
+        return false;
+      }
+      const combined = `${String(fieldName || "")} ${lbl}`;
+      if (
+        /(?:数量|需求量|领用量|分派量|出库量|库存|余量|配额|件数|批次|天数|小时|分钟|次数|人数|单数|不良数|合格数|抽检数|权重|比例|系数|得分|评分|qty|quantity|count|stock|balance|pieces|units|days|hours|minutes|weight|volume|ratio|rate|score|quota)/i.test(
+          combined
+        )
+      ) {
+        return false;
+      }
+      return /(?:金额|费用|报价|总价|总额|实收|应收|优惠|定金|押金|工时费|配件费|材料费|维修费|挂号费|诊疗费|服务费|加工费|手续费|违约金|滞纳金|运费|收费|货款|退款|单价|价格|(?:^|[^a-z0-9])(?:amount|fee|price|cost|discount|paid|yuan|money|revenue|budget)(?:$|[^a-z0-9]))/i.test(
+        combined
+      );
     }
 
     function renderInlineMd(txt, keyPrefix) {
@@ -643,7 +941,12 @@ window.__ModuleLoader__.load({
                               jsx(
                                 "td",
                                 {
-                                  style: { padding: "5px 8px", fontSize: "12px", whiteSpace: "normal" },
+                                  style: {
+                                    padding: "5px 8px",
+                                    fontSize: "12px",
+                                    whiteSpace: ci === 0 && headers.length <= 3 ? "nowrap" : "normal",
+                                    ...(ci === 0 && headers.length <= 3 ? { width: "1%" } : {}),
+                                  },
                                   children: renderInlineMd(row[ci] ?? "", `${keyPrefix}-td-${i}-${ri}-${ci}`),
                                 },
                                 `td-${ri}-${ci}`
@@ -826,22 +1129,37 @@ window.__ModuleLoader__.load({
         (f) =>
           f.name !== pk &&
           !f.is_status_field &&
+          !f.is_actor_ref &&
           !f.link_target &&
           !isFieldMasked(f) &&
           (f.type === "string" || f.type === "str") &&
           !/(^|_)(id|code|no|num)$/i.test(String(f.name || "")) &&
           !/(编号|单号|代码|编码)/.test(String(f.display_label || ""))
       );
+      const isExcludedTitle = (f) =>
+        /(备注|说明|原因|结论|详情|记录|意见|评语|审批|审核|反馈|紧急|优先级|note|memo|remark|reason|desc|opinion|comment|feedback|review|urgency|priority)/i.test(
+          `${f.name} ${f.display_label || ""}`
+        );
+      const isSemanticTitle = (f) =>
+        /(name|title|subject|label|model|plate|customer|summary|姓名|名称|称谓|标题|主题|车牌|品名|型号|客户|故障|摘要|事由|标签名)/i.test(
+          `${f.name} ${f.display_label || ""}`
+        );
       const nonIdCandidates = candidateFields.filter((f) => {
+        if (isExcludedTitle(f)) return false;
         const v = String(match[f.name] ?? "").trim();
-        return Boolean(v) && v !== idStr && v !== "***" && !/^[A-Z]{2,8}[-_]\d+$/i.test(v);
+        return (
+          Boolean(v) &&
+          v !== idStr &&
+          v !== "***" &&
+          !/^[A-Z]{2,8}[-_]\d+$/i.test(v) &&
+          !/^act[-_]/i.test(v)
+        );
       });
+      const declPreferred = otDef.title_field
+        ? nonIdCandidates.find((f) => f.name === otDef.title_field)
+        : null;
       const preferred =
-        nonIdCandidates.find((f) =>
-          /(name|title|label|desc|summary|model|姓名|名称|称谓|标题|故障|车牌|品名|型号|描述|事由)/i.test(
-            `${f.name} ${f.display_label || ""}`
-          )
-        ) || nonIdCandidates[0];
+        declPreferred || nonIdCandidates.find((f) => isSemanticTitle(f)) || null;
       if (!preferred) return idStr;
       const rawName = String(match[preferred.name] ?? "").trim();
       if (!rawName || rawName === idStr || rawName === "***") return idStr;
@@ -857,6 +1175,242 @@ window.__ModuleLoader__.load({
         (r) => String(r?.[preferred.name] ?? "").trim() === rawName
       ).length;
       return sameNameCount > 1 ? `${shortName} (${idStr})` : shortName;
+    }
+
+    function formatLinkedRecordValue(snap, targetOtName, rawVal, currentActor, includeId = false) {
+      if (rawVal === null || rawVal === undefined || rawVal === "") return "—";
+      if (Array.isArray(rawVal)) {
+        const cleanIds = rawVal.map((x) => String(x ?? "").trim()).filter(Boolean);
+        if (cleanIds.length === 0) return "—";
+        return cleanIds
+          .map((id) => resolveLinkedRecordLabel(snap, targetOtName, id, currentActor, includeId))
+          .join("、");
+      }
+      return resolveLinkedRecordLabel(snap, targetOtName, String(rawVal), currentActor, includeId);
+    }
+
+    function getPydanticSchemaFormat(pSchema) {
+      if (!pSchema || typeof pSchema !== "object") return "";
+      const direct = String(pSchema.format || "").trim();
+      if (direct === "date" || direct === "date-time" || direct === "time") return direct;
+      if (Array.isArray(pSchema.anyOf)) {
+        for (const br of pSchema.anyOf) {
+          if (!br || typeof br !== "object" || br.type === "null") continue;
+          const bf = String(br.format || "").trim();
+          if (bf === "date" || bf === "date-time" || bf === "time") return bf;
+        }
+      }
+      return "";
+    }
+
+    function getPydanticActorRefMeta(pSchema) {
+      if (!pSchema || typeof pSchema !== "object") return null;
+      if (pSchema.property_kind === "actor_ref") {
+        return { isActorRef: true, actorRole: String(pSchema.actor_role || "").trim() };
+      }
+      if (Array.isArray(pSchema.anyOf)) {
+        for (const br of pSchema.anyOf) {
+          if (!br || typeof br !== "object" || br.type === "null") continue;
+          if (br.property_kind === "actor_ref") {
+            return { isActorRef: true, actorRole: String(br.actor_role || "").trim() };
+          }
+        }
+      }
+      return null;
+    }
+
+    function schemaAllowsNull(pSchema) {
+      return Boolean(
+        pSchema &&
+          typeof pSchema === "object" &&
+          Array.isArray(pSchema.anyOf) &&
+          pSchema.anyOf.some((b) => b && b.type === "null")
+      );
+    }
+
+    function toTemporalInputValue(raw, fmt) {
+      const s = String(raw ?? "").trim();
+      if (!s) return "";
+      if (fmt === "date") {
+        const m = /^(\d{4}-\d{2}-\d{2})/.exec(s);
+        return m ? m[1] : s;
+      }
+      if (fmt === "date-time") {
+        const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(s);
+        return m ? `${m[1]}T${m[2]}` : s;
+      }
+      if (fmt === "time") {
+        const m = /^(\d{2}:\d{2})/.exec(s);
+        return m ? m[1] : s;
+      }
+      return s;
+    }
+
+    function formatTemporalDisplay(raw) {
+      if (typeof raw !== "string") return String(raw ?? "");
+      const s = raw.trim();
+      const mZero = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::00(?:\.0+)?)?(?:Z|[+-]\d{2}:\d{2})?$/.exec(
+        s
+      );
+      if (mZero) return `${mZero[1]} ${mZero[2]}`;
+      const mSec = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/.exec(
+        s
+      );
+      if (mSec) return `${mSec[1]} ${mSec[2]}`;
+      const mTime = /^(\d{2}:\d{2}):00$/.exec(s);
+      if (mTime) return mTime[1];
+      if (raw.includes("***MASKED***")) {
+        if (s === "***MASKED***") return "🔒 仅授权可见";
+        return raw
+          .replace(/\s*\*\*\*MASKED\*\*\*(?:[\s,，、;；/|·\-]*\*\*\*MASKED\*\*\*)*/g, "（🔒 仅授权可见）")
+          .replace(/（🔒 仅授权可见）\s+/g, "（🔒 仅授权可见）");
+      }
+      return raw;
+    }
+
+    function nowForTemporalFormat(fmt) {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const ymd = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      if (fmt === "date") return ymd;
+      if (fmt === "time") return hm;
+      if (fmt === "date-time") return `${ymd}T${hm}`;
+      return "";
+    }
+
+    function resolveActorDisplayName(snap, actorId, includeRole = false) {
+      const idStr = String(actorId ?? "").trim();
+      if (!idStr || !snap) return idStr;
+      const pool = [...(snap.demo_actors || []), ...(snap.mounted_actors || [])];
+      const match = pool.find((a) => String(a?.actor_id || "") === idStr);
+      if (!match) return idStr;
+      const dname = String(match.display_name || idStr).trim();
+      if (includeRole && match.role_label) return `${dname}（${match.role_label}）`;
+      return dname;
+    }
+
+    function resolveRefSchema(schemaObj, defs) {
+      if (!schemaObj || typeof schemaObj !== "object" || !defs || typeof defs !== "object") {
+        return null;
+      }
+      const tryRef = (refStr) => {
+        const m = String(refStr || "").match(/^#\/\$defs\/([^/]+)$/);
+        if (!m) return null;
+        const defName = m[1];
+        const target = defs[defName];
+        if (target && target.type === "object" && target.properties && typeof target.properties === "object") {
+          return { name: defName, schema: target };
+        }
+        return null;
+      };
+      if (schemaObj.$ref) return tryRef(schemaObj.$ref);
+      if (Array.isArray(schemaObj.anyOf)) {
+        for (const sub of schemaObj.anyOf) {
+          if (sub && sub.$ref) {
+            const hit = tryRef(sub.$ref);
+            if (hit) return hit;
+          }
+        }
+      }
+      if (schemaObj.type === "object" && schemaObj.properties && typeof schemaObj.properties === "object") {
+        return { name: String(schemaObj.title || ""), schema: schemaObj };
+      }
+      return null;
+    }
+
+    function resolveArrayRefSchema(schemaObj, defs) {
+      if (!schemaObj || typeof schemaObj !== "object") return null;
+      const tryItems = (arrSchema) => {
+        if (!arrSchema || arrSchema.type !== "array" || !arrSchema.items) return null;
+        return resolveRefSchema(arrSchema.items, defs);
+      };
+      const direct = tryItems(schemaObj);
+      if (direct) return direct;
+      if (Array.isArray(schemaObj.anyOf)) {
+        for (const sub of schemaObj.anyOf) {
+          const hit = tryItems(sub);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+
+    function resolveVoSubfieldLabelZh(snap, vtName, subKey, subSchema) {
+      if (!subKey) return "";
+      const vts = Array.isArray(snap?.value_types) ? snap.value_types : [];
+      if (vtName) {
+        const matchedVt = vts.find((vt) => vt && vt.name === vtName);
+        const vf = matchedVt?.fields?.find((f) => f && f.name === subKey);
+        if (vf?.display_label && vf.display_label !== subKey) return vf.display_label;
+      }
+      for (const vt of vts) {
+        const vf = vt?.fields?.find((f) => f && f.name === subKey);
+        if (vf?.display_label && vf.display_label !== subKey) return vf.display_label;
+      }
+      const ov = vtName ? snap?.display?.field_overrides?.[`${vtName}.${subKey}`] : "";
+      if (ov && ov !== subKey) return ov;
+      const fromSnap = resolveFieldLabelZh(snap, subKey, null);
+      if (fromSnap && fromSnap !== subKey) return fromSnap;
+      const st = String(subSchema?.title || "").trim();
+      if (st && st !== subKey && /[^\x00-\x7f]/.test(st)) return st;
+      return subKey;
+    }
+
+    function formatDisplayValue(snap, rawVal, isActorRef = false, vtName = "") {
+      if (rawVal === null || rawVal === undefined) return "";
+      if (typeof rawVal === "boolean") return rawVal ? "是" : "否";
+      if (Array.isArray(rawVal)) {
+        if (rawVal.length === 0) return "—";
+        const parts = rawVal
+          .map((item) => formatDisplayValue(snap, item, isActorRef, vtName))
+          .filter((x) => x !== "" && x !== "—");
+        return parts.length > 0 ? parts.join("；") : "—";
+      }
+      if (typeof rawVal === "object") {
+        const entries = Object.entries(rawVal);
+        if (entries.length === 0) return "—";
+        const strVals = entries
+          .map(([, v]) => (typeof v === "string" ? v.trim() : ""))
+          .filter(Boolean);
+        if (strVals.length > 0 && strVals.every((sv) => sv === "***" || /^\*+(?:masked)?\*+$/i.test(sv))) {
+          return "🔒 仅授权可见";
+        }
+        const parts = [];
+        for (const [k, v] of entries) {
+          if (v === null || v === undefined || v === "") continue;
+          const subLbl = resolveVoSubfieldLabelZh(snap, vtName, k, null);
+          const subDisp = formatDisplayValue(snap, v, false, "");
+          if (subDisp !== "") parts.push(`${subLbl}: ${subDisp}`);
+        }
+        return parts.length > 0 ? parts.join(" · ") : "—";
+      }
+      const s = String(rawVal);
+      if (isActorRef) return resolveActorDisplayName(snap, s);
+      const trimmed = s.trim();
+      if (/^(?:act|agt)-[a-z0-9_-]+$/i.test(trimmed)) {
+        return resolveActorDisplayName(snap, trimmed);
+      }
+      return formatTemporalDisplay(s);
+    }
+
+    function getActorRefOptions(snap, actorRole) {
+      if (!snap) return [];
+      const extRoleSet = new Set(
+        (snap.roles || []).filter((r) => r.kind === "external").map((r) => r.name)
+      );
+      const roleFilter = String(actorRole || "").trim();
+      const seen = new Set();
+      const out = [];
+      for (const a of snap.demo_actors || []) {
+        const aid = String(a?.actor_id || "").trim();
+        if (!aid || aid === "act-admin" || a.role === "admin" || extRoleSet.has(a.role)) continue;
+        if (roleFilter && a.role !== roleFilter) continue;
+        if (seen.has(aid)) continue;
+        seen.add(aid);
+        out.push(a);
+      }
+      return out;
     }
 
     function computeLayeredDomainLayout(objectTypes, links) {
@@ -1036,11 +1590,31 @@ window.__ModuleLoader__.load({
       let topBypassCount = 0;
       let botBypassCount = 0;
       let maxEdgePillW = 84;
+      let hasAnySelfLoop = false;
+      let hasTopRowSelfLoop = false;
       for (const lnk of links || []) {
         const src = lnk.source;
         const dst = lnk.target;
-        if (!byName[src] || !byName[dst] || src === dst) continue;
-        const lbl = String(lnk.display_label || lnk.field || "");
+        if (!byName[src] || !byName[dst]) continue;
+        if (src === dst) {
+          hasAnySelfLoop = true;
+          if ((colPosMap[src]?.rowIdx ?? 0) === 0) hasTopRowSelfLoop = true;
+          continue;
+        }
+        const rawLbl = String(lnk.display_label || lnk.field || "");
+        const dstOtObj = byName[dst];
+        const childDisp = dstOtObj?.display_label || rawLbl || "明细";
+        const fullLbl = lnk.composition
+          ? childDisp.endsWith("明细")
+            ? `一对多 · ${childDisp}`
+            : `一对多 · ${childDisp}明细`
+          : rawLbl;
+        const lbl =
+          fullLbl.length > 14
+            ? lnk.composition && fullLbl.endsWith("明细")
+              ? `${fullLbl.slice(0, 11)}…明细`
+              : `${fullLbl.slice(0, 13)}…`
+            : fullLbl;
         const pw = Math.max(52, measureSvgTextPx(lbl, 11) + 22);
         if (pw > maxEdgePillW) maxEdgePillW = pw;
         if (Math.abs(layer[src] - layer[dst]) >= 2) {
@@ -1061,16 +1635,17 @@ window.__ModuleLoader__.load({
       );
       const boxW = Math.max(176, Math.min(284, maxTitleW));
       const boxH = 58;
-      const colGap = Math.max(276, boxW + maxEdgePillW + 58);
-      const rowGap = 92;
+      const colGap = Math.max(276, boxW + maxEdgePillW + 96);
+      const rowGap = hasAnySelfLoop ? 120 : 92;
       const padX = Math.max(128, Math.ceil(boxW / 2 + 38));
 
       const headerBottom = numCols >= 2 ? 36 : 8;
       const topBypassStartY = headerBottom + 24;
+      const selfLoopTopPad = hasTopRowSelfLoop ? 44 : 0;
       const minNodeTop =
-        topBypassCount > 0
+        (topBypassCount > 0
           ? topBypassStartY + (topBypassCount - 1) * 32 + 28
-          : headerBottom + 22;
+          : headerBottom + 22) + selfLoopTopPad;
 
       const width = Math.max(660, padX * 2 + (numCols - 1) * colGap);
       const nodesSpanH = (maxRows - 1) * rowGap;
@@ -1090,12 +1665,15 @@ window.__ModuleLoader__.load({
         ...Object.values(coords).map((pt) => pt.y + boxH / 2)
       );
       const botBypassStartY = maxNodeBottom + 36;
-      const height = Math.max(
-        250,
-        botBypassCount > 0
-          ? botBypassStartY + (botBypassCount - 1) * 38 + 34
-          : maxNodeBottom + 28
-      );
+      const height =
+        maxRows <= 1 && botBypassCount === 0
+          ? Math.max(176, maxNodeBottom + 32)
+          : Math.max(
+              240,
+              botBypassCount > 0
+                ? botBypassStartY + (botBypassCount - 1) * 38 + 34
+                : maxNodeBottom + 28
+            );
       return {
         nodes: list,
         coords,
@@ -1289,7 +1867,7 @@ window.__ModuleLoader__.load({
       };
 
       const placePillOnCubic = (sx, sy, c1x, c1y, c2x, c2y, ex, ey, pw, ph = 21, preferredTs) => {
-        const tList = preferredTs || [0.5, 0.42, 0.58, 0.34, 0.66, 0.28, 0.72];
+        const tList = preferredTs || [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.2, 0.8];
         for (const t of tList) {
           const cx = cubicPt(t, sx, c1x, c2x, ex);
           const cy = cubicPt(t, sy, c1y, c2y, ey);
@@ -1305,10 +1883,24 @@ window.__ModuleLoader__.load({
             return { lx: cx, ly: cy };
           }
         }
+        // Keep pill closely anchored near curve midpoint (max +/-26px vertical shift) rather than drifting off-canvas
         const midX = cubicPt(0.5, sx, c1x, c2x, ex);
         const midY = cubicPt(0.5, sy, c1y, c2y, ey);
-        const freeY = placeFreePill(midX, midY, pw, ph);
-        return { lx: midX, ly: freeY };
+        for (const dy of [-14, 14, -26, 26]) {
+          const cy = midY + dy;
+          if (cy - ph / 2 < 12) continue;
+          const box = {
+            left: midX - pw / 2 - 4,
+            right: midX + pw / 2 + 4,
+            top: cy - ph / 2 - 3,
+            bottom: cy + ph / 2 + 3,
+          };
+          if (!occupiedBoxes.some((ob) => boxIntersects(box, ob))) {
+            occupiedBoxes.push(box);
+            return { lx: midX, ly: cy };
+          }
+        }
+        return { lx: midX, ly: midY };
       };
 
       const pairCount = {};
@@ -1362,17 +1954,23 @@ window.__ModuleLoader__.load({
         const pKey = u < v ? `${u}:${v}` : `${v}:${u}`;
         const k = pairCount[pKey] || 0;
         pairCount[pKey] = k + 1;
+        const isCompLink = Boolean(lnk.composition);
         const rawLbl = String(lnk.display_label || lnk.field || "");
         const srcOtObj = (snapshot?.object_types || []).find((o) => o.name === u);
         const dstOtObj = (snapshot?.object_types || []).find((o) => o.name === v);
-        // Since the visual arrow flows upstream (target u) -> downstream (source v),
-        // flip child-to-parent possessive/redundant labels (like 「所属车主」 or 「客户」) into natural left-to-right 「关联车辆」
+        const baseLbl = rawLbl;
+        const childDisp = dstOtObj?.display_label || baseLbl || "明细";
+        const fullLbl = isCompLink
+          ? childDisp.endsWith("明细")
+            ? `一对多 · ${childDisp}`
+            : `一对多 · ${childDisp}明细`
+          : baseLbl;
         const lbl =
-          dstOtObj?.display_label &&
-          (/^所属/.test(rawLbl) ||
-            (srcOtObj?.display_label && rawLbl === srcOtObj.display_label))
-            ? `关联${dstOtObj.display_label}`
-            : rawLbl;
+          fullLbl.length > 14
+            ? isCompLink && fullLbl.endsWith("明细")
+              ? `${fullLbl.slice(0, 11)}…明细`
+              : `${fullLbl.slice(0, 13)}…`
+            : fullLbl;
         const pillW = Math.max(52, measureSvgTextPx(lbl, 11) + 22);
         const pillH = 21;
 
@@ -1468,17 +2066,25 @@ window.__ModuleLoader__.load({
         }
 
         const active = selectedOt && (selectedOt === src || selectedOt === dst);
+        const edgeOpacity = selectedOt && !active ? 0.58 : 1;
+        const strokeColor = isCompLink
+          ? active
+            ? "#6d28d9"
+            : "#7c3aed"
+          : active
+            ? "#2563eb"
+            : "#94a3b8";
         edgeEls.push(
           jsxs(
-            "g",
+            Fragment,
             {
-              style: { opacity: selectedOt && !active ? 0.32 : 1 },
               children: [
                 jsx("path", {
                   d: dAttr,
                   fill: "none",
-                  stroke: active ? "#2563eb" : "#94a3b8",
-                  strokeWidth: active ? 2.2 : 1.6,
+                  stroke: strokeColor,
+                  strokeWidth: isCompLink ? (active ? 2.6 : 2.1) : active ? 2.2 : 1.6,
+                  opacity: edgeOpacity,
                   markerEnd: active ? "url(#oo-arr-act)" : "url(#oo-arr)",
                 }),
                 lbl
@@ -1490,19 +2096,24 @@ window.__ModuleLoader__.load({
                           width: pillW,
                           height: pillH,
                           rx: 10.5,
-                          fill: active ? "#eff6ff" : "#ffffff",
+                          opacity: edgeOpacity,
+                          fill: isCompLink ? "#f5f3ff" : active ? "#eff6ff" : "#ffffff",
                           fillOpacity: 0.98,
-                          stroke: active ? "#2563eb" : "#cbd5e1",
-                          strokeWidth: active ? 1.5 : 1,
+                          stroke: isCompLink ? "#c4b5fd" : active ? "#2563eb" : "#cbd5e1",
+                          strokeWidth: active || isCompLink ? 1.5 : 1,
                         }),
                         jsx("text", {
                           x: lx,
                           y: ly + 3.8,
                           textAnchor: "middle",
                           fontSize: "11",
-                          fontWeight: active ? "700" : "600",
-                          fill: active ? "#1d4ed8" : "#334155",
-                          children: lbl,
+                          opacity: edgeOpacity,
+                          fontWeight: active || isCompLink ? "700" : "600",
+                          fill: isCompLink ? "#5b21b6" : active ? "#1d4ed8" : "#334155",
+                          children: [
+                            lbl,
+                            fullLbl !== lbl ? jsx("title", { children: fullLbl }) : null,
+                          ],
                         }),
                       ],
                     })
@@ -1514,29 +2125,158 @@ window.__ModuleLoader__.load({
         );
       });
 
+      const selfLoopLinks = (snapshot?.links || [])
+        .map((lnk, idx) => ({ lnk, idx }))
+        .filter(({ lnk }) => coords[lnk.source] && lnk.source === lnk.target);
+      const selfLoopIdxMap = {};
+      selfLoopLinks.forEach(({ lnk, idx }) => {
+        const src = lnk.source;
+        const k = selfLoopIdxMap[src] || 0;
+        selfLoopIdxMap[src] = k + 1;
+        const pt = coords[src];
+        const topY = pt.y - boxH / 2;
+        const loopH = 38 + k * 24;
+        const dAttr = `M ${pt.x - 28} ${topY} C ${pt.x - 48} ${topY - loopH}, ${pt.x + 48} ${topY - loopH}, ${pt.x + 28} ${topY}`;
+        const fullLbl = String(lnk.display_label || lnk.field || "自关联");
+        const lbl = fullLbl.length > 14 ? `${fullLbl.slice(0, 13)}…` : fullLbl;
+        const pillW = Math.max(52, measureSvgTextPx(lbl, 11) + 22);
+        const pillH = 21;
+        const lx = pt.x;
+        const ly = topY - loopH + 6;
+        occupiedBoxes.push({
+          left: lx - pillW / 2 - 4,
+          right: lx + pillW / 2 + 4,
+          top: ly - pillH / 2 - 3,
+          bottom: ly + pillH / 2 + 3,
+        });
+        const active = selectedOt === src;
+        const edgeOpacity = selectedOt && !active ? 0.58 : 1;
+        const strokeColor = active ? "#2563eb" : "#94a3b8";
+        edgeEls.push(
+          jsxs(
+            Fragment,
+            {
+              children: [
+                jsx("path", {
+                  d: dAttr,
+                  fill: "none",
+                  stroke: strokeColor,
+                  strokeWidth: active ? 2.2 : 1.6,
+                  opacity: edgeOpacity,
+                  "data-oo-self-loop": `${src}:${lnk.field || idx}`,
+                  markerEnd: active ? "url(#oo-arr-act)" : "url(#oo-arr)",
+                }),
+                lbl
+                  ? jsxs(Fragment, {
+                      children: [
+                        jsx("rect", {
+                          x: lx - pillW / 2,
+                          y: ly - 10.5,
+                          width: pillW,
+                          height: pillH,
+                          rx: 10.5,
+                          opacity: edgeOpacity,
+                          fill: active ? "#eff6ff" : "#ffffff",
+                          fillOpacity: 0.98,
+                          stroke: active ? "#2563eb" : "#cbd5e1",
+                          strokeWidth: active ? 1.5 : 1,
+                        }),
+                        jsx("text", {
+                          x: lx,
+                          y: ly + 3.8,
+                          textAnchor: "middle",
+                          fontSize: "11",
+                          opacity: edgeOpacity,
+                          fontWeight: active ? "700" : "600",
+                          fill: active ? "#1d4ed8" : "#334155",
+                          children: [
+                            lbl,
+                            fullLbl !== lbl ? jsx("title", { children: fullLbl }) : null,
+                          ],
+                        }),
+                      ],
+                    })
+                  : null,
+              ],
+            },
+            `self-edge-${idx}`
+          )
+        );
+      });
+
       const height = Math.max(baseHeight, maxRenderedBottom);
+
+      const nodeByName = {};
+      const parentNames = {};
+      const childNames = {};
+      const hasCompParent = {};
+      for (const ot of nodes) {
+        nodeByName[ot.name] = ot;
+        parentNames[ot.name] = [];
+        childNames[ot.name] = [];
+        hasCompParent[ot.name] = false;
+      }
+      for (const lnk of snapshot?.links || []) {
+        const src = lnk?.source;
+        const dst = lnk?.target;
+        if (!nodeByName[src] || !nodeByName[dst] || src === dst) continue;
+        if (!parentNames[src].includes(dst)) parentNames[src].push(dst);
+        if (!childNames[dst].includes(src)) childNames[dst].push(src);
+        if (lnk?.composition) hasCompParent[src] = true;
+      }
+      const isMasterLike = {};
+      for (let pass = 0; pass <= nodes.length; pass++) {
+        let changed = false;
+        for (const ot of nodes) {
+          const n = ot.name;
+          if (isMasterLike[n]) continue;
+          const stCntN = Object.keys(ot.transitions || {}).length;
+          const transEdgeCntN = Object.values(ot.transitions || {}).reduce(
+            (acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0),
+            0
+          );
+          const isSimpleOrStateless = stCntN < 2 || (stCntN <= 3 && transEdgeCntN <= 4);
+          if (!isSimpleOrStateless || hasCompParent[n]) continue;
+          const pList = parentNames[n];
+          if (pList.length === 0) {
+            isMasterLike[n] = true;
+            changed = true;
+          } else if (childNames[n].length > 0 && pList.every((p) => isMasterLike[p])) {
+            isMasterLike[n] = true;
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
 
       const nodeEls = nodes.map((ot) => {
         const pt = coords[ot.name];
         const isSel = selectedOt === ot.name;
         const stCnt = Object.keys(ot.transitions || {}).length;
-        const transEdgeCnt = Object.values(ot.transitions || {}).reduce(
-          (acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0),
-          0
-        );
         const fldCnt = (ot.fields || []).length;
         const otCol = layer[ot.name] ?? 0;
-        const isSmallResourceState = otCol === 0 && stCnt <= 3 && transEdgeCnt <= 4;
-        const sub =
-          stCnt >= 2
-            ? isSmallResourceState
-              ? `资源状态 · ${stCnt}个状态 · ${fldCnt}项字段`
-              : `业务流程 · ${stCnt}个状态 · ${fldCnt}项字段`
-            : otCol === 0
-              ? `基础档案 · ${fldCnt}项字段`
-              : otCol >= numCols - 1 && numCols >= 3
-                ? `衍生记录 · ${fldCnt}项字段`
-                : `关联记录 · ${fldCnt}项字段`;
+        const masterLike = Boolean(isMasterLike[ot.name]);
+        const archLbl = String(ot.archetype_label || "").trim();
+        const isCompChild = Boolean(hasCompParent[ot.name]);
+        const sub = archLbl
+          ? stCnt >= 2
+            ? `${archLbl} · ${stCnt}个状态 · ${fldCnt}项字段`
+            : `${archLbl} · ${fldCnt}项字段`
+          : isCompChild
+            ? stCnt >= 2
+              ? `明细子表 · ${stCnt}个状态 · ${fldCnt}项字段`
+              : `明细子表 · ${fldCnt}项字段`
+            : ot.append_only
+              ? `只追加事实 · ${fldCnt}项字段`
+              : stCnt >= 2
+                ? masterLike
+                  ? `资源状态 · ${stCnt}个状态 · ${fldCnt}项字段`
+                  : `业务流程 · ${stCnt}个状态 · ${fldCnt}项字段`
+                : masterLike
+                  ? `基础档案 · ${fldCnt}项字段`
+                  : otCol >= numCols - 1 && numCols >= 3
+                    ? `衍生记录 · ${fldCnt}项字段`
+                    : `关联记录 · ${fldCnt}项字段`;
         return jsxs(
           "g",
           {
@@ -2867,8 +3607,105 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function DomainObjectInspector({ ot, snapshot, onClose }) {
+    const PYDANTIC_BASIC_TYPE_OPTIONS = [
+      { value: "str", label: "文本" },
+      { value: "int", label: "整数" },
+      { value: "float", label: "小数" },
+      { value: "Decimal", label: "高精度小数" },
+      { value: "bool", label: "是 / 否" },
+      { value: "date", label: "日期" },
+      { value: "datetime", label: "日期时间" },
+      { value: "time", label: "时刻" },
+      { value: "UUID", label: "唯一标识" },
+      { value: "AnyUrl", label: "网址链接" },
+      { value: "list[str]", label: "文本列表" },
+      { value: "dict[str, Any]", label: "扩展属性" },
+    ];
+
+    const RELATION_FIELD_TYPE_OPTIONS = [
+      { value: "object_ref", label: "关联对象（单选）" },
+      { value: "object_ref_multi", label: "关联对象（多选）" },
+      { value: "child_detail", label: "子明细（一对多）" },
+    ];
+
+    const PERSON_FIELD_TYPE_OPTIONS = [
+      { value: "actor_ref", label: "内部岗位人员" },
+    ];
+
+    const PYDANTIC_FIELD_TYPE_OPTIONS = [
+      ...PYDANTIC_BASIC_TYPE_OPTIONS,
+      ...RELATION_FIELD_TYPE_OPTIONS,
+      ...PERSON_FIELD_TYPE_OPTIONS,
+    ];
+
+    const PYDANTIC_NEUTRAL_BACKFILL_TYPES = new Set([
+      "str",
+      "int",
+      "float",
+      "Decimal",
+      "bool",
+      "list[str]",
+      "dict[str, Any]",
+    ]);
+
+    function formatPydanticTypeLabel(f, otLabels, roles, vtByName) {
+      if (f?.link_target) {
+        const tgtLbl = otLabels?.[f.link_target] || f.link_target;
+        if (f.link_composition) return `归属主表 · ${tgtLbl}`;
+        if (f.link_multiple) return `关联多选 · ${tgtLbl}`;
+        return `关联单选 · ${tgtLbl}`;
+      }
+      if (f?.value_type) {
+        const vtObj = vtByName?.[f.value_type];
+        const vtLbl = vtObj?.display_label || f.value_type_label || f.value_type;
+        return f.value_multiple || f.multiple ? `复合值列表 · ${vtLbl}` : `复合值 · ${vtLbl}`;
+      }
+      const rawType = String(f?.type || "str").trim();
+      const baseTypeStr = rawType.replace(/\s*\|\s*None$/i, "").trim();
+      const normType =
+        baseTypeStr === "dict[str, typing.Any]" ? "dict[str, Any]" : baseTypeStr;
+      if (f?.is_actor_ref || normType === "ActorRef" || normType.startsWith("ActorRef[")) {
+        const rName = String(f?.actor_role || "");
+        const rObj = (roles || []).find((r) => r.name === rName);
+        const rLbl = rObj ? (rObj.display_label || rName) : rName;
+        return rLbl ? `内部岗位人员 · ${rLbl}` : "内部岗位人员";
+      }
+      const opt = PYDANTIC_FIELD_TYPE_OPTIONS.find((o) => o.value === normType);
+      return opt ? opt.label : normType;
+    }
+
+    function DomainObjectInspector({ ot, snapshot, onClose, baseUrl, onSnapUpdated, onSelectOt }) {
       const [subTab, setSubTab] = useState("actions");
+      const [addOpen, setAddOpen] = useState(false);
+      const [newLabelZh, setNewLabelZh] = useState("");
+      const [newFieldName, setNewFieldName] = useState("");
+      const [newFieldType, setNewFieldType] = useState("str");
+      const [newActorRole, setNewActorRole] = useState("");
+      const [newTargetOt, setNewTargetOt] = useState("");
+      const [newIsSecurityTag, setNewIsSecurityTag] = useState(false);
+      const [newChildMode, setNewChildMode] = useState("new");
+      const [newRequired, setNewRequired] = useState(true);
+      const [newDefaultVal, setNewDefaultVal] = useState("");
+      const [newBackfillVal, setNewBackfillVal] = useState("");
+      const [newBackfillMulti, setNewBackfillMulti] = useState([]);
+      const [newNonNegative, setNewNonNegative] = useState(false);
+      const [confirmDeleteField, setConfirmDeleteField] = useState("");
+      const [confirmDetachChild, setConfirmDetachChild] = useState("");
+      const [busyFieldOp, setBusyFieldOp] = useState(false);
+      const [fieldErr, setFieldErr] = useState("");
+      const [fieldNotice, setFieldNotice] = useState("");
+
+      useEffect(() => {
+        setConfirmDeleteField("");
+        setConfirmDetachChild("");
+        setNewTargetOt("");
+        setNewIsSecurityTag(false);
+        setNewBackfillVal("");
+        setNewBackfillMulti([]);
+        setFieldErr("");
+        setFieldNotice("");
+      }, [ot?.name]);
+
       if (!ot) return null;
       const transMap = ot?.transitions || {};
       const stLabels = snapshot?.status_labels || {};
@@ -2916,6 +3753,8 @@ window.__ModuleLoader__.load({
       const inLinks = (snapshot?.links || []).filter((l) => l.target === ot.name);
       const otLabels = {};
       for (const o of snapshot?.object_types || []) otLabels[o.name] = o.display_label;
+      const vtByName = {};
+      for (const vt of snapshot?.value_types || []) vtByName[vt.name] = vt;
 
       return jsxs("div", {
         className: "oo-inspector",
@@ -2931,6 +3770,20 @@ window.__ModuleLoader__.load({
                     className: "oo-card-title",
                     children: `业务对象详情 · ${ot.display_label}`,
                   }),
+                  ot.archetype_label
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-info",
+                        "data-oo-ot-archetype": ot.archetype || ot.archetype_label,
+                        children: ot.archetype_label,
+                      })
+                    : null,
+                  ot.append_only
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-neutral",
+                        "data-oo-ot-append-only": "true",
+                        children: "只追加不可改",
+                      })
+                    : null,
                   ot.security_tag_fields?.length
                     ? jsx("span", {
                         className: "oo-badge oo-badge-info",
@@ -3110,69 +3963,1158 @@ window.__ModuleLoader__.load({
                 })
             : null,
           subTab === "fields"
-            ? jsx("table", {
-                className: "oo-table",
-                children: [
-                  jsx("thead", {
-                    children: jsxs("tr", {
+            ? (() => {
+                const canEditFields = Boolean(baseUrl);
+                const internalRoles = (snapshot?.roles || []).filter(
+                  (r) => r.kind !== "external" && r.name !== "admin"
+                );
+                const selectableRoles =
+                  internalRoles.length > 0
+                    ? internalRoles
+                    : (snapshot?.roles || []).filter((r) => r.kind !== "external");
+                const existingRecordCount = Number(ot.record_count || 0);
+                const isRelationRef =
+                  newFieldType === "object_ref" || newFieldType === "object_ref_multi";
+                const isChildDetail = newFieldType === "child_detail";
+                const allDomainOts = (snapshot?.object_types || []).filter(
+                  (o) => o.name !== "WorkItem"
+                );
+                const nonSelfOts = allDomainOts.filter((o) => o.name !== ot.name);
+                const orderedRefTargetOts = [
+                  ...nonSelfOts,
+                  ...allDomainOts.filter((o) => o.name === ot.name),
+                ];
+                const candidateTargetOts = isChildDetail
+                  ? nonSelfOts
+                  : orderedRefTargetOts;
+                const effectiveTargetOt =
+                  newTargetOt && candidateTargetOts.some((o) => o.name === newTargetOt)
+                    ? newTargetOt
+                    : candidateTargetOts[0]?.name || "";
+                const targetOtObj =
+                  candidateTargetOts.find((o) => o.name === effectiveTargetOt) || null;
+                const targetExistingRows =
+                  effectiveTargetOt
+                    ? snapshot?.visible_records_by_type?.[effectiveTargetOt] || []
+                    : [];
+                const parentExistingRows =
+                  snapshot?.visible_records_by_type?.[ot.name] || [];
+                const childTargetExistingCount = isChildDetail
+                  ? Number(targetOtObj?.record_count || 0)
+                  : 0;
+                const needsExplicitBackfill =
+                  !isChildDetail &&
+                  newRequired &&
+                  existingRecordCount > 0 &&
+                  !PYDANTIC_NEUTRAL_BACKFILL_TYPES.has(newFieldType);
+                const reverseChildDetails =
+                  Array.isArray(ot.child_details) && ot.child_details.length > 0
+                    ? ot.child_details
+                    : (snapshot?.links || [])
+                        .filter(
+                          (l) =>
+                            l.target === ot.name &&
+                            l.source !== "WorkItem" &&
+                            Boolean(l.composition)
+                        )
+                        .map((l) => ({
+                          child_object_type: l.source,
+                          child_display_label: otLabels[l.source] || l.source,
+                          child_field_name: l.field,
+                          display_label: l.display_label || l.field,
+                          required: Boolean(l.required ?? true),
+                        }));
+                const secTagSet = new Set(ot.security_tag_fields || []);
+
+                const submitAddField = async () => {
+                  if (!baseUrl || busyFieldOp) return;
+                  const cleanLabel = newLabelZh.trim();
+                  if (!(isChildDetail && newChildMode === "existing") && !cleanLabel) {
+                    setFieldErr(
+                      isChildDetail ? "请填写新建子对象的中文名称" : "请填写字段中文名称"
+                    );
+                    return;
+                  }
+                  let payload;
+                  if (isRelationRef) {
+                    if (!effectiveTargetOt) {
+                      setFieldErr("请选择要关联的目标业务对象");
+                      return;
+                    }
+                    payload = {
+                      op: "add",
+                      object_type: ot.name,
+                      label_zh: cleanLabel,
+                      field_type: newFieldType,
+                      target_object_type: effectiveTargetOt,
+                      required: Boolean(newRequired),
+                      is_security_tag: newFieldType === "object_ref" && Boolean(newIsSecurityTag),
+                    };
+                    if (newFieldName.trim()) {
+                      payload.field_name = newFieldName.trim();
+                    }
+                    if (newRequired && existingRecordCount > 0) {
+                      if (newFieldType === "object_ref_multi") {
+                        if (!newBackfillMulti || newBackfillMulti.length === 0) {
+                          setFieldErr(`当前已有 ${existingRecordCount} 条历史记录，请至少勾选 1 个默认关联目标`);
+                          return;
+                        }
+                        payload.backfill_value = [...newBackfillMulti];
+                      } else {
+                        if (!newBackfillVal) {
+                          setFieldErr(`当前已有 ${existingRecordCount} 条历史记录，请先选择 1 个默认关联目标`);
+                          return;
+                        }
+                        payload.backfill_value = newBackfillVal;
+                      }
+                    }
+                  } else if (isChildDetail) {
+                    payload = {
+                      op: "add",
+                      object_type: ot.name,
+                      field_type: "child_detail",
+                      child_mode: newChildMode,
+                    };
+                    if (newChildMode === "existing") {
+                      if (!effectiveTargetOt) {
+                        setFieldErr("暂无其他已有业务对象可设为子明细");
+                        return;
+                      }
+                      payload.target_object_type = effectiveTargetOt;
+                      if (cleanLabel) payload.label_zh = cleanLabel;
+                      if (newFieldName.trim()) payload.field_name = newFieldName.trim();
+                      if (childTargetExistingCount > 0) {
+                        if (!newBackfillVal) {
+                          setFieldErr(
+                            `子对象「${targetOtObj?.display_label || effectiveTargetOt}」已有历史明细数据，请先选择 1 条主记录作为它们的默认所属对象`
+                          );
+                          return;
+                        }
+                        payload.backfill_value = newBackfillVal;
+                      }
+                    } else {
+                      payload.new_child_label_zh = cleanLabel;
+                      if (newFieldName.trim()) {
+                        payload.new_child_name = newFieldName.trim();
+                      }
+                    }
+                  } else {
+                    payload = {
+                      op: "add",
+                      object_type: ot.name,
+                      label_zh: cleanLabel,
+                      field_type: newFieldType,
+                      required: Boolean(newRequired),
+                      non_negative: Boolean(newNonNegative),
+                    };
+                    if (newFieldName.trim()) {
+                      payload.field_name = newFieldName.trim();
+                    }
+                    if (newFieldType === "actor_ref") {
+                      payload.actor_role = newActorRole || (selectableRoles[0]?.name || "");
+                    }
+                    if (!newRequired && newDefaultVal !== "") {
+                      if (newFieldType === "bool") {
+                        payload.default = newDefaultVal === "true";
+                      } else {
+                        payload.default = newDefaultVal;
+                      }
+                    }
+                    if (newRequired && existingRecordCount > 0 && newBackfillVal !== "") {
+                      payload.backfill_value =
+                        newFieldType === "bool" ? newBackfillVal === "true" : newBackfillVal;
+                    }
+                  }
+                  setBusyFieldOp(true);
+                  setFieldErr("");
+                  setFieldNotice("");
+                  try {
+                    const resp = await fetch(`${baseUrl}/api/builder/studio/fields`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(payload),
+                    });
+                    const res = await resp.json();
+                    if (!resp.ok || res.ok === false) {
+                      setFieldErr(res.business_hint || res.error || res.message || "添加字段失败");
+                      return;
+                    }
+                    setNewLabelZh("");
+                    setNewFieldName("");
+                    setNewDefaultVal("");
+                    setNewBackfillVal("");
+                    setNewBackfillMulti([]);
+                    setNewIsSecurityTag(false);
+                    setNewNonNegative(false);
+                    setAddOpen(false);
+                    const bfCnt = Number(res.backfilled_records || 0);
+                    if (isChildDetail) {
+                      setFieldNotice(
+                        `已建立子明细「${res.child_display_label || cleanLabel}」（一对多），可点击下方「去配字段 →」继续补充子明细字段`
+                      );
+                    } else {
+                      setFieldNotice(
+                        `已新增${res.required ? "必填" : "可选"}字段「${cleanLabel}」${bfCnt > 0 ? `（已自动回填 ${bfCnt} 条存量记录）` : ""}`
+                      );
+                    }
+                    if (onSnapUpdated && res.studio_snapshot) {
+                      onSnapUpdated(res.studio_snapshot);
+                    }
+                  } catch (err) {
+                    setFieldErr(err?.message || "添加字段请求失败");
+                  } finally {
+                    setBusyFieldOp(false);
+                  }
+                };
+
+                const submitDeleteField = async (fname) => {
+                  if (!baseUrl || busyFieldOp || !fname) return;
+                  setBusyFieldOp(true);
+                  setFieldErr("");
+                  setFieldNotice("");
+                  try {
+                    const resp = await fetch(`${baseUrl}/api/builder/studio/fields`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        op: "remove",
+                        object_type: ot.name,
+                        field_name: fname,
+                      }),
+                    });
+                    const res = await resp.json();
+                    if (!resp.ok || res.ok === false) {
+                      setFieldErr(res.business_hint || res.error || res.message || "删除字段失败");
+                      return;
+                    }
+                    setConfirmDeleteField("");
+                    setFieldNotice(`已删除字段「${resolveFieldLabelZh(snapshot, fname, ot) || fname}」`);
+                    if (onSnapUpdated && res.studio_snapshot) {
+                      onSnapUpdated(res.studio_snapshot);
+                    }
+                  } catch (err) {
+                    setFieldErr(err?.message || "删除字段请求失败");
+                  } finally {
+                    setBusyFieldOp(false);
+                  }
+                };
+
+                const submitDetachChild = async (childOtName, childFieldName, childLabel) => {
+                  if (!baseUrl || busyFieldOp || !childOtName || !childFieldName) return;
+                  setBusyFieldOp(true);
+                  setFieldErr("");
+                  setFieldNotice("");
+                  try {
+                    const resp = await fetch(`${baseUrl}/api/builder/studio/fields`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        op: "remove",
+                        object_type: ot.name,
+                        detach_child_object_type: childOtName,
+                        field_name: childFieldName,
+                      }),
+                    });
+                    const res = await resp.json();
+                    if (!resp.ok || res.ok === false) {
+                      setFieldErr(res.business_hint || res.error || res.message || "解除归属失败");
+                      return;
+                    }
+                    setConfirmDetachChild("");
+                    const preservedRowsCnt =
+                      res.studio_snapshot?.visible_counts_by_type?.[childOtName] ??
+                      (res.studio_snapshot?.visible_records_by_type?.[childOtName] || []).length;
+                    setFieldNotice(
+                      `已取消「${childLabel || childOtName}」与「${ot.display_label}」的主从关联（仅移除了关联字段，${
+                        preservedRowsCnt > 0
+                          ? `原「${childLabel || childOtName}」的 ${preservedRowsCnt} 条历史台账数据已完整保留、未被删除`
+                          : `「${childLabel || childOtName}」对象已保留为独立台账`
+                      }，后续可随时重新挂回）`
+                    );
+                    if (onSnapUpdated && res.studio_snapshot) {
+                      onSnapUpdated(res.studio_snapshot);
+                    }
+                  } catch (err) {
+                    setFieldErr(err?.message || "解除归属请求失败");
+                  } finally {
+                    setBusyFieldOp(false);
+                  }
+                };
+
+      return jsxs(Fragment, {
+                  children: [
+                    jsxs("div", {
+                      style: {
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: "8px",
+                        marginBottom: "8px",
+                      },
                       children: [
-                        jsx("th", { children: "字段名称" }),
-                        jsx("th", { children: "数据类型" }),
-                        jsx("th", { children: "保护与标记" }),
+                        jsx("span", {
+                          style: { fontSize: "12px", color: "#64748b" },
+                          children:
+                            existingRecordCount > 0
+                              ? `当前共 ${(ot.fields || []).length} 个字段（台账已有 ${existingRecordCount} 条业务数据）；主键与状态字段受保护不可删除`
+                              : "支持基础数据类型、业务对象关联及一对多子明细配置",
+                        }),
+                        canEditFields
+                          ? jsx("button", {
+                              type: "button",
+                              className: "oo-btn oo-btn-primary",
+                              style: { padding: "4px 10px", fontSize: "12px" },
+                              "data-oo-open-add-field": "true",
+                              disabled: busyFieldOp,
+                              onClick: () => {
+                                setAddOpen((v) => !v);
+                                setFieldErr("");
+                              },
+                              children: addOpen ? "收起新增表单" : "＋ 添加字段",
+                            })
+                          : null,
                       ],
                     }),
-                  }),
-                  jsx("tbody", {
-                    children: (ot.fields || []).map((f) =>
-                      jsxs(
-                        "tr",
-                        {
+                    fieldErr
+                      ? jsx("div", {
+                          "data-oo-field-error": "true",
+                          style: {
+                            marginBottom: "8px",
+                            padding: "6px 10px",
+                            borderRadius: "6px",
+                            background: "#fef2f2",
+                            border: "1px solid #fecaca",
+                            color: "#b91c1c",
+                            fontSize: "12px",
+                          },
+                          children: fieldErr,
+                        })
+                      : null,
+                    fieldNotice
+                      ? jsx("div", {
+                          "data-oo-field-notice": "true",
+                          style: {
+                            marginBottom: "8px",
+                            padding: "6px 10px",
+                            borderRadius: "6px",
+                            background: "#ecfdf5",
+                            border: "1px solid #a7f3d0",
+                            color: "#047857",
+                            fontSize: "12px",
+                          },
+                          children: fieldNotice,
+                        })
+                      : null,
+                    canEditFields && addOpen
+                      ? jsxs("div", {
+                          "data-oo-add-field-form": "true",
+                          style: {
+                            marginBottom: "10px",
+                            padding: "10px 12px",
+                            borderRadius: "8px",
+                            border: "1px solid #cbd5e1",
+                            background: "#f8fafc",
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+                            gap: "8px 10px",
+                            alignItems: "end",
+                          },
                           children: [
-                            jsx("td", {
-                              children: jsx("strong", {
-                                children:
-                                  f.is_primary_key && (!f.display_label || f.display_label === f.name)
-                                    ? `${ot.display_label}编号`
-                                    : resolveFieldLabelZh(snapshot, f.name, ot),
-                              }),
-                            }),
-                            jsx("td", {
-                              children: f.link_target
-                                ? `关联 → ${otLabels[f.link_target] || f.link_target}`
-                                : { str: "文本", int: "整数", float: "数值", bool: "是/否" }[f.type] || f.type,
-                            }),
-                            jsxs("td", {
+                            jsxs("div", {
                               children: [
-                                f.is_primary_key
-                                  ? jsx("span", {
-                                      className: "oo-badge oo-badge-neutral",
-                                      style: { marginRight: "4px" },
-                                      children: "唯一编号",
-                                    })
-                                  : null,
-                                f.is_status_field
-                                  ? jsx("span", {
-                                      className: "oo-badge oo-badge-info",
-                                      style: { marginRight: "4px" },
-                                      children: "状态字段",
-                                    })
-                                  : null,
-                                f.masked
-                                  ? jsx("span", {
-                                      className: "oo-badge oo-badge-warn",
-                                      children: `🔒 仅 ${(f.masked_allowed_labels || []).join("、")} 可见完整内容`,
-                                    })
-                                  : null,
+                                jsx("div", {
+                                  style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                  children: "数据类型",
+                                }),
+                                jsxs("select", {
+                                  className: "oo-select",
+                                  "data-oo-add-field-type": "true",
+                                  value: newFieldType,
+                                  onChange: (e) => {
+                                    setNewFieldType(e.target.value);
+                                    setNewDefaultVal("");
+                                    setNewBackfillVal("");
+                                    setNewBackfillMulti([]);
+                                    setNewTargetOt("");
+                                    setNewIsSecurityTag(false);
+                                    setFieldErr("");
+                                  },
+                                  children: [
+                                    jsx(
+                                      "optgroup",
+                                      {
+                                        label: "常用基础类型",
+                                        children: PYDANTIC_BASIC_TYPE_OPTIONS.map((opt) =>
+                                          jsx("option", { value: opt.value, children: opt.label }, opt.value)
+                                        ),
+                                      },
+                                      "grp-basic"
+                                    ),
+                                    jsx(
+                                      "optgroup",
+                                      {
+                                        label: "关联其他业务对象",
+                                        children: RELATION_FIELD_TYPE_OPTIONS.map((opt) =>
+                                          jsx("option", { value: opt.value, children: opt.label }, opt.value)
+                                        ),
+                                      },
+                                      "grp-rel"
+                                    ),
+                                    jsx(
+                                      "optgroup",
+                                      {
+                                        label: "关联内部人员",
+                                        children: PERSON_FIELD_TYPE_OPTIONS.map((opt) =>
+                                          jsx("option", { value: opt.value, children: opt.label }, opt.value)
+                                        ),
+                                      },
+                                      "grp-person"
+                                    ),
+                                  ],
+                                }),
+                              ],
+                            }),
+                            isChildDetail
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: "子对象来源",
+                                    }),
+                                    jsxs("div", {
+                                      className: "oo-seg",
+                                      children: [
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "oo-seg-btn",
+                                          "data-oo-child-mode-new": "true",
+                                          "data-active": String(newChildMode === "new"),
+                                          onClick: () => {
+                                            setNewChildMode("new");
+                                            setNewBackfillVal("");
+                                            setFieldErr("");
+                                          },
+                                          children: "新建子对象",
+                                        }),
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "oo-seg-btn",
+                                          "data-oo-child-mode-existing": "true",
+                                          "data-active": String(newChildMode === "existing"),
+                                          onClick: () => {
+                                            setNewChildMode("existing");
+                                            setNewBackfillVal("");
+                                            setFieldErr("");
+                                          },
+                                          children: "选择已有对象",
+                                        }),
+                                      ],
+                                    }),
+                                  ],
+                                })
+                              : null,
+                            jsxs("div", {
+                              children: [
+                                jsx("div", {
+                                  style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                  children:
+                                    isChildDetail && newChildMode === "new"
+                                      ? "子对象中文名*"
+                                      : isChildDetail && newChildMode === "existing"
+                                        ? `归属关系名称（可选，默认「所属${ot.display_label}」）`
+                                        : "字段名称（中文）*",
+                                }),
+                                jsx("input", {
+                                  type: "text",
+                                  className: "oo-input",
+                                  "data-oo-add-field-label": "true",
+                                  placeholder:
+                                    isChildDetail && newChildMode === "new"
+                                      ? `例如：${ot.display_label}明细`
+                                      : isChildDetail
+                                        ? `所属${ot.display_label}`
+                                        : isRelationRef
+                                          ? "例如：订购物料、关联客户"
+                                          : "例如：税率、官网链接",
+                                  value: newLabelZh,
+                                  onChange: (e) => setNewLabelZh(e.target.value),
+                                }),
+                              ],
+                            }),
+                            jsxs("div", {
+                              children: [
+                                jsx("div", {
+                                  style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                  children:
+                                    isChildDetail && newChildMode === "new"
+                                      ? "子对象英文标识（可选）"
+                                      : "英文标识（可选）",
+                                }),
+                                jsx("input", {
+                                  type: "text",
+                                  className: "oo-input",
+                                  "data-oo-add-field-name": "true",
+                                  placeholder: "留空自动生成",
+                                  value: newFieldName,
+                                  onChange: (e) => setNewFieldName(e.target.value),
+                                }),
+                              ],
+                            }),
+                            isRelationRef || (isChildDetail && newChildMode === "existing")
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: isChildDetail ? "目标子对象*" : "关联目标业务对象*",
+                                    }),
+                                    candidateTargetOts.length === 0
+                                      ? jsx("div", {
+                                          style: { fontSize: "12px", color: "#b91c1c", padding: "6px 0" },
+                                          children: "暂无可选的已有业务对象",
+                                        })
+                                      : jsx("select", {
+                                          className: "oo-select",
+                                          "data-oo-add-field-target-ot": "true",
+                                          value: effectiveTargetOt,
+                                          onChange: (e) => {
+                                            setNewTargetOt(e.target.value);
+                                            setNewBackfillVal("");
+                                            setNewBackfillMulti([]);
+                                          },
+                                          children: candidateTargetOts.map((o) =>
+                                            jsx(
+                                              "option",
+                                              {
+                                                value: o.name,
+                                                children:
+                                                  o.name === ot.name
+                                                    ? `${o.display_label}（自关联）`
+                                                    : o.display_label || o.name,
+                                              },
+                                              o.name
+                                            )
+                                          ),
+                                        }),
+                                  ],
+                                })
+                              : null,
+                            newFieldType === "actor_ref"
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: "限定内部岗位",
+                                    }),
+                                    jsxs("select", {
+                                      className: "oo-select",
+                                      "data-oo-add-field-actor-role": "true",
+                                      value: newActorRole || (selectableRoles[0]?.name || ""),
+                                      onChange: (e) => setNewActorRole(e.target.value),
+                                      children: [
+                                        jsx("option", { value: "", children: "任意内部岗位" }),
+                                        ...selectableRoles.map((r) =>
+                                          jsx(
+                                            "option",
+                                            { value: r.name, children: r.display_label || r.name },
+                                            r.name
+                                          )
+                                        ),
+                                      ],
+                                    }),
+                                  ],
+                                })
+                              : null,
+                            !isChildDetail
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: "字段约束",
+                                    }),
+                                    jsxs("div", {
+                                      className: "oo-seg",
+                                      children: [
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "oo-seg-btn",
+                                          "data-oo-add-field-required-true": "true",
+                                          "data-active": String(newRequired === true),
+                                          onClick: () => setNewRequired(true),
+                                          children: "必填",
+                                        }),
+                                        jsx("button", {
+                                          type: "button",
+                                          className: "oo-seg-btn",
+                                          "data-oo-add-field-required-false": "true",
+                                          "data-active": String(newRequired === false),
+                                          onClick: () => setNewRequired(false),
+                                          children: "可选",
+                                        }),
+                                      ],
+                                    }),
+                                  ],
+                                })
+                              : null,
+                            newFieldType === "object_ref"
+                              ? jsxs("label", {
+                                  style: {
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "5px",
+                                    fontSize: "12px",
+                                    color: "#334155",
+                                    paddingBottom: "6px",
+                                    cursor: "pointer",
+                                  },
+                                  children: [
+                                    jsx("input", {
+                                      type: "checkbox",
+                                      "data-oo-add-field-rls": "true",
+                                      checked: newIsSecurityTag,
+                                      onChange: (e) => setNewIsSecurityTag(e.target.checked),
+                                    }),
+                                    "按此字段隔离不同人员可见数据",
+                                  ],
+                                })
+                              : null,
+                            !isChildDetail && !isRelationRef && !newRequired
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: "默认值（留空则为空值）",
+                                    }),
+                                    newFieldType === "bool"
+                                      ? jsxs("select", {
+                                          className: "oo-select",
+                                          "data-oo-add-field-default": "true",
+                                          value: newDefaultVal,
+                                          onChange: (e) => setNewDefaultVal(e.target.value),
+                                          children: [
+                                            jsx("option", { value: "", children: "空值" }),
+                                            jsx("option", { value: "true", children: "是" }),
+                                            jsx("option", { value: "false", children: "否" }),
+                                          ],
+                                        })
+                                      : jsx("input", {
+                                          type:
+                                            newFieldType === "date"
+                                              ? "date"
+                                              : newFieldType === "datetime"
+                                                ? "datetime-local"
+                                                : newFieldType === "time"
+                                                  ? "time"
+                                                  : "text",
+                                          className: "oo-input",
+                                          "data-oo-add-field-default": "true",
+                                          placeholder:
+                                            newFieldType === "list[str]"
+                                              ? "逗号分隔或 JSON 数组"
+                                              : newFieldType === "dict[str, Any]"
+                                                ? 'JSON 对象，如 {"k":"v"}'
+                                                : "留空即为空值",
+                                          value: newDefaultVal,
+                                          onChange: (e) => setNewDefaultVal(e.target.value),
+                                        }),
+                                  ],
+                                })
+                              : null,
+                            isRelationRef && newRequired && existingRecordCount > 0
+                              ? jsxs("div", {
+                                  style: { gridColumn: newFieldType === "object_ref_multi" ? "1 / -1" : undefined },
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: `为已有 ${existingRecordCount} 条数据指定默认关联目标*`,
+                                    }),
+                                    targetExistingRows.length === 0
+                                      ? jsx("div", {
+                                          style: { fontSize: "11.5px", color: "#b91c1c" },
+                                          children: `目标对象「${targetOtObj?.display_label || effectiveTargetOt}」暂无可用记录，请先录入目标记录或切换为「可选」`,
+                                        })
+                                      : newFieldType === "object_ref_multi"
+                                        ? jsx("div", {
+                                            "data-oo-add-field-backfill-multi": "true",
+                                            style: { display: "flex", flexWrap: "wrap", gap: "5px" },
+                                            children: targetExistingRows.map((tr) => {
+                                              const tpk = String(
+                                                tr[targetOtObj?.primary_key || "id"] ?? ""
+                                              );
+                                              const isSel = newBackfillMulti.includes(tpk);
+                                              return jsx(
+                                                "button",
+                                                {
+                                                  type: "button",
+                                                  className: isSel ? "oo-btn oo-btn-primary" : "oo-btn",
+                                                  style: { padding: "2px 8px", fontSize: "11.5px" },
+                                                  onClick: () =>
+                                                    setNewBackfillMulti((prev) =>
+                                                      prev.includes(tpk)
+                                                        ? prev.filter((x) => x !== tpk)
+                                                        : [...prev, tpk]
+                                                    ),
+                                                  children: `${isSel ? "✓ " : ""}${resolveLinkedRecordLabel(
+                                                    snapshot,
+                                                    effectiveTargetOt,
+                                                    tpk,
+                                                    null,
+                                                    true
+                                                  )}`,
+                                                },
+                                                tpk
+                                              );
+                                            }),
+                                          })
+                                        : jsxs("select", {
+                                            className: "oo-select",
+                                            "data-oo-add-field-backfill": "true",
+                                            value: newBackfillVal,
+                                            onChange: (e) => setNewBackfillVal(e.target.value),
+                                            children: [
+                                              jsx("option", { value: "", children: "请选择默认关联目标..." }),
+                                              ...targetExistingRows.map((tr) => {
+                                                const tpk = String(
+                                                  tr[targetOtObj?.primary_key || "id"] ?? ""
+                                                );
+                                                return jsx(
+                                                  "option",
+                                                  {
+                                                    value: tpk,
+                                                    children: resolveLinkedRecordLabel(
+                                                      snapshot,
+                                                      effectiveTargetOt,
+                                                      tpk,
+                                                      null,
+                                                      true
+                                                    ),
+                                                  },
+                                                  tpk
+                                                );
+                                              }),
+                                            ],
+                                          }),
+                                  ],
+                                })
+                              : null,
+                            isChildDetail && newChildMode === "existing" && childTargetExistingCount > 0
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: `为已有 ${childTargetExistingCount} 条明细指定默认所属${ot.display_label}*`,
+                                    }),
+                                    parentExistingRows.length === 0
+                                      ? jsx("div", {
+                                          style: { fontSize: "11.5px", color: "#b91c1c" },
+                                          children: `主表「${ot.display_label}」暂无记录可关联，请先新增主表记录`,
+                                        })
+                                      : jsxs("select", {
+                                          className: "oo-select",
+                                          "data-oo-add-field-backfill": "true",
+                                          value: newBackfillVal,
+                                          onChange: (e) => setNewBackfillVal(e.target.value),
+                                          children: [
+                                            jsx("option", { value: "", children: `请选择所属${ot.display_label}...` }),
+                                            ...parentExistingRows.map((pr) => {
+                                              const ppk = String(pr[ot.primary_key || "id"] ?? "");
+                                              return jsx(
+                                                "option",
+                                                {
+                                                  value: ppk,
+                                                  children: resolveLinkedRecordLabel(
+                                                    snapshot,
+                                                    ot.name,
+                                                    ppk,
+                                                    null,
+                                                    true
+                                                  ),
+                                                },
+                                                ppk
+                                              );
+                                            }),
+                                          ],
+                                        }),
+                                  ],
+                                })
+                              : null,
+                            !isChildDetail && !isRelationRef && newRequired && existingRecordCount > 0
+                              ? jsxs("div", {
+                                  children: [
+                                    jsx("div", {
+                                      style: { fontSize: "11px", color: "#475569", marginBottom: "3px" },
+                                      children: needsExplicitBackfill
+                                        ? `已有 ${existingRecordCount} 条数据默认填充值*`
+                                        : `已有 ${existingRecordCount} 条数据默认值（留空将自动填充）`,
+                                    }),
+                                    jsx("input", {
+                                      type:
+                                        newFieldType === "date"
+                                          ? "date"
+                                          : newFieldType === "datetime"
+                                            ? "datetime-local"
+                                            : newFieldType === "time"
+                                              ? "time"
+                                              : "text",
+                                      className: "oo-input",
+                                      "data-oo-add-field-backfill": "true",
+                                      placeholder: needsExplicitBackfill ? "请填写已有记录的默认值" : "留空自动填充",
+                                      value: newBackfillVal,
+                                      onChange: (e) => setNewBackfillVal(e.target.value),
+                                    }),
+                                  ],
+                                })
+                              : null,
+                            newFieldType === "int" ||
+                            newFieldType === "float" ||
+                            newFieldType === "Decimal"
+                              ? jsxs("label", {
+                                  style: {
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "5px",
+                                    fontSize: "12px",
+                                    color: "#334155",
+                                    paddingBottom: "6px",
+                                    cursor: "pointer",
+                                  },
+                                  children: [
+                                    jsx("input", {
+                                      type: "checkbox",
+                                      "data-oo-add-field-nonneg": "true",
+                                      checked: newNonNegative,
+                                      onChange: (e) => setNewNonNegative(e.target.checked),
+                                    }),
+                                    "不允许为负数",
+                                  ],
+                                })
+                              : null,
+                            isChildDetail
+                              ? jsx("div", {
+                                  style: { gridColumn: "1 / -1", fontSize: "11.5px", color: "#5b21b6" },
+                                  children: `💡 将在子对象上建立必填的「所属${ot.display_label}」主表归属；保存后可点击下方「去配字段 →」继续给子明细补充业务字段。`,
+                                })
+                              : null,
+                            jsxs("div", {
+                              style: { display: "flex", gap: "6px", justifyContent: "flex-end" },
+                              children: [
+                                jsx("button", {
+                                  type: "button",
+                                  className: "oo-btn",
+                                  "data-oo-cancel-add-field": "true",
+                                  onClick: () => {
+                                    setAddOpen(false);
+                                    setFieldErr("");
+                                  },
+                                  children: "取消",
+                                }),
+                                jsx("button", {
+                                  type: "button",
+                                  className: "oo-btn oo-btn-primary",
+                                  "data-oo-submit-add-field": "true",
+                                  disabled: busyFieldOp,
+                                  onClick: submitAddField,
+                                  children: busyFieldOp ? "提交中..." : "确认添加",
+                                }),
                               ],
                             }),
                           ],
-                        },
-                        f.name
-                      )
-                    ),
-                  }),
-                ],
-              })
+                        })
+                      : null,
+                    jsxs("table", {
+                      className: "oo-table",
+                      children: [
+                        jsx("thead", {
+                          children: jsxs("tr", {
+                            children: [
+                              jsx("th", { children: "字段名称" }),
+                              jsx("th", { children: "数据类型" }),
+                              jsx("th", { children: "必填 / 可选" }),
+                              jsx("th", { children: "保护与标记" }),
+                              canEditFields ? jsx("th", { children: "操作" }) : null,
+                            ],
+                          }),
+                        }),
+                        jsx("tbody", {
+                          children: [
+                            ...(ot.fields || []).map((f) => {
+                              const isProtected = Boolean(f.is_primary_key || f.is_status_field);
+                              return jsxs(
+                                "tr",
+                                {
+                                  children: [
+                                    jsx("td", {
+                                      children: jsx("strong", {
+                                        children:
+                                          f.is_primary_key && (!f.display_label || f.display_label === f.name)
+                                            ? `${ot.display_label}编号`
+                                            : resolveFieldLabelZh(snapshot, f.name, ot),
+                                      }),
+                                    }),
+                                    jsx("td", {
+                                      children: f?.value_type
+                                        ? jsxs("div", {
+                                            children: [
+                                              jsx("div", {
+                                                children: formatPydanticTypeLabel(
+                                                  f,
+                                                  otLabels,
+                                                  snapshot?.roles,
+                                                  vtByName
+                                                ),
+                                              }),
+                                              vtByName[f.value_type]?.fields?.length
+                                                ? jsx("div", {
+                                                    className: "oo-muted",
+                                                    style: { fontSize: "11px", marginTop: "2px" },
+                                                    "data-oo-value-subfields": f.value_type,
+                                                    children: `子字段：${vtByName[f.value_type].fields
+                                                      .map(
+                                                        (vf) =>
+                                                          (vf.display_label && vf.display_label !== vf.name
+                                                            ? vf.display_label
+                                                            : null) ||
+                                                          snapshot?.display?.field_overrides?.[
+                                                            `${f.value_type}.${vf.name}`
+                                                          ] ||
+                                                          snapshot?.display?.fields?.[vf.name] ||
+                                                          resolveFieldLabelZh(snapshot, vf.name, null) ||
+                                                          vf.name
+                                                      )
+                                                      .join("、")}`,
+                                                  })
+                                                : jsx("div", {
+                                                    className: "oo-muted",
+                                                    style: { fontSize: "11px", marginTop: "2px" },
+                                                    "data-oo-value-subfields": f.value_type,
+                                                    children: "复合值字段",
+                                                  }),
+                                            ],
+                                          })
+                                        : formatPydanticTypeLabel(f, otLabels, snapshot?.roles, vtByName),
+                                    }),
+                                    jsx("td", {
+                                      children: f.required
+                                        ? jsx("span", {
+                                            className: "oo-badge oo-badge-err",
+                                            "data-oo-field-required": "true",
+                                            children: "必填",
+                                          })
+                                        : jsx("span", {
+                                            className: "oo-badge oo-badge-neutral",
+                                            "data-oo-field-required": "false",
+                                            children: "可选",
+                                          }),
+                                    }),
+                                    jsxs("td", {
+                                      children: [
+                                        f.is_primary_key
+                                          ? jsx("span", {
+                                              className: "oo-badge oo-badge-neutral",
+                                              style: { marginRight: "4px" },
+                                              children: "唯一编号",
+                                            })
+                                          : null,
+                                        f.is_status_field
+                                          ? jsx("span", {
+                                              className: "oo-badge oo-badge-info",
+                                              style: { marginRight: "4px" },
+                                              children: "状态字段",
+                                            })
+                                          : null,
+                                        f.link_composition
+                                          ? jsx("span", {
+                                              className: "oo-badge oo-badge-info",
+                                              style: { marginRight: "4px" },
+                                              children: "🧩 归属主表",
+                                            })
+                                          : null,
+                                        secTagSet.has(f.name)
+                                          ? jsx("span", {
+                                              className: "oo-badge oo-badge-warn",
+                                              style: { marginRight: "4px" },
+                                              children: "🔒 隔离标签",
+                                            })
+                                          : null,
+                                        f.masked
+                                          ? jsx("span", {
+                                              className: "oo-badge oo-badge-warn",
+                                              children: `🔒 仅 ${(f.masked_allowed_labels || []).join("、")} 可见完整内容`,
+                                            })
+                                          : null,
+                                      ],
+                                    }),
+                                    canEditFields
+                                      ? jsx("td", {
+                                          children: isProtected
+                                            ? jsx("span", {
+                                                style: { color: "#94a3b8", fontSize: "11.5px" },
+                                                children: "受保护",
+                                              })
+                                            : confirmDeleteField === f.name
+                                              ? jsxs("div", {
+                                                  style: { display: "inline-flex", gap: "4px" },
+                                                  children: [
+                                                    jsx("button", {
+                                                      type: "button",
+                                                      className: "oo-btn",
+                                                      style: {
+                                                        padding: "2px 7px",
+                                                        fontSize: "11.5px",
+                                                        borderColor: "#ef4444",
+                                                        color: "#dc2626",
+                                                      },
+                                                      "data-oo-confirm-delete-field": f.name,
+                                                      disabled: busyFieldOp,
+                                                      onClick: () => submitDeleteField(f.name),
+                                                      children: "确认删除",
+                                                    }),
+                                                    jsx("button", {
+                                                      type: "button",
+                                                      className: "oo-btn",
+                                                      style: { padding: "2px 7px", fontSize: "11.5px" },
+                                                      onClick: () => setConfirmDeleteField(""),
+                                                      children: "取消",
+                                                    }),
+                                                  ],
+                                                })
+                                              : jsx("button", {
+                                                  type: "button",
+                                                  className: "oo-btn",
+                                                  style: { padding: "2px 8px", fontSize: "11.5px" },
+                                                  "data-oo-delete-field": f.name,
+                                                  disabled: busyFieldOp,
+                                                  onClick: () => {
+                                                    setConfirmDeleteField(f.name);
+                                                    setFieldErr("");
+                                                  },
+                                                  children: "删除",
+                                                }),
+                                        })
+                                      : null,
+                                  ],
+                                },
+                                f.name
+                              );
+                            }),
+                            ...reverseChildDetails.map((cd) => {
+                              const detachKey = `${cd.child_object_type}:${cd.child_field_name}`;
+                              return jsxs(
+                                "tr",
+                                {
+                                  "data-oo-child-detail-row": cd.child_object_type,
+                                  style: { background: "#faf5ff" },
+                                  children: [
+                                    jsx("td", {
+                                      children: jsxs("div", {
+                                        children: [
+                                          jsx("strong", {
+                                            children: `📑 ${cd.child_display_label || cd.child_object_type}`,
+                                          }),
+                                          jsx("div", {
+                                            style: { fontSize: "11px", color: "#64748b" },
+                                            children: `明细所属字段：${cd.display_label || cd.child_field_name}`,
+                                          }),
+                                        ],
+                                      }),
+                                    }),
+                                    jsx("td", {
+                                      children: `子明细（一对多）→ ${cd.child_display_label || cd.child_object_type}`,
+                                    }),
+                                    jsx("td", {
+                                      children: jsx("span", {
+                                        className: "oo-badge oo-badge-info",
+                                        children: "一对多",
+                                      }),
+                                    }),
+                                    jsx("td", {
+                                      children: jsx("span", {
+                                        className: "oo-badge oo-badge-info",
+                                        children: "🧩 主从明细",
+                                      }),
+                                    }),
+                                    canEditFields
+                                      ? jsxs("td", {
+                                          children: [
+                                            jsx("button", {
+                                              type: "button",
+                                              className: "oo-btn",
+                                              style: {
+                                                padding: "2px 8px",
+                                                fontSize: "11.5px",
+                                                marginRight: "5px",
+                                                color: "#5b21b6",
+                                                borderColor: "#c4b5fd",
+                                              },
+                                              "data-oo-goto-child-ot": cd.child_object_type,
+                                              onClick: () =>
+                                                onSelectOt && onSelectOt(cd.child_object_type),
+                                              children: "去配字段 →",
+                                            }),
+                                            confirmDetachChild === detachKey
+                                              ? jsxs("span", {
+                                                  style: { display: "inline-flex", alignItems: "center", gap: "4px", flexWrap: "wrap" },
+                                                  children: [
+                                                    jsx("span", {
+                                                      style: { fontSize: "11px", color: "#64748b" },
+                                                      children: "仅移除关联字段，保留已有数据",
+                                                    }),
+                                                    jsx("button", {
+                                                      type: "button",
+                                                      className: "oo-btn",
+                                                      style: {
+                                                        padding: "2px 7px",
+                                                        fontSize: "11.5px",
+                                                        borderColor: "#ef4444",
+                                                        color: "#dc2626",
+                                                      },
+                                                      "data-oo-confirm-detach-child": cd.child_object_type,
+                                                      disabled: busyFieldOp,
+                                                      onClick: () =>
+                                                        submitDetachChild(
+                                                          cd.child_object_type,
+                                                          cd.child_field_name,
+                                                          cd.child_display_label
+                                                        ),
+                                                      children: "确认取消",
+                                                    }),
+                                                    jsx("button", {
+                                                      type: "button",
+                                                      className: "oo-btn",
+                                                      style: { padding: "2px 7px", fontSize: "11.5px" },
+                                                      onClick: () => setConfirmDetachChild(""),
+                                                      children: "放弃",
+                                                    }),
+                                                  ],
+                                                })
+                                              : jsx("button", {
+                                                  type: "button",
+                                                  className: "oo-btn",
+                                                  title: "仅取消主从关系，不删除该对象及已有历史数据",
+                                                  style: { padding: "2px 8px", fontSize: "11.5px" },
+                                                  "data-oo-detach-child": cd.child_object_type,
+                                                  disabled: busyFieldOp,
+                                                  onClick: () => {
+                                                    setConfirmDetachChild(detachKey);
+                                                    setFieldErr("");
+                                                  },
+                                                  children: "取消主从关联",
+                                                }),
+                                          ],
+                                        })
+                                      : null,
+                                  ],
+                                },
+                                `child-${detachKey}`
+                              );
+                            }),
+                          ],
+                        }),
+                      ],
+                    }),
+                  ],
+                });
+              })()
             : null,
           subTab === "links"
             ? outLinks.length + inLinks.length === 0
@@ -3414,6 +5356,19 @@ window.__ModuleLoader__.load({
                         )
                       : null;
                     const isSelfPk = Boolean(primaryOtObj && primaryOtObj.primary_key === k);
+                    const matchedParamSchema = matchedAction?.params_schema?.properties?.[k];
+                    const pRefHit =
+                      typeof matchedParamSchema?.$ref === "string"
+                        ? matchedParamSchema.$ref
+                        : Array.isArray(matchedParamSchema?.anyOf)
+                          ? matchedParamSchema.anyOf.find((s) => s && typeof s.$ref === "string")?.$ref
+                          : "";
+                    const pVtName =
+                      (pRefHit ? String(pRefHit).split("/").pop() || "" : "") ||
+                      ((primaryOtObj?.fields || []).find((f) => f.name === k)?.value_type || "");
+                    const isActorRefParam =
+                      Boolean(getPydanticActorRefMeta(matchedParamSchema)) ||
+                      Boolean((primaryOtObj?.fields || []).find((f) => f.name === k && f.is_actor_ref));
                     const valStr =
                       v === null || v === undefined || v === ""
                         ? "空"
@@ -3422,8 +5377,8 @@ window.__ModuleLoader__.load({
                             ? "是"
                             : "否"
                           : linkOt && !isCreatePk && !isSelfPk
-                            ? resolveLinkedRecordLabel(effSnap, linkOt, String(v), null)
-                            : String(v);
+                            ? formatLinkedRecordValue(effSnap, linkOt, v, null)
+                            : formatDisplayValue(effSnap, v, Boolean(isActorRefParam), pVtName);
                     return `${pZh}：${valStr}`;
                   })
                   .join("，")}`,
@@ -3463,11 +5418,23 @@ window.__ModuleLoader__.load({
                             const fmtV = (x) => {
                               if (x === null || x === undefined || x === "") return "空";
                               if (typeof x === "boolean") return x ? "是" : "否";
-                              const s = String(x);
                               if (fldDef?.link_target) {
-                                return resolveLinkedRecordLabel(effSnap, fldDef.link_target, s, null);
+                                return formatLinkedRecordValue(effSnap, fldDef.link_target, x, null);
                               }
-                              return stMap[s] || s;
+                              if (typeof x === "object") {
+                                return formatDisplayValue(
+                                  effSnap,
+                                  x,
+                                  Boolean(fldDef?.is_actor_ref),
+                                  fldDef?.value_type || ""
+                                );
+                              }
+                              const s = String(x);
+                              if (fldDef?.is_actor_ref) {
+                                return resolveActorDisplayName(effSnap, s);
+                              }
+                              const dispVal = formatDisplayValue(effSnap, s, false, fldDef?.value_type || "");
+                              return stMap[s] || dispVal;
                             };
                             return `${d.field_label} ${fmtV(d.before)} → ${fmtV(d.after)}`;
                           })
@@ -3493,11 +5460,28 @@ window.__ModuleLoader__.load({
                     : null,
                   (() => {
                     const hintTxt = String(receipt.business_hint || receipt.detail || "");
+                    const recErrCode = String(receipt.error_code || "").trim().toUpperCase();
                     const allActs = actions || effSnap?.actions || [];
                     const actorRole = receipt.actor_role || "";
+                    const matchedGuards = matchedAction?.guards || [];
                     const bypRoleNames = [];
-                    for (const g of matchedAction?.guards || []) {
-                      for (const br of g.bypass_roles || []) {
+                    for (const g of matchedGuards) {
+                      const gByp = g.bypass_roles || [];
+                      if (!gByp.length) continue;
+                      const gCode = String(g.error_code || "").trim().toUpperCase();
+                      const gMsg = String(g.message || "").trim();
+                      const gSum = String(g.summary_zh || "").trim();
+                      const guardMatchesErr =
+                        (recErrCode && gCode && recErrCode === gCode) ||
+                        (gMsg && hintTxt.includes(gMsg)) ||
+                        (gSum && hintTxt.includes(gSum)) ||
+                        (matchedGuards.length === 1 &&
+                          g.kind === "field_threshold" &&
+                          (!recErrCode ||
+                            recErrCode === "GUARD_THRESHOLD_VIOLATED" ||
+                            recErrCode === "PRECONDITION_FAILED"));
+                      if (!guardMatchesErr) continue;
+                      for (const br of gByp) {
                         if (br && br !== "admin" && !bypRoleNames.includes(br)) bypRoleNames.push(br);
                       }
                     }
@@ -3583,6 +5567,7 @@ window.__ModuleLoader__.load({
                       targetActor = actors.find((a) => bypRoleNames.includes(a.role)) || null;
                     }
                     const isRoleDenied =
+                      Boolean(actorRole) &&
                       matchedAction?.allowed_roles?.length > 0 &&
                       !matchedAction.allowed_roles.includes(actorRole);
                     if (!targetActor && isRoleDenied) {
@@ -3638,7 +5623,7 @@ window.__ModuleLoader__.load({
       onSwitchAction,
       embedded = false,
     }) {
-      const baseUrl = initialData?.studio_snapshot?.base_url || initialData?.base_url || DEFAULT_OO_BASE;
+      const baseUrl = initialData?.base_url || initialData?.studio_snapshot?.base_url || DEFAULT_OO_BASE;
       const [snap, setSnap] = useState(initialData?.studio_snapshot || null);
       const [personaKey, setPersonaKey] = useState(() => {
         if (initialData?.selected_actor_id) return `int:${initialData.selected_actor_id}`;
@@ -3656,6 +5641,21 @@ window.__ModuleLoader__.load({
       const [invalidReasons, setInvalidReasons] = useState({});
       const [showOptionalCreateFields, setShowOptionalCreateFields] = useState(false);
       const [receipts, setReceipts] = useState([]);
+      const clearFieldValidationError = (fieldKey) => {
+        setInvalidFields((prev) =>
+          prev.filter((x) => x !== fieldKey && (invalidReasons?.[x] || "") !== "")
+        );
+        setInvalidReasons((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev };
+          delete next[fieldKey];
+          for (const k of Object.keys(next)) {
+            if (!next[k]) delete next[k];
+          }
+          return next;
+        });
+        setReceipts((prev) => (prev.length > 0 && prev[0]?.accepted === false ? [] : prev));
+      };
       const [justCommittedInfo, setJustCommittedInfo] = useState(null);
       const [switchedActorNotice, setSwitchedActorNotice] = useState(null);
       const [paramSearchQueries, setParamSearchQueries] = useState({});
@@ -3668,8 +5668,29 @@ window.__ModuleLoader__.load({
       const lastHydratedRef = useRef("");
       const lastHydratedScopeRef = useRef("");
       const initialPrefillUsedRef = useRef(false);
+      const lastLaunchSeqRef = useRef(initialData?.launch_seq ?? 0);
       const receiptWrapRef = useRef(null);
       const switchCarryDraftRef = useRef(null);
+
+      useEffect(() => {
+        const seq = initialData?.launch_seq ?? 0;
+        if (seq !== lastLaunchSeqRef.current) {
+          lastLaunchSeqRef.current = seq;
+          setJustCommittedInfo(null);
+          setReceipts([]);
+          setInvalidFields([]);
+          setInvalidReasons({});
+          setConfirmDestructive(false);
+          setSwitchedActorNotice(null);
+          initialPrefillUsedRef.current = false;
+          lastHydratedRef.current = "";
+          lastHydratedScopeRef.current = "";
+          setFormValues({});
+          if (initialData?.selected_action) {
+            setSelectedAction(initialData.selected_action);
+          }
+        }
+      }, [initialData?.launch_seq, initialData?.selected_action]);
 
       useEffect(() => {
         if (embedded && initialData?.selected_actor_id) {
@@ -3944,7 +5965,14 @@ window.__ModuleLoader__.load({
       );
       const pkField = primaryOtDef?.primary_key || "";
       const isExistingTargetAction = Boolean(
-        activeActionDef && activeActionDef.action_kind !== "create" && primaryOtDef && pkField
+        activeActionDef &&
+          activeActionDef.action_kind !== "create" &&
+          primaryOtDef &&
+          pkField &&
+          Object.prototype.hasOwnProperty.call(
+            activeActionDef.params_schema?.properties || {},
+            pkField
+          )
       );
       const currentTargetPkVal = pkField ? formValues[pkField] : undefined;
 
@@ -4167,40 +6195,133 @@ window.__ModuleLoader__.load({
             }
             return next;
           }
-          const next = { ...prev };
+          const next = {};
           if (isExistingTargetAction && effectiveTargetId) {
             next[pkField] = effectiveTargetId;
           }
+          const normalizeLinkListVal = (rawV) => {
+            if (Array.isArray(rawV)) {
+              return rawV.map((x) => String(x ?? "").trim()).filter(Boolean);
+            }
+            const s = String(rawV ?? "").trim();
+            if (!s) return [];
+            return s.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+          };
+          const defsMap = activeActionDef.params_schema?.$defs || {};
+          const buildDefaultVoObject = (voSchema) => {
+            const outObj = {};
+            for (const [sk, ss] of Object.entries(voSchema?.properties || {})) {
+              if (ss && ss.default !== undefined && ss.default !== null) {
+                outObj[sk] = ss.default;
+              } else if (ss?.type === "boolean") {
+                outObj[sk] = false;
+              } else if (ss?.type === "integer" || ss?.type === "number") {
+                outObj[sk] = 0;
+              } else {
+                outObj[sk] = "";
+              }
+            }
+            return outObj;
+          };
           for (const [k, schema] of Object.entries(props)) {
             if (isExistingTargetAction && k === pkField) continue;
+            const linkOt = activeActionDef.param_links?.[k];
+            const isCreatePk =
+              activeActionDef.action_kind === "create" &&
+              (k === primaryOtDef?.primary_key ||
+                (!primaryOtDef && linkOt === activeActionDef.primary_object_type));
+            const isMultiLink = Boolean(
+              linkOt &&
+                (activeActionDef.param_link_multiples?.[k] || schema?.type === "array")
+            );
+            const voRefHyd = !linkOt ? resolveRefSchema(schema, defsMap) : null;
+            const voArrHyd = !linkOt && !voRefHyd ? resolveArrayRefSchema(schema, defsMap) : null;
+            const actorRefMeta = getPydanticActorRefMeta(schema);
+            const normalizeActorHydratedVal = (rawV) => {
+              const sv = String(rawV ?? "").trim();
+              if (!sv || !actorRefMeta) return rawV;
+              const opts = getActorRefOptions(snap, actorRefMeta.actorRole);
+              if (opts.some((da) => String(da.actor_id || "") === sv)) return sv;
+              const nameMatches = opts.filter(
+                (da) => String(da.display_name || "").trim() === sv
+              );
+              return nameMatches.length === 1 ? String(nameMatches[0].actor_id) : sv;
+            };
+            const normalizeVoHydratedVal = (rawV) => {
+              if (voRefHyd) {
+                if (rawV && typeof rawV === "object" && !Array.isArray(rawV)) {
+                  return { ...buildDefaultVoObject(voRefHyd.schema), ...rawV };
+                }
+                return buildDefaultVoObject(voRefHyd.schema);
+              }
+              if (voArrHyd) {
+                return Array.isArray(rawV)
+                  ? rawV.map((it) => (it && typeof it === "object" ? { ...it } : {}))
+                  : [];
+              }
+              return rawV;
+            };
+            const hasHydratedVal = (rawV) => {
+              if (rawV === undefined || rawV === null) return false;
+              if (Array.isArray(rawV)) return rawV.length > 0;
+              if (typeof rawV === "object") return Object.keys(rawV).length > 0;
+              return String(rawV).trim() !== "";
+            };
             if (
+              !isCreatePk &&
               carried &&
-              carried[k] !== undefined &&
-              carried[k] !== null &&
-              String(carried[k]).trim() !== ""
+              hasHydratedVal(carried[k])
             ) {
-              next[k] = carried[k];
+              next[k] = voRefHyd || voArrHyd
+                ? normalizeVoHydratedVal(carried[k])
+                : isMultiLink
+                  ? normalizeLinkListVal(carried[k])
+                  : normalizeActorHydratedVal(carried[k]);
             } else if (
               useInitPrefill &&
               initialData?.prefill_params &&
               initialData.prefill_params[k] !== undefined &&
               initialData.prefill_params[k] !== null
             ) {
-              next[k] = initialData.prefill_params[k];
+              next[k] = voRefHyd || voArrHyd
+                ? normalizeVoHydratedVal(initialData.prefill_params[k])
+                : isMultiLink
+                  ? normalizeLinkListVal(initialData.prefill_params[k])
+                  : normalizeActorHydratedVal(initialData.prefill_params[k]);
+            } else if (isCreatePk) {
+              next[k] = "";
             } else if (
               isExistingTargetAction &&
               targetRow &&
-              targetRow[k] !== undefined &&
-              targetRow[k] !== null &&
-              String(targetRow[k]).trim() !== ""
+              hasHydratedVal(targetRow[k])
             ) {
-              next[k] = Array.isArray(targetRow[k]) ? targetRow[k].join(",") : targetRow[k];
+              if (voRefHyd || voArrHyd) {
+                next[k] = normalizeVoHydratedVal(targetRow[k]);
+              } else if (isMultiLink) {
+                next[k] = normalizeLinkListVal(targetRow[k]);
+              } else {
+                const rawRowVal = Array.isArray(targetRow[k])
+                  ? targetRow[k].join(",")
+                  : targetRow[k];
+                next[k] = normalizeActorHydratedVal(rawRowVal);
+              }
             } else if (isExistingTargetAction || next[k] === undefined || next[k] === "") {
-              const linkOt = activeActionDef.param_links?.[k];
-              const isCreatePk =
-                activeActionDef.action_kind === "create" &&
-                (k === primaryOtDef?.primary_key ||
-                  (!primaryOtDef && linkOt === activeActionDef.primary_object_type));
+              if (voRefHyd) {
+                next[k] = schema.default && typeof schema.default === "object"
+                  ? { ...buildDefaultVoObject(voRefHyd.schema), ...schema.default }
+                  : buildDefaultVoObject(voRefHyd.schema);
+                continue;
+              }
+              if (voArrHyd) {
+                next[k] = Array.isArray(schema.default)
+                  ? schema.default.map((it) => (it && typeof it === "object" ? { ...it } : {}))
+                  : [];
+                continue;
+              }
+              if (isMultiLink) {
+                next[k] = Array.isArray(next[k]) ? next[k] : [];
+                continue;
+              }
               const linkRows =
                 linkOt && !isCreatePk ? snap.visible_records_by_type?.[linkOt] || [] : [];
               const targetOtDef = linkOt
@@ -4229,6 +6350,12 @@ window.__ModuleLoader__.load({
                       : null) || linkRows[0];
                   next[k] = bestRow[targetOtDef.primary_key] || "";
                 }
+              } else if (actorRefMeta) {
+                const opts = getActorRefOptions(snap, actorRefMeta.actorRole);
+                const curMatch = currentActor?.actor_id
+                  ? opts.find((da) => String(da.actor_id || "") === String(currentActor.actor_id))
+                  : null;
+                next[k] = curMatch ? String(curMatch.actor_id) : "";
               } else if (schema.default !== undefined && schema.default !== null) {
                 next[k] = schema.default;
               } else if (schema.type === "integer" || schema.type === "number") {
@@ -4257,6 +6384,7 @@ window.__ModuleLoader__.load({
           // Auto-align sibling linked fields during create hydration (e.g. selected Vehicle -> its linked Customer)
           if (activeActionDef.action_kind === "create" && activeActionDef.param_links) {
             for (const [k, lOt] of Object.entries(activeActionDef.param_links)) {
+              if (activeActionDef.param_link_multiples?.[k] || Array.isArray(next[k])) continue;
               const lOtDef = (snap.object_types || []).find((o) => o.name === lOt);
               const val = String(next[k] ?? "");
               if (!lOtDef || !val) continue;
@@ -4265,14 +6393,75 @@ window.__ModuleLoader__.load({
               );
               if (!lRow) continue;
               for (const f of lOtDef.fields || []) {
-                if (!f.link_target) continue;
+                if (!f.link_target || f.link_multiple) continue;
                 const refVal = lRow[f.name];
-                if (!refVal) continue;
+                if (!refVal || Array.isArray(refVal)) continue;
                 for (const [otherK, otherOt] of Object.entries(activeActionDef.param_links)) {
-                  if (otherK !== k && otherOt === f.link_target) {
+                  if (
+                    otherK !== k &&
+                    otherOt === f.link_target &&
+                    !activeActionDef.param_link_multiples?.[otherK] &&
+                    !Array.isArray(next[otherK])
+                  ) {
                     next[otherK] = String(refVal);
                   }
                 }
+              }
+            }
+          }
+          // Cascade parent -> child linked fields strictly & safely without breaking locked/unconstrained sibling links
+          if (activeActionDef.param_links) {
+            const lockedSetHyd = new Set(
+              Array.isArray(initialData?.locked_params) ? initialData.locked_params : []
+            );
+            for (const [childK, childOt] of Object.entries(activeActionDef.param_links)) {
+              if (
+                (isExistingTargetAction && childK === pkField) ||
+                lockedSetHyd.has(childK) ||
+                (activeActionDef.action_kind === "create" &&
+                  (childK === primaryOtDef?.primary_key ||
+                    childOt === activeActionDef.primary_object_type)) ||
+                activeActionDef.param_link_multiples?.[childK] ||
+                Array.isArray(next[childK])
+              ) {
+                continue;
+              }
+              const childOtDef = (snap.object_types || []).find((o) => o.name === childOt);
+              if (!childOtDef) continue;
+              const pConds = [];
+              for (const cf of childOtDef.fields || []) {
+                if (!cf.link_target || cf.link_multiple) continue;
+                for (const [parentK, parentOt] of Object.entries(activeActionDef.param_links)) {
+                  if (parentK === childK || parentOt !== cf.link_target) continue;
+                  if (cf.is_composition !== true && !(cf.name === parentK && cf.required === true)) continue;
+                  const pv = String(next[parentK] ?? "").trim();
+                  if (pv) pConds.push([cf.name, pv, Boolean(cf.is_composition)]);
+                }
+              }
+              if (pConds.length === 0) continue;
+              const allChildRows = snap.visible_records_by_type?.[childOt] || [];
+              const strictChildRows = allChildRows.filter((r) =>
+                pConds.every(([fn, pv]) => String(r[fn] ?? "").trim() === pv)
+              );
+              const compatChildRows = allChildRows.filter((r) =>
+                pConds.every(([fn, pv]) => {
+                  const rv = String(r[fn] ?? "").trim();
+                  return rv === "" || rv === pv;
+                })
+              );
+              const hasComp = pConds.some(([, , isComp]) => isComp);
+              if (strictChildRows.length === 0 && !hasComp) continue;
+              const curChild = String(next[childK] ?? "").trim();
+              const curValid =
+                curChild !== "" &&
+                compatChildRows.some((r) => String(r[childOtDef.primary_key] ?? "") === curChild);
+              if (!curValid) {
+                next[childK] =
+                  strictChildRows.length > 0
+                    ? String(strictChildRows[0][childOtDef.primary_key] ?? "")
+                    : compatChildRows.length > 0
+                      ? String(compatChildRows[0][childOtDef.primary_key] ?? "")
+                      : "";
               }
             }
           }
@@ -4325,11 +6514,38 @@ window.__ModuleLoader__.load({
         setSwitchedActorNotice(null);
         const props = activeActionDef.params_schema?.properties || {};
         const reqKeys = activeActionDef.params_schema?.required || [];
-        // Enforce non-empty validation for ALL required (*) fields BEFORE sending to backend,
-        // so empty strings never slip through Pydantic `str` fields marked required!
-        const missingReqKeys = [];
-        const missingReqReasons = {};
+        const extractNumericBounds = (schemaObj) => {
+          const b = {};
+          const visit = (s) => {
+            if (!s || typeof s !== "object") return;
+            if (typeof s.minimum === "number") b.minimum = s.minimum;
+            if (typeof s.exclusiveMinimum === "number") b.exclusiveMinimum = s.exclusiveMinimum;
+            if (typeof s.maximum === "number") b.maximum = s.maximum;
+            if (typeof s.exclusiveMaximum === "number") b.exclusiveMaximum = s.exclusiveMaximum;
+            if (Array.isArray(s.anyOf)) s.anyOf.forEach(visit);
+          };
+          visit(schemaObj);
+          return b;
+        };
+        const isNumericProp = (schemaObj) => {
+          if (!schemaObj || typeof schemaObj !== "object") return false;
+          if (schemaObj.type === "integer" || schemaObj.type === "number") return true;
+          return Array.isArray(schemaObj.anyOf) && schemaObj.anyOf.some((s) => s?.type === "integer" || s?.type === "number");
+        };
+        const badPreKeys = [];
+        const badPreReasons = {};
         const missingReqLabels = [];
+        const boundErrMessages = [];
+        const labelForKey = (k, sc) => {
+          const rawPl = activeActionDef.param_labels?.[k];
+          return (
+            (rawPl && rawPl !== k ? rawPl : "") ||
+            resolveFieldLabelZh(snap, k, primaryOtDef) ||
+            sc?.title ||
+            k
+          );
+        };
+        // Enforce BOTH non-empty required (*) fields AND Pydantic numeric schema bounds in a single pass
         for (const rk of reqKeys) {
           const sc = props[rk];
           if (!sc || sc.type === "boolean") continue;
@@ -4340,23 +6556,113 @@ window.__ModuleLoader__.load({
                 activeActionDef.param_links?.[rk] === activeActionDef.primary_object_type));
           if (isCreatePk) continue;
           const rawV = formValues[rk];
-          if (rawV === undefined || rawV === null || String(rawV).trim() === "") {
-            const rawPl = activeActionDef.param_labels?.[rk];
-            const rLbl =
-              (rawPl && rawPl !== rk ? rawPl : "") ||
-              resolveFieldLabelZh(snap, rk, primaryOtDef) ||
-              sc.title ||
-              rk;
-            missingReqKeys.push(rk);
+          const isMultiLnkReq = Boolean(
+            activeActionDef.param_links?.[rk] &&
+              (activeActionDef.param_link_multiples?.[rk] || sc?.type === "array")
+          );
+          const defsMapPre = activeActionDef.params_schema?.$defs || {};
+          const voReqRef = resolveRefSchema(sc, defsMapPre);
+          const isEmptyReqVal = voReqRef
+            ? !rawV ||
+              typeof rawV !== "object" ||
+              Object.values(rawV).every((sv) => sv === undefined || sv === null || String(sv).trim() === "")
+            : Array.isArray(rawV)
+              ? rawV.filter((x) =>
+                  x && typeof x === "object"
+                    ? Object.values(x).some((sv) => sv !== undefined && sv !== null && String(sv).trim() !== "")
+                    : String(x ?? "").trim() !== ""
+                ).length === 0
+              : rawV === undefined || rawV === null || String(rawV).trim() === "";
+          if (isEmptyReqVal) {
+            const rLbl = labelForKey(rk, sc);
+            if (!badPreKeys.includes(rk)) badPreKeys.push(rk);
             missingReqLabels.push(rLbl);
-            missingReqReasons[rk] = activeActionDef.param_links?.[rk]
-              ? `请选择「${rLbl}」`
-              : `请填写必填项「${rLbl}」`;
+            badPreReasons[rk] = isMultiLnkReq
+              ? `请至少选择一项「${rLbl}」`
+              : activeActionDef.param_links?.[rk] || getPydanticActorRefMeta(sc)
+                ? `请选择「${rLbl}」`
+                : `请填写必填项「${rLbl}」`;
           }
         }
-        if (missingReqKeys.length > 0) {
-          setInvalidFields(missingReqKeys);
-          setInvalidReasons(missingReqReasons);
+        const extractRefTypeName = (schemaObj) => {
+          if (!schemaObj || typeof schemaObj !== "object") return "";
+          if (typeof schemaObj.$ref === "string") return schemaObj.$ref.split("/").pop() || "";
+          if (Array.isArray(schemaObj.anyOf)) {
+            const hit = schemaObj.anyOf.find((s) => s && typeof s.$ref === "string");
+            if (hit) return hit.$ref.split("/").pop() || "";
+          }
+          return "";
+        };
+        const checkNumericValue = (rawV, sc, fieldKey, fieldLabel) => {
+          if (rawV === undefined || rawV === null || String(rawV).trim() === "") return;
+          const numV = Number(rawV);
+          if (!Number.isFinite(numV)) {
+            if (!badPreKeys.includes(fieldKey)) badPreKeys.push(fieldKey);
+            const msg = `${fieldLabel} 必须输入有效数字`;
+            badPreReasons[fieldKey] = msg;
+            boundErrMessages.push(msg);
+            return;
+          }
+          const bounds = extractNumericBounds(sc);
+          let bMsg = "";
+          if (bounds.minimum !== undefined && numV < bounds.minimum) {
+            bMsg = `${fieldLabel} 不能小于 ${bounds.minimum}（当前输入：${numV}）`;
+          } else if (bounds.exclusiveMinimum !== undefined && numV <= bounds.exclusiveMinimum) {
+            bMsg = `${fieldLabel} 必须大于 ${bounds.exclusiveMinimum}（当前输入：${numV}）`;
+          } else if (bounds.maximum !== undefined && numV > bounds.maximum) {
+            bMsg = `${fieldLabel} 不能大于 ${bounds.maximum}（当前输入：${numV}）`;
+          } else if (bounds.exclusiveMaximum !== undefined && numV >= bounds.exclusiveMaximum) {
+            bMsg = `${fieldLabel} 必须小于 ${bounds.exclusiveMaximum}（当前输入：${numV}）`;
+          }
+          if (bMsg) {
+            if (!badPreKeys.includes(fieldKey)) badPreKeys.push(fieldKey);
+            badPreReasons[fieldKey] = bMsg;
+            boundErrMessages.push(bMsg);
+          }
+        };
+        const defsMapBounds = activeActionDef.params_schema?.$defs || {};
+        for (const [k, sc] of Object.entries(props)) {
+          if (isNumericProp(sc)) {
+            checkNumericValue(formValues[k], sc, k, labelForKey(k, sc));
+            continue;
+          }
+          const voSc = resolveRefSchema(sc, defsMapBounds);
+          if (voSc && voSc.schema?.properties && formValues[k] && typeof formValues[k] === "object" && !Array.isArray(formValues[k])) {
+            const vtName = voSc.name || extractRefTypeName(sc);
+            const parentLbl = labelForKey(k, sc);
+            for (const [subK, subSc] of Object.entries(voSc.schema.properties)) {
+              if (!isNumericProp(subSc)) continue;
+              const subLbl = resolveVoSubfieldLabelZh(snap, vtName, subK, subSc);
+              checkNumericValue(formValues[k][subK], subSc, k, `${parentLbl} · ${subLbl}`);
+            }
+            continue;
+          }
+          if (sc?.type === "array" && sc?.items && Array.isArray(formValues[k])) {
+            const itemVoSc = resolveRefSchema(sc.items, defsMapBounds);
+            if (itemVoSc && itemVoSc.schema?.properties) {
+              const vtName = itemVoSc.name || extractRefTypeName(sc.items);
+              const parentLbl = labelForKey(k, sc);
+              formValues[k].forEach((rowVal, idx) => {
+                if (!rowVal || typeof rowVal !== "object") return;
+                for (const [subK, subSc] of Object.entries(itemVoSc.schema.properties)) {
+                  if (!isNumericProp(subSc)) continue;
+                  const subLbl = resolveVoSubfieldLabelZh(snap, vtName, subK, subSc);
+                  checkNumericValue(rowVal[subK], subSc, k, `${parentLbl} 第${idx + 1}行 · ${subLbl}`);
+                }
+              });
+            }
+          }
+        }
+        if (badPreKeys.length > 0) {
+          const hintParts = [];
+          if (missingReqLabels.length > 0) {
+            hintParts.push(`请先补充必填项（${missingReqLabels.join("、")}）`);
+          }
+          if (boundErrMessages.length > 0) {
+            hintParts.push(boundErrMessages.join("；"));
+          }
+          setInvalidFields(badPreKeys);
+          setInvalidReasons(badPreReasons);
           setJustCommittedInfo(null);
           setReceipts([
             {
@@ -4368,11 +6674,11 @@ window.__ModuleLoader__.load({
               actor_display_name: currentActor.display_name,
               actor_role: currentActor.role,
               actor_role_label: currentActor.role_label,
-              business_hint: `请先补充必填项（${missingReqLabels.join("、")}），本次操作未生效，数据未发生任何变更。`,
+              business_hint: `${hintParts.join("；")}，本次操作未生效，数据未发生任何变更。`,
             },
           ]);
           if (typeof document !== "undefined") {
-            const firstKey = missingReqKeys[0];
+            const firstKey = badPreKeys[0];
             setTimeout(() => {
               try {
                 const el = document.querySelector(`[data-oo-param-input="${firstKey}"]`);
@@ -4385,13 +6691,100 @@ window.__ModuleLoader__.load({
         setBusy(true);
         try {
           const coerced = {};
+          const schemaHasType = (schemaObj, targetType) => {
+            if (!schemaObj || typeof schemaObj !== "object") return false;
+            if (schemaObj.type === targetType) return true;
+            return (
+              Array.isArray(schemaObj.anyOf) &&
+              schemaObj.anyOf.some((sub) => sub && sub.type === targetType)
+            );
+          };
+          const defsMapSub = activeActionDef.params_schema?.$defs || {};
+          const coerceSubValue = (subSchema, rawSub) => {
+            if (schemaAllowsNull(subSchema) && (rawSub === "" || rawSub === undefined || rawSub === null)) {
+              return null;
+            }
+            if (schemaHasType(subSchema, "integer")) {
+              return rawSub === "" || rawSub === undefined ? 0 : parseInt(String(rawSub), 10);
+            }
+            if (schemaHasType(subSchema, "number") && !schemaHasType(subSchema, "string")) {
+              return rawSub === "" || rawSub === undefined ? 0 : parseFloat(String(rawSub));
+            }
+            if (schemaHasType(subSchema, "boolean")) {
+              return Boolean(rawSub);
+            }
+            return rawSub === undefined || rawSub === null ? "" : String(rawSub);
+          };
+          const coerceVoDict = (voSchema, rawObj) => {
+            const outObj = {};
+            const srcObj = rawObj && typeof rawObj === "object" && !Array.isArray(rawObj) ? rawObj : {};
+            for (const [sk, ss] of Object.entries(voSchema?.properties || {})) {
+              outObj[sk] = coerceSubValue(ss, srcObj[sk]);
+            }
+            return outObj;
+          };
           for (const [k, schema] of Object.entries(props)) {
             const raw = formValues[k];
-            if (schema.type === "integer") {
+            const voRefSub = !activeActionDef.param_links?.[k] ? resolveRefSchema(schema, defsMapSub) : null;
+            const voArrSub =
+              !activeActionDef.param_links?.[k] && !voRefSub ? resolveArrayRefSchema(schema, defsMapSub) : null;
+            const isNullEmpty =
+              schemaAllowsNull(schema) && (raw === "" || raw === undefined || raw === null);
+            if (voRefSub) {
+              const allEmpty =
+                !raw ||
+                typeof raw !== "object" ||
+                Object.values(raw).every((sv) => sv === undefined || sv === null || String(sv).trim() === "");
+              if (schemaAllowsNull(schema) && allEmpty) {
+                coerced[k] = null;
+              } else {
+                coerced[k] = coerceVoDict(voRefSub.schema, raw);
+              }
+            } else if (voArrSub) {
+              const arrRaw = Array.isArray(raw) ? raw : [];
+              coerced[k] = arrRaw
+                .filter((it) => it && typeof it === "object")
+                .map((it) => coerceVoDict(voArrSub.schema, it));
+            } else if (isNullEmpty) {
+              coerced[k] = null;
+            } else if (schemaHasType(schema, "array")) {
+              if (Array.isArray(raw)) {
+                coerced[k] = raw;
+              } else {
+                const sraw = String(raw ?? "").trim();
+                if (!sraw) {
+                  coerced[k] = [];
+                } else if (sraw.startsWith("[")) {
+                  try {
+                    const arr = JSON.parse(sraw);
+                    coerced[k] = Array.isArray(arr) ? arr : [sraw];
+                  } catch {
+                    coerced[k] = sraw.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+                  }
+                } else {
+                  coerced[k] = sraw.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+                }
+              }
+            } else if (schemaHasType(schema, "object")) {
+              if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                coerced[k] = raw;
+              } else {
+                const sraw = String(raw ?? "").trim();
+                if (!sraw) {
+                  coerced[k] = {};
+                } else {
+                  try {
+                    coerced[k] = JSON.parse(sraw);
+                  } catch {
+                    coerced[k] = sraw;
+                  }
+                }
+              }
+            } else if (schemaHasType(schema, "integer")) {
               coerced[k] = raw === "" || raw === undefined ? 0 : parseInt(String(raw), 10);
-            } else if (schema.type === "number") {
+            } else if (schemaHasType(schema, "number") && !schemaHasType(schema, "string")) {
               coerced[k] = raw === "" || raw === undefined ? 0 : parseFloat(String(raw));
-            } else if (schema.type === "boolean") {
+            } else if (schemaHasType(schema, "boolean")) {
               coerced[k] = Boolean(raw);
             } else {
               coerced[k] = raw === undefined ? "" : String(raw);
@@ -4434,6 +6827,7 @@ window.__ModuleLoader__.load({
               action_label_zh: res.action_label_zh || activeActionDef.display_label || activeActionDef.name,
               actor_id: res.actor_id || currentActor.actor_id,
               actor_display_name: res.actor_display_name || currentActor.display_name,
+              actor_role: res.actor_role || currentActor.role || "",
               actor_role_label: res.actor_role_label || currentActor.role_label,
               business_hint:
                 res.business_hint || res.detail || res.error?.message || "不符合业务规则，未能办理，请检查填写内容",
@@ -4506,7 +6900,10 @@ window.__ModuleLoader__.load({
               }
             }
             // Fallback to hint keyword matching ONLY if direct guard & required checks found 0 offending fields
+            // Pick ONLY the earliest mentioned subject field in hintMsg (e.g. "计划完工日期不得早于计划开工日期" -> planned_end_date)
             if (badKeys.length === 0) {
+              let bestKey = "";
+              let bestPos = Infinity;
               for (const [k, sc] of Object.entries(props)) {
                 const rawPl = activeActionDef.param_labels?.[k];
                 const pLbl =
@@ -4514,11 +6911,21 @@ window.__ModuleLoader__.load({
                   resolveFieldLabelZh(snap, k, primaryOtDef) ||
                   sc.title ||
                   k;
-                const mentioned =
-                  (pLbl && hintMsg.includes(pLbl)) || (k && hintMsg.includes(k));
-                if (mentioned) {
-                  addBad(k, "");
+                const posLbl = pLbl ? hintMsg.indexOf(pLbl) : -1;
+                const posKey = k ? hintMsg.indexOf(k) : -1;
+                const pos =
+                  posLbl >= 0 && posKey >= 0
+                    ? Math.min(posLbl, posKey)
+                    : posLbl >= 0
+                      ? posLbl
+                      : posKey;
+                if (pos >= 0 && pos < bestPos) {
+                  bestPos = pos;
+                  bestKey = k;
                 }
+              }
+              if (bestKey) {
+                addBad(bestKey, "");
               }
             }
             setInvalidFields(badKeys);
@@ -4621,6 +7028,9 @@ window.__ModuleLoader__.load({
       const isLockedSingle = Boolean(
         embedded && initialData?.locked_single_action && activeActionDef
       );
+      const lockedParamsSet = new Set(
+        Array.isArray(initialData?.locked_params) ? initialData.locked_params : []
+      );
       const _curReqSts =
         activeActionDef?.action_kind === "transition" && activeActionDef.from_statuses?.length > 0
           ? activeActionDef.from_statuses
@@ -4714,9 +7124,10 @@ window.__ModuleLoader__.load({
                             "option",
                             {
                               value: `int:${a.actor_id}`,
-                              children: `${a.display_name} · ${a.role_label} [${(a.clearance_tags || [])
-                                .map((t) => formatClearanceTagZh(snap, t))
-                                .join("、")}]`,
+                              children: `${a.display_name} · ${a.role_label} [${formatClearanceTagsZh(
+                                snap,
+                                a.clearance_tags || []
+                              ).join("、")}]`,
                             },
                             a.actor_id
                           )
@@ -4747,7 +7158,7 @@ window.__ModuleLoader__.load({
                       jsxs("div", {
                         className: "oo-field-box",
                         children: [
-                          jsx("label", { className: "oo-field-label", children: "接收窗口岗位 *" }),
+                          jsx("label", { className: "oo-field-label", children: "接收岗位 *" }),
                           jsx("select", {
                             className: "oo-select",
                             value: extTargetRole,
@@ -4759,7 +7170,7 @@ window.__ModuleLoader__.load({
                                   "option",
                                   {
                                     value: r.name,
-                                    children: `${r.display_label}${r.accepts_external ? "（对外受理窗口）" : "（后台岗位·测试防火墙拦截）"}`,
+                                    children: `${r.display_label}${r.accepts_external ? "（对外接待岗）" : "（后台岗位·测试防火墙拦截）"}`,
                                   },
                                   r.name
                                 )
@@ -4863,6 +7274,12 @@ window.__ModuleLoader__.load({
                                               "data-oo-action-choice": act.name,
                                               title: flowHint || act.display_label,
                                               onClick: () => {
+                                                if (act.name !== selectedAction) {
+                                                  setInvalidFields([]);
+                                                  setInvalidReasons({});
+                                                  setReceipts([]);
+                                                  setFormValues({});
+                                                }
                                                 setSelectedAction(act.name);
                                                 setJustCommittedInfo(null);
                                               },
@@ -5129,13 +7546,13 @@ window.__ModuleLoader__.load({
                                                         ? "是"
                                                         : "否"
                                                       : f.link_target
-                                                        ? resolveLinkedRecordLabel(
+                                                        ? formatLinkedRecordValue(
                                                             snap,
                                                             f.link_target,
-                                                            String(rawVal),
+                                                            rawVal,
                                                             currentActor
                                                           )
-                                                        : String(rawVal);
+                                                        : formatDisplayValue(snap, rawVal, Boolean(f.is_actor_ref), f.value_type || "");
                                                 return jsxs(
                                                   "span",
                                                   {
@@ -5244,6 +7661,12 @@ window.__ModuleLoader__.load({
                                       const isReq = reqList.includes(pName);
                                       const lbl = getParamLabel(pName, pSchema);
                                       const linkOt = activeActionDef.param_links?.[pName];
+                                      const defsRender = activeActionDef.params_schema?.$defs || {};
+                                      const voRefRender = !linkOt ? resolveRefSchema(pSchema, defsRender) : null;
+                                      const voArrRefRender =
+                                        !linkOt && !voRefRender
+                                          ? resolveArrayRefSchema(pSchema, defsRender)
+                                          : null;
                                       const isCreatePk =
                                         activeActionDef.action_kind === "create" &&
                                         (pName === primaryOtDef?.primary_key ||
@@ -5286,13 +7709,49 @@ window.__ModuleLoader__.load({
                                         searchQ.trim() !== ""
                                           ? paramSearchRows[pName] || []
                                           : defaultOptionRows;
+                                      const parentScopedOptionRows = (() => {
+                                        if (
+                                          !linkOtDef ||
+                                          !activeActionDef?.param_links ||
+                                          isCreatePk ||
+                                          (isExistingTargetAction && pName === pkField) ||
+                                          lockedParamsSet.has(pName)
+                                        ) {
+                                          return rawOptionRows;
+                                        }
+                                        const pConds = [];
+                                        for (const lf of linkOtDef.fields || []) {
+                                          if (!lf.link_target || lf.link_multiple) continue;
+                                          for (const [oP, oOt] of Object.entries(activeActionDef.param_links)) {
+                                            if (oP === pName || oOt !== lf.link_target) continue;
+                                            if (lf.is_composition !== true && !(lf.name === oP && lf.required === true)) continue;
+                                            const pv = String(formValues[oP] ?? "").trim();
+                                            if (pv) pConds.push([lf.name, pv, Boolean(lf.is_composition)]);
+                                          }
+                                        }
+                                        if (pConds.length === 0) return rawOptionRows;
+                                        const strictRows = rawOptionRows.filter((r) =>
+                                          pConds.every(([fn, pv]) => String(r[fn] ?? "").trim() === pv)
+                                        );
+                                        const compatRows = rawOptionRows.filter((r) =>
+                                          pConds.every(([fn, pv]) => {
+                                            const rv = String(r[fn] ?? "").trim();
+                                            return rv === "" || rv === pv;
+                                          })
+                                        );
+                                        const hasComp = pConds.some(([, , isComp]) => isComp);
+                                        if (strictRows.length === 0 && !hasComp) {
+                                          return compatRows.length > 0 ? compatRows : rawOptionRows;
+                                        }
+                                        return compatRows;
+                                      })();
                                       const linkElig =
                                         linkOtDef && !(isExistingTargetAction && pName === pkField)
                                           ? getLinkParamEligibility(activeActionDef, pName, linkOtDef)
                                           : { allowedStatuses: null, toStatus: null };
                                       const activeOptionRows =
                                         linkOtDef && linkElig.allowedStatuses
-                                          ? [...rawOptionRows].sort((ra, rb) => {
+                                          ? [...parentScopedOptionRows].sort((ra, rb) => {
                                               const sf = linkOtDef.status_field || "status";
                                               const sa = String(ra[sf] ?? "");
                                               const sb = String(rb[sf] ?? "");
@@ -5303,7 +7762,7 @@ window.__ModuleLoader__.load({
                                               };
                                               return rankRow(sa) - rankRow(sb);
                                             })
-                                          : rawOptionRows;
+                                          : parentScopedOptionRows;
                                       const missingInOptions =
                                         linkOtDef &&
                                         curFieldStr !== "" &&
@@ -5322,14 +7781,33 @@ window.__ModuleLoader__.load({
                                       const isNum =
                                         pSchema?.type === "integer" || pSchema?.type === "number";
                                       const needsYuanUnit =
-                                        isNum &&
-                                        !/([（(][^）)]*[）)]|(?:元|￥|¥|%|折|率|天|小时|分钟|次|个|台|名|人数|单数))$/.test(
-                                          lbl
-                                        ) &&
-                                        /(金额|费用|报价|总价|总额|合计|实收|应收|优惠|折扣|定金|押金|工时费|配件费|材料费|维修费|收费|货款|退款|单价|价格|amount|fee|price|cost|discount|paid|total)/i.test(
-                                          `${pName} ${lbl}`
-                                        );
+                                        isNum && shouldAppendYuanUnit(pName, lbl);
                                       const lblWithUnit = needsYuanUnit ? `${lbl}（元）` : lbl;
+
+                                      const actorRefMeta =
+                                        !linkOtDef ? getPydanticActorRefMeta(pSchema) : null;
+                                      const actorRefOptions = actorRefMeta
+                                        ? getActorRefOptions(snap, actorRefMeta.actorRole)
+                                        : [];
+                                      const isLockedParam = lockedParamsSet.has(pName);
+                                      const isMultiLinkField = Boolean(
+                                        linkOtDef &&
+                                          (activeActionDef.param_link_multiples?.[pName] ||
+                                            pSchema?.type === "array")
+                                      );
+                                      const curMultiSelected = isMultiLinkField
+                                        ? Array.isArray(formValues[pName])
+                                          ? formValues[pName]
+                                              .map((x) => String(x ?? "").trim())
+                                              .filter(Boolean)
+                                          : typeof formValues[pName] === "string" &&
+                                              formValues[pName].trim()
+                                            ? formValues[pName]
+                                                .split(/[,，]/)
+                                                .map((x) => x.trim())
+                                                .filter(Boolean)
+                                            : []
+                                        : [];
 
                                       return jsxs(
                                         "div",
@@ -5340,10 +7818,175 @@ window.__ModuleLoader__.load({
                                               className: "oo-field-label",
                                               children: isCreatePk
                                                 ? `${lblWithUnit} (留空自动签发)`
-                                                : `${lblWithUnit}${isReq ? " *" : ""}`,
+                                                : [
+                                                    lblWithUnit,
+                                                    isReq
+                                                      ? jsx("span", {
+                                                          className: "oo-req-star",
+                                                          "aria-hidden": "true",
+                                                          children: "*",
+                                                        })
+                                                      : null,
+                                                  ],
                                             }),
-                                            (linkRows.length > 0 || totalLinkCount > 0 || hasRemoteSearch) &&
-                                            linkOtDef
+                                            isLockedParam
+                                              ? jsx("div", {
+                                                  "data-oo-locked-param": pName,
+                                                  style: {
+                                                    padding: "6px 10px",
+                                                    borderRadius: "6px",
+                                                    background: "#f5f3ff",
+                                                    border: "1px solid #ddd6fe",
+                                                    color: "#5b21b6",
+                                                    fontSize: "12.5px",
+                                                    fontWeight: 600,
+                                                  },
+                                                  children: `📌 ${
+                                                    linkOtDef
+                                                      ? resolveLinkedRecordLabel(
+                                                          snap,
+                                                          linkOt,
+                                                          curFieldStr,
+                                                          currentActor,
+                                                          true
+                                                        )
+                                                      : curFieldStr
+                                                  }（已绑定当前主表）`,
+                                                })
+                                              : isMultiLinkField && linkOtDef
+                                                ? jsxs("div", {
+                                                    "data-oo-multi-link-picker": pName,
+                                                    "aria-invalid": isFieldInvalid ? "true" : undefined,
+                                                    style: {
+                                                      display: "flex",
+                                                      flexDirection: "column",
+                                                      gap: "6px",
+                                                      padding: "7px 9px",
+                                                      borderRadius: "7px",
+                                                      border: isFieldInvalid
+                                                        ? "1px solid #ef4444"
+                                                        : "1px solid #cbd5e1",
+                                                      background: isFieldInvalid ? "#fef2f2" : "#ffffff",
+                                                    },
+                                                    children: [
+                                                      showParamSearch
+                                                        ? jsx("input", {
+                                                            type: "text",
+                                                            className: "oo-input",
+                                                            "data-oo-param-search": pName,
+                                                            style: { fontSize: "12px", padding: "4px 8px" },
+                                                            placeholder: `🔍 输入关键词检索${linkOtDef.display_label}（共 ${totalLinkCount} 条）...`,
+                                                            value: searchQ,
+                                                            onChange: (e) =>
+                                                              handleParamSearch(
+                                                                pName,
+                                                                linkOt,
+                                                                linkOtDef.primary_key,
+                                                                e.target.value
+                                                              ),
+                                                          })
+                                                        : null,
+                                                      activeOptionRows.length === 0
+                                                        ? jsx("div", {
+                                                            style: { fontSize: "12px", color: "#64748b" },
+                                                            children: `暂无可选的「${linkOtDef.display_label}」记录`,
+                                                          })
+                                                        : jsx("div", {
+                                                            style: { display: "flex", flexWrap: "wrap", gap: "6px" },
+                                                            children: activeOptionRows.map((r) => {
+                                                              const pkVal = String(
+                                                                r[linkOtDef.primary_key] ?? ""
+                                                              );
+                                                              const isChecked = curMultiSelected.includes(pkVal);
+                                                              const optLabel = resolveLinkedRecordLabel(
+                                                                snap,
+                                                                linkOt,
+                                                                pkVal,
+                                                                currentActor,
+                                                                false
+                                                              );
+                                                              return jsx(
+                                                                "button",
+                                                                {
+                                                                  type: "button",
+                                                                  className: isChecked
+                                                                    ? "oo-btn oo-btn-primary"
+                                                                    : "oo-btn",
+                                                                  "data-oo-multi-link-option": `${pName}:${pkVal}`,
+                                                                  "data-selected": String(isChecked),
+                                                                  style: { padding: "3px 9px", fontSize: "12px" },
+                                                                  onClick: () => {
+                                                                    setFormValues((prev) => {
+                                                                      const prevArr = Array.isArray(prev[pName])
+                                                                        ? prev[pName]
+                                                                            .map((x) => String(x ?? "").trim())
+                                                                            .filter(Boolean)
+                                                                        : [];
+                                                                      const nextArr = prevArr.includes(pkVal)
+                                                                        ? prevArr.filter((x) => x !== pkVal)
+                                                                        : [...prevArr, pkVal];
+                                                                      return { ...prev, [pName]: nextArr };
+                                                                    });
+                                                                    clearFieldValidationError(pName);
+                                                                  },
+                                                                  children: `${isChecked ? "✓ " : ""}${
+                                                                    optLabel && optLabel !== pkVal
+                                                                      ? `${optLabel} (${pkVal})`
+                                                                      : pkVal
+                                                                  }`,
+                                                                },
+                                                                pkVal
+                                                              );
+                                                            }),
+                                                          }),
+                                                      jsxs("div", {
+                                                        style: {
+                                                          display: "flex",
+                                                          alignItems: "center",
+                                                          justifyContent: "space-between",
+                                                          fontSize: "11px",
+                                                          color: "#64748b",
+                                                        },
+                                                        children: [
+                                                          jsx("span", {
+                                                            children:
+                                                              curMultiSelected.length > 0
+                                                                ? `已选 ${curMultiSelected.length} 项`
+                                                                : isReq
+                                                                  ? "请至少勾选 1 项"
+                                                                  : "可不选或勾选多项",
+                                                          }),
+                                                          curMultiSelected.length > 0
+                                                            ? jsx("button", {
+                                                                type: "button",
+                                                                className: "oo-btn",
+                                                                style: { padding: "1px 6px", fontSize: "11px" },
+                                                                onClick: () =>
+                                                                  setFormValues((prev) => ({
+                                                                    ...prev,
+                                                                    [pName]: [],
+                                                                  })),
+                                                                children: "清空",
+                                                              })
+                                                            : null,
+                                                        ],
+                                                      }),
+                                                      isFieldInvalid
+                                                        ? jsx("div", {
+                                                            style: {
+                                                              fontSize: "11px",
+                                                              color: "#dc2626",
+                                                              fontWeight: 600,
+                                                            },
+                                                            children: fieldInvalidMsg
+                                                              ? `⚠ ${fieldInvalidMsg}`
+                                                              : `⚠ 请至少选择一项「${lbl}」`,
+                                                          })
+                                                        : null,
+                                                    ],
+                                                  })
+                                                : (linkRows.length > 0 || totalLinkCount > 0 || hasRemoteSearch) &&
+                                                  linkOtDef
                                               ? jsxs(Fragment, {
                                                   children: [
                                                     showParamSearch
@@ -5415,12 +8058,83 @@ window.__ModuleLoader__.load({
                                                               }
                                                             }
                                                           }
+                                                          // Downward cascade reset/re-sync dependent child FK selects strictly & safely when parent changes
+                                                          if (linkOt && activeActionDef?.param_links) {
+                                                            const lockedSetChg = new Set(
+                                                              Array.isArray(initialData?.locked_params)
+                                                                ? initialData.locked_params
+                                                                : []
+                                                            );
+                                                            for (const [cP, cOt] of Object.entries(
+                                                              activeActionDef.param_links
+                                                            )) {
+                                                              if (
+                                                                cP === pName ||
+                                                                (isExistingTargetAction && cP === pkField) ||
+                                                                lockedSetChg.has(cP) ||
+                                                                (activeActionDef.action_kind === "create" &&
+                                                                  (cP === primaryOtDef?.primary_key ||
+                                                                    cOt === activeActionDef.primary_object_type)) ||
+                                                                activeActionDef.param_link_multiples?.[cP] ||
+                                                                Array.isArray(next[cP])
+                                                              ) {
+                                                                continue;
+                                                              }
+                                                              const cOtDef = (snap.object_types || []).find(
+                                                                (o) => o.name === cOt
+                                                              );
+                                                              if (!cOtDef) continue;
+                                                              const pLinkFlds = (cOtDef.fields || []).filter(
+                                                                (f) =>
+                                                                  f.link_target === linkOt &&
+                                                                  !f.link_multiple &&
+                                                                  (f.is_composition === true ||
+                                                                    (f.name === pName && f.required === true))
+                                                              );
+                                                              if (pLinkFlds.length === 0) continue;
+                                                              const cRows =
+                                                                snap.visible_records_by_type?.[cOt] || [];
+                                                              const strictMatched = pickedVal
+                                                                ? cRows.filter((r) =>
+                                                                    pLinkFlds.some(
+                                                                      (pf) => String(r[pf.name] ?? "").trim() === pickedVal
+                                                                    )
+                                                                  )
+                                                                : cRows;
+                                                              const compatMatched = pickedVal
+                                                                ? cRows.filter((r) =>
+                                                                    pLinkFlds.some((pf) => {
+                                                                      const rv = String(r[pf.name] ?? "").trim();
+                                                                      return rv === "" || rv === pickedVal;
+                                                                    })
+                                                                  )
+                                                                : cRows;
+                                                              const hasComp = pLinkFlds.some(
+                                                                (pf) => pf.is_composition === true
+                                                              );
+                                                              if (pickedVal && strictMatched.length === 0 && !hasComp) {
+                                                                continue;
+                                                              }
+                                                              const curC = String(next[cP] ?? "");
+                                                              const stillOk =
+                                                                curC !== "" &&
+                                                                compatMatched.some(
+                                                                  (r) => String(r[cOtDef.primary_key] ?? "") === curC
+                                                                );
+                                                              if (!stillOk) {
+                                                                next[cP] =
+                                                                  strictMatched.length > 0
+                                                                    ? String(strictMatched[0][cOtDef.primary_key] ?? "")
+                                                                    : compatMatched.length > 0
+                                                                      ? String(compatMatched[0][cOtDef.primary_key] ?? "")
+                                                                      : "";
+                                                              }
+                                                            }
+                                                          }
                                                           return next;
                                                         });
-                                                        if (isFieldInvalid) {
-                                                          setInvalidFields((prev) =>
-                                                            prev.filter((x) => x !== pName)
-                                                          );
+                                                        if (pickedVal !== "") {
+                                                          clearFieldValidationError(pName);
                                                         }
                                                       },
                                                       children: [
@@ -5431,9 +8145,9 @@ window.__ModuleLoader__.load({
                                                           const pkVal = String(
                                                             r[linkOtDef.primary_key] ?? ""
                                                           );
-                                                          const nonPkTitleFld = (
+                                                          const candidateTextFields = (
                                                             linkOtDef.fields || []
-                                                          ).find(
+                                                          ).filter(
                                                             (f) =>
                                                               f.name !== linkOtDef.primary_key &&
                                                               !f.is_status_field &&
@@ -5442,6 +8156,12 @@ window.__ModuleLoader__.load({
                                                               !f.link_target &&
                                                               !f.masked
                                                           );
+                                                          const nonPkTitleFld =
+                                                            (linkOtDef.title_field
+                                                              ? candidateTextFields.find(
+                                                                  (f) => f.name === linkOtDef.title_field
+                                                                )
+                                                              : null) || candidateTextFields[0];
                                                           const rawOptTitle =
                                                             nonPkTitleFld && r[nonPkTitleFld.name]
                                                               ? String(r[nonPkTitleFld.name]).trim()
@@ -5455,9 +8175,10 @@ window.__ModuleLoader__.load({
                                                             }
                                                             return `${rawOptTitle.slice(0, 13)}…`;
                                                           })();
-                                                          const titlePart = shortOptTitle
-                                                            ? ` · ${shortOptTitle}`
-                                                            : "";
+                                                          const titlePart =
+                                                            shortOptTitle && shortOptTitle !== pkVal
+                                                              ? ` · ${shortOptTitle}`
+                                                              : "";
                                                           const stField =
                                                             linkOtDef.status_field || "status";
                                                           const stRaw = linkOtDef.status_field
@@ -5485,9 +8206,25 @@ window.__ModuleLoader__.load({
                                                             : linkMismatch
                                                               ? "（当前状态不可选）"
                                                               : "";
-                                                          const stPart = stRaw
-                                                            ? ` · ${fmtSt(stRaw)}${mismatchTag}`
-                                                            : "";
+                                                          const stKeys = Object.keys(linkOtDef.transitions || {});
+                                                          const isSimpleActiveRefDict =
+                                                            !(isExistingTargetAction && pName === pkField) &&
+                                                            !pkMismatch &&
+                                                            !linkMismatch &&
+                                                            stKeys.length > 0 &&
+                                                            stKeys.length <= 2 &&
+                                                            stKeys.every((s) =>
+                                                              /^(启用|停用|禁用|有效|失效|active|inactive|enabled|disabled)$/i.test(
+                                                                String(s)
+                                                              )
+                                                            ) &&
+                                                            /^(启用|有效|active|enabled)$/i.test(
+                                                              String(stRaw || "")
+                                                            );
+                                                          const stPart =
+                                                            stRaw && !isSimpleActiveRefDict
+                                                              ? ` · ${fmtSt(stRaw)}${mismatchTag}`
+                                                              : "";
                                                           return jsx(
                                                             "option",
                                                             {
@@ -5517,6 +8254,93 @@ window.__ModuleLoader__.load({
                                                           : null,
                                                       ],
                                                     }),
+                                                  isFieldInvalid
+                                                    ? jsx("div", {
+                                                        style: {
+                                                          fontSize: "11px",
+                                                          color: "#dc2626",
+                                                          fontWeight: 600,
+                                                        },
+                                                        children: fieldInvalidMsg
+                                                          ? `⚠ ${fieldInvalidMsg}`
+                                                          : `⚠ 请检查「${lbl}」`,
+                                                      })
+                                                    : null,
+                                                ],
+                                              })
+                                            : actorRefMeta && (actorRefOptions.length > 0 || curFieldStr !== "")
+                                              ? jsxs(Fragment, {
+                                                  children: [
+                                                    jsxs("select", {
+                                                      className: "oo-select",
+                                                      "data-oo-param-input": pName,
+                                                      "data-oo-actor-ref-select": "true",
+                                                      "aria-invalid": isFieldInvalid ? "true" : undefined,
+                                                      style: isFieldInvalid
+                                                        ? {
+                                                            borderColor: "#ef4444",
+                                                            background: "#fef2f2",
+                                                            boxShadow: "0 0 0 2px rgba(239,68,68,0.12)",
+                                                          }
+                                                        : undefined,
+                                                      value: curFieldStr,
+                                                      onChange: (e) => {
+                                                        const nextV = e.target.value;
+                                                        setFormValues((prev) => ({
+                                                          ...prev,
+                                                          [pName]: nextV,
+                                                        }));
+                                                        if (nextV !== "") {
+                                                          clearFieldValidationError(pName);
+                                                        }
+                                                      },
+                                                      children: [
+                                                        jsx("option", { value: "", children: `请选择${lbl}` }),
+                                                        ...actorRefOptions.map((da) => {
+                                                          const aid = String(da.actor_id || "");
+                                                          const dname = String(da.display_name || aid);
+                                                          const rlbl =
+                                                            da.role_label && da.role_label !== dname
+                                                              ? `（${da.role_label}）`
+                                                              : "";
+                                                          const botTag = da.is_digital_employee ? " 🤖" : "";
+                                                          const stTag = da.domain_status_label
+                                                            ? ` · ${da.domain_status_label}`
+                                                            : "";
+                                                          return jsx(
+                                                            "option",
+                                                            {
+                                                              value: aid,
+                                                              children: `${dname}${rlbl}${botTag}${stTag}`,
+                                                            },
+                                                            `aref-${pName}-${aid}`
+                                                          );
+                                                        }),
+                                                        curFieldStr !== "" &&
+                                                        !actorRefOptions.some(
+                                                          (da) => String(da.actor_id || "") === curFieldStr
+                                                        )
+                                                          ? (() => {
+                                                              const resName = resolveActorDisplayName(
+                                                                snap,
+                                                                curFieldStr
+                                                              );
+                                                              const fallbackLbl =
+                                                                resName && resName !== curFieldStr
+                                                                  ? `${resName}（${curFieldStr}）`
+                                                                  : curFieldStr;
+                                                              return jsx(
+                                                                "option",
+                                                                {
+                                                                  value: curFieldStr,
+                                                                  children: fallbackLbl,
+                                                                },
+                                                                `aref-cur-${curFieldStr}`
+                                                              );
+                                                            })()
+                                                          : null,
+                                                      ],
+                                                    }),
                                                     isFieldInvalid
                                                       ? jsx("div", {
                                                           style: {
@@ -5526,11 +8350,305 @@ window.__ModuleLoader__.load({
                                                           },
                                                           children: fieldInvalidMsg
                                                             ? `⚠ ${fieldInvalidMsg}`
-                                                            : `⚠ 请检查「${lbl}」`,
+                                                            : `⚠ 请选择「${lbl}」`,
                                                         })
                                                       : null,
                                                   ],
                                                 })
+                                              : voRefRender
+                                                ? (() => {
+                                                    const curObj =
+                                                      formValues[pName] &&
+                                                      typeof formValues[pName] === "object" &&
+                                                      !Array.isArray(formValues[pName])
+                                                        ? formValues[pName]
+                                                        : {};
+                                                    const subEntries = Object.entries(
+                                                      voRefRender.schema.properties || {}
+                                                    );
+                                                    const updateSub = (sk, sval) => {
+                                                      setFormValues((prev) => {
+                                                        const prevObj =
+                                                          prev[pName] &&
+                                                          typeof prev[pName] === "object" &&
+                                                          !Array.isArray(prev[pName])
+                                                            ? prev[pName]
+                                                            : {};
+                                                        return {
+                                                          ...prev,
+                                                          [pName]: { ...prevObj, [sk]: sval },
+                                                        };
+                                                      });
+                                                      clearFieldValidationError(pName);
+                                                    };
+                                                    return jsxs("div", {
+                                                      "data-oo-value-object-fieldset": pName,
+                                                      style: {
+                                                        border: isFieldInvalid
+                                                          ? "1px solid #ef4444"
+                                                          : "1px solid #cbd5e1",
+                                                        background: "#f8fafc",
+                                                        borderRadius: "8px",
+                                                        padding: "8px 10px",
+                                                        display: "grid",
+                                                        gridTemplateColumns:
+                                                          "repeat(auto-fit, minmax(150px, 1fr))",
+                                                        gap: "8px",
+                                                      },
+                                                      children: subEntries.map(([sk, ss]) => {
+                                                        const sLbl = resolveVoSubfieldLabelZh(
+                                                          snap,
+                                                          voRefRender.name,
+                                                          sk,
+                                                          ss
+                                                        );
+                                                        const isSubBool = ss?.type === "boolean";
+                                                        const isSubNum =
+                                                          ss?.type === "integer" ||
+                                                          ss?.type === "number" ||
+                                                          (Array.isArray(ss?.anyOf) &&
+                                                            ss.anyOf.some(
+                                                              (x) =>
+                                                                x?.type === "integer" ||
+                                                                x?.type === "number"
+                                                            ));
+                                                        const subFmt = !isSubNum
+                                                          ? getPydanticSchemaFormat(ss)
+                                                          : "";
+                                                        const subVal = curObj[sk];
+                                                        return jsxs(
+                                                          "label",
+                                                          {
+                                                            style: {
+                                                              display: "flex",
+                                                              flexDirection: "column",
+                                                              gap: "3px",
+                                                              fontSize: "11px",
+                                                              color: "#475569",
+                                                              fontWeight: 600,
+                                                            },
+                                                            children: [
+                                                              jsx("span", { children: sLbl }),
+                                                              isSubBool
+                                                                ? jsx("input", {
+                                                                    type: "checkbox",
+                                                                    "data-oo-vo-subfield": `${pName}.${sk}`,
+                                                                    checked: Boolean(subVal),
+                                                                    onChange: (e) =>
+                                                                      updateSub(
+                                                                        sk,
+                                                                        e.target.checked
+                                                                      ),
+                                                                  })
+                                                                : subFmt
+                                                                  ? jsx("input", {
+                                                                      type:
+                                                                        subFmt === "date-time"
+                                                                          ? "datetime-local"
+                                                                          : subFmt,
+                                                                      className: "oo-input",
+                                                                      "data-oo-vo-subfield": `${pName}.${sk}`,
+                                                                      value: toTemporalInputValue(
+                                                                        subVal,
+                                                                        subFmt
+                                                                      ),
+                                                                      onChange: (e) =>
+                                                                        updateSub(
+                                                                          sk,
+                                                                          e.target.value
+                                                                        ),
+                                                                    })
+                                                                  : jsx("input", {
+                                                                      type: isSubNum ? "number" : "text",
+                                                                      className: "oo-input",
+                                                                      "data-oo-vo-subfield": `${pName}.${sk}`,
+                                                                      value:
+                                                                        subVal === undefined ||
+                                                                        subVal === null
+                                                                          ? ""
+                                                                          : String(subVal),
+                                                                      placeholder: sLbl,
+                                                                      onChange: (e) =>
+                                                                        updateSub(
+                                                                          sk,
+                                                                          e.target.value
+                                                                        ),
+                                                                    }),
+                                                            ],
+                                                          },
+                                                          sk
+                                                        );
+                                                      }),
+                                                    });
+                                                  })()
+                                                : voArrRefRender
+                                                  ? (() => {
+                                                      const curList = Array.isArray(formValues[pName])
+                                                        ? formValues[pName]
+                                                        : [];
+                                                      const subEntries = Object.entries(
+                                                        voArrRefRender.schema.properties || {}
+                                                      );
+                                                      const blankRow = () => {
+                                                        const outR = {};
+                                                        for (const [sk, ss] of subEntries) {
+                                                          outR[sk] =
+                                                            ss?.default !== undefined &&
+                                                            ss?.default !== null
+                                                              ? ss.default
+                                                              : ss?.type === "boolean"
+                                                                ? false
+                                                                : ss?.type === "integer" ||
+                                                                    ss?.type === "number"
+                                                                  ? 0
+                                                                  : "";
+                                                        }
+                                                        return outR;
+                                                      };
+                                                      return jsxs("div", {
+                                                        "data-oo-value-object-list": pName,
+                                                        style: {
+                                                          display: "flex",
+                                                          flexDirection: "column",
+                                                          gap: "6px",
+                                                        },
+                                                        children: [
+                                                          ...curList.map((rowObj, rIdx) =>
+                                                            jsxs(
+                                                              "div",
+                                                              {
+                                                                style: {
+                                                                  border: "1px solid #cbd5e1",
+                                                                  background: "#f8fafc",
+                                                                  borderRadius: "8px",
+                                                                  padding: "6px 8px",
+                                                                  display: "grid",
+                                                                  gridTemplateColumns:
+                                                                    "repeat(auto-fit, minmax(120px, 1fr)) auto",
+                                                                  gap: "6px",
+                                                                  alignItems: "end",
+                                                                },
+                                                                children: [
+                                                                  ...subEntries.map(([sk, ss]) => {
+                                                                    const sLbl =
+                                                                      resolveVoSubfieldLabelZh(
+                                                                        snap,
+                                                                        voArrRefRender.name,
+                                                                        sk,
+                                                                        ss
+                                                                      );
+                                                                    const isSubNum =
+                                                                      ss?.type === "integer" ||
+                                                                      ss?.type === "number";
+                                                                    const v =
+                                                                      rowObj &&
+                                                                      typeof rowObj === "object"
+                                                                        ? rowObj[sk]
+                                                                        : "";
+                                                                    return jsxs(
+                                                                      "label",
+                                                                      {
+                                                                        style: {
+                                                                          display: "flex",
+                                                                          flexDirection: "column",
+                                                                          gap: "2px",
+                                                                          fontSize: "11px",
+                                                                          color: "#475569",
+                                                                        },
+                                                                        children: [
+                                                                          jsx("span", {
+                                                                            children: sLbl,
+                                                                          }),
+                                                                          jsx("input", {
+                                                                            type: isSubNum
+                                                                              ? "number"
+                                                                              : "text",
+                                                                            className: "oo-input",
+                                                                            value:
+                                                                              v === undefined ||
+                                                                              v === null
+                                                                                ? ""
+                                                                                : String(v),
+                                                                            onChange: (e) => {
+                                                                              const nv =
+                                                                                e.target.value;
+                                                                              setFormValues(
+                                                                                (prev) => {
+                                                                                  const arr =
+                                                                                    Array.isArray(
+                                                                                      prev[pName]
+                                                                                    )
+                                                                                      ? [
+                                                                                          ...prev[
+                                                                                            pName
+                                                                                          ],
+                                                                                        ]
+                                                                                      : [];
+                                                                                  arr[rIdx] = {
+                                                                                    ...(arr[rIdx] ||
+                                                                                      {}),
+                                                                                    [sk]: nv,
+                                                                                  };
+                                                                                  return {
+                                                                                    ...prev,
+                                                                                    [pName]: arr,
+                                                                                  };
+                                                                                }
+                                                                              );
+                                                                              clearFieldValidationError(
+                                                                                pName
+                                                                              );
+                                                                            },
+                                                                          }),
+                                                                        ],
+                                                                      },
+                                                                      sk
+                                                                    );
+                                                                  }),
+                                                                  jsx("button", {
+                                                                    type: "button",
+                                                                    className: "oo-btn",
+                                                                    onClick: () => {
+                                                                      setFormValues((prev) => ({
+                                                                        ...prev,
+                                                                        [pName]: (
+                                                                          Array.isArray(
+                                                                            prev[pName]
+                                                                          )
+                                                                            ? prev[pName]
+                                                                            : []
+                                                                        ).filter(
+                                                                          (_, i) => i !== rIdx
+                                                                        ),
+                                                                      }));
+                                                                    },
+                                                                    children: "删",
+                                                                  }),
+                                                                ],
+                                                              },
+                                                              rIdx
+                                                            )
+                                                          ),
+                                                          jsx("button", {
+                                                            type: "button",
+                                                            className: "oo-btn",
+                                                            style: { alignSelf: "flex-start" },
+                                                            onClick: () => {
+                                                              setFormValues((prev) => ({
+                                                                ...prev,
+                                                                [pName]: [
+                                                                  ...(Array.isArray(prev[pName])
+                                                                    ? prev[pName]
+                                                                    : []),
+                                                                  blankRow(),
+                                                                ],
+                                                              }));
+                                                            },
+                                                            children: "+ 添加一行",
+                                                          }),
+                                                        ],
+                                                      });
+                                                    })()
                                               : pSchema.type === "boolean"
                                                 ? jsx("input", {
                                                     type: "checkbox",
@@ -5542,41 +8660,63 @@ window.__ModuleLoader__.load({
                                                       })),
                                                   })
                                                 : Array.isArray(pSchema.enum) && pSchema.enum.length > 0
-                                                  ? jsxs("select", {
-                                                      className: "oo-select",
-                                                      "data-oo-param-input": pName,
-                                                      value: String(formValues[pName] ?? ""),
-                                                      onChange: (e) =>
-                                                        setFormValues((prev) => ({
-                                                          ...prev,
-                                                          [pName]: e.target.value,
-                                                        })),
+                                                  ? jsxs(Fragment, {
                                                       children: [
-                                                        jsx("option", { value: "", children: `请选择${lbl}` }),
-                                                        ...pSchema.enum.map((ev) =>
-                                                          jsx("option", { value: String(ev), children: String(ev) }, String(ev))
-                                                        ),
+                                                        jsxs("select", {
+                                                          className: "oo-select",
+                                                          "data-oo-param-input": pName,
+                                                          "aria-invalid": isFieldInvalid ? "true" : undefined,
+                                                          style: isFieldInvalid
+                                                            ? {
+                                                                borderColor: "#ef4444",
+                                                                background: "#fef2f2",
+                                                                boxShadow: "0 0 0 2px rgba(239,68,68,0.12)",
+                                                              }
+                                                            : undefined,
+                                                          value: String(formValues[pName] ?? ""),
+                                                          onChange: (e) => {
+                                                            const nextV = e.target.value;
+                                                            setFormValues((prev) => ({
+                                                              ...prev,
+                                                              [pName]: nextV,
+                                                            }));
+                                                            if (nextV !== "") {
+                                                              clearFieldValidationError(pName);
+                                                            }
+                                                          },
+                                                          children: [
+                                                            jsx("option", { value: "", children: `请选择${lbl}` }),
+                                                            ...pSchema.enum.map((ev) =>
+                                                              jsx("option", { value: String(ev), children: String(ev) }, String(ev))
+                                                            ),
+                                                          ],
+                                                        }),
+                                                        isFieldInvalid
+                                                          ? jsx("div", {
+                                                              style: {
+                                                                fontSize: "11px",
+                                                                color: "#dc2626",
+                                                                fontWeight: 600,
+                                                              },
+                                                              children: fieldInvalidMsg
+                                                                ? `⚠ ${fieldInvalidMsg}`
+                                                                : `⚠ 请选择「${lbl}」`,
+                                                            })
+                                                          : null,
                                                       ],
                                                     })
                                                   : (() => {
                                                       const isNum =
                                                         pSchema.type === "integer" ||
                                                         pSchema.type === "number";
+                                                      const temporalFmt = !isNum
+                                                        ? getPydanticSchemaFormat(pSchema)
+                                                        : "";
                                                       const lblKey = `${pName} ${lbl}`;
-                                                      const isDateOnly =
-                                                        !isNum &&
-                                                        /(日期|date)/i.test(lblKey) &&
-                                                        !/(时间|time|时长|天数)/i.test(lblKey);
-                                                      const isDateTime =
-                                                        !isNum &&
-                                                        !isDateOnly &&
-                                                        /(时间|time)/i.test(lblKey) &&
-                                                        !/(时长|小时|分钟|天数|工期|duration|hours)/i.test(lblKey);
                                                       const isLongOrIdentity =
                                                         isNum ||
                                                         isCreatePk ||
-                                                        isDateOnly ||
-                                                        isDateTime ||
+                                                        Boolean(temporalFmt) ||
                                                         /(描述|备注|原因|说明|方案|意见|记录|结论|地址|项目|姓名|名称|电话|手机|车牌|编号|单号|desc|note|reason|name|phone|plate|addr)/i.test(
                                                           lblKey
                                                         );
@@ -5599,73 +8739,45 @@ window.__ModuleLoader__.load({
                                                           seenChoices.add(v);
                                                           quickChoices.push(v);
                                                         };
-                                                        const matchingRoleObj = (snap?.roles || []).find(
-                                                          (r) =>
-                                                            r.kind !== "external" &&
-                                                            r.name !== "admin" &&
-                                                            r.display_label &&
-                                                            (lbl === r.display_label || lbl.includes(r.display_label))
-                                                        );
-                                                        if (matchingRoleObj) {
-                                                          for (const da of snap?.demo_actors || []) {
-                                                            if (da.role === matchingRoleObj.name && da.display_name) {
-                                                              addChoice(da.display_name);
-                                                            }
-                                                          }
-                                                        }
                                                         const otRows = primaryOtDef?.name
                                                           ? snap?.visible_records_by_type?.[primaryOtDef.name] || []
                                                           : [];
                                                         for (const r of otRows) {
                                                           if (r && typeof r[pName] === "string") addChoice(r[pName]);
                                                         }
-                                                        if (!matchingRoleObj) {
-                                                          // ONLY scan field description + guards specifically bound to THIS field `pName`!
-                                                          const fieldGuards = (activeActionDef?.guards || []).filter(
-                                                            (g) => g.field === pName
-                                                          );
-                                                          const hintSources = [
-                                                            pSchema.description || "",
-                                                            ...fieldGuards.map(
-                                                              (g) => `${g.message || ""} ${g.summary_zh || ""}`
-                                                            ),
-                                                          ].join(" ");
-                                                          // Extract explicit slash/dunhao enumerated choices like 现金/微信/刷卡 or 微信 / 支付宝 / 现金 / 刷卡
-                                                          const enumRe =
-                                                            /([\u4e00-\u9fa5A-Za-z]{2,6}(?:\s*[/、]\s*[\u4e00-\u9fa5A-Za-z]{2,6}){1,5})/g;
-                                                          let m;
-                                                          while ((m = enumRe.exec(hintSources)) !== null) {
-                                                            const parts = m[1].split(/\s*[/、]\s*/);
-                                                            if (parts.length >= 2 && parts.every((x) => x.length <= 6)) {
-                                                              parts.forEach(addChoice);
-                                                            }
+                                                        // ONLY scan field description + guards specifically bound to THIS field `pName`!
+                                                        const fieldGuards = (activeActionDef?.guards || []).filter(
+                                                          (g) => g.field === pName
+                                                        );
+                                                        const hintSources = [
+                                                          pSchema.description || "",
+                                                          ...fieldGuards.map(
+                                                            (g) => `${g.message || ""} ${g.summary_zh || ""}`
+                                                          ),
+                                                        ].join(" ");
+                                                        const enumRe =
+                                                          /([\u4e00-\u9fa5A-Za-z]{2,6}(?:\s*[/、]\s*[\u4e00-\u9fa5A-Za-z]{2,6}){1,5})/g;
+                                                        let m;
+                                                        while ((m = enumRe.exec(hintSources)) !== null) {
+                                                          const parts = m[1].split(/\s*[/、]\s*/);
+                                                          if (parts.length >= 2 && parts.every((x) => x.length <= 6)) {
+                                                            parts.forEach(addChoice);
                                                           }
-                                                          // Extract quoted option terms like 「...」 mentioned in THIS field's own description/guard
-                                                          const quotedRe = /[「『“"]([\u4e00-\u9fa5A-Za-z0-9]{2,8})[」』”"]/g;
-                                                          let qm;
-                                                          while ((qm = quotedRe.exec(hintSources)) !== null) {
-                                                            if (qm[1] !== lbl && !/状态|字段|记录|对象/.test(qm[1])) {
-                                                              addChoice(qm[1]);
-                                                            }
+                                                        }
+                                                        const quotedRe = /[「『“"]([\u4e00-\u9fa5A-Za-z0-9]{2,8})[」』”"]/g;
+                                                        let qm;
+                                                        while ((qm = quotedRe.exec(hintSources)) !== null) {
+                                                          if (qm[1] !== lbl && !/状态|字段|记录|对象/.test(qm[1])) {
+                                                            addChoice(qm[1]);
                                                           }
                                                         }
                                                       }
                                                       const showChips =
                                                         quickChoices.length >= 1 && quickChoices.length <= 6;
-                                                      const fillNow = () => {
-                                                        const d = new Date();
-                                                        const pad = (n) => String(n).padStart(2, "0");
-                                                        const ymd = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-                                                        const val = isDateOnly
-                                                          ? ymd
-                                                          : `${ymd} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-                                                        setFormValues((prev) => ({ ...prev, [pName]: val }));
-                                                      };
                                                       const isMultilineText =
                                                         !isNum &&
                                                         !isCreatePk &&
-                                                        !isDateOnly &&
-                                                        !isDateTime &&
+                                                        !temporalFmt &&
                                                         /(记录|诊断|结论|病历|处置|摘要|医嘱|说明|备注|描述|详情|意见|record|diagnosis|summary|note|desc)/i.test(
                                                           lblKey
                                                         );
@@ -5675,7 +8787,38 @@ window.__ModuleLoader__.load({
                                                           jsxs("div", {
                                                             style: { display: "flex", gap: "4px", alignItems: isMultilineText ? "stretch" : "center" },
                                                             children: [
-                                                              isMultilineText
+                                                              temporalFmt
+                                                                ? jsx("input", {
+                                                                    type:
+                                                                      temporalFmt === "date-time"
+                                                                        ? "datetime-local"
+                                                                        : temporalFmt,
+                                                                    className: "oo-input",
+                                                                    "data-oo-param-input": pName,
+                                                                    "data-oo-temporal-format": temporalFmt,
+                                                                    lang: "zh-CN",
+                                                                    "aria-invalid": isFieldInvalid ? "true" : undefined,
+                                                                    style: isFieldInvalid
+                                                                      ? {
+                                                                          borderColor: "#ef4444",
+                                                                          background: "#fef2f2",
+                                                                          boxShadow: "0 0 0 2px rgba(239,68,68,0.12)",
+                                                                        }
+                                                                      : undefined,
+                                                                    value: toTemporalInputValue(
+                                                                      formValues[pName],
+                                                                      temporalFmt
+                                                                    ),
+                                                                    onChange: (e) => {
+                                                                      const nextV = e.target.value;
+                                                                      setFormValues((prev) => ({
+                                                                        ...prev,
+                                                                        [pName]: nextV,
+                                                                      }));
+                                                                      clearFieldValidationError(pName);
+                                                                    },
+                                                                  })
+                                                                : isMultilineText
                                                                 ? jsx("textarea", {
                                                                     rows: 3,
                                                                     className: "oo-input",
@@ -5701,11 +8844,7 @@ window.__ModuleLoader__.load({
                                                                         ...prev,
                                                                         [pName]: e.target.value,
                                                                       }));
-                                                                      if (isFieldInvalid) {
-                                                                        setInvalidFields((prev) =>
-                                                                          prev.filter((x) => x !== pName)
-                                                                        );
-                                                                      }
+                                                                      clearFieldValidationError(pName);
                                                                     },
                                                                   })
                                                                 : jsx("input", {
@@ -5731,14 +8870,10 @@ window.__ModuleLoader__.load({
                                                                         ...prev,
                                                                         [pName]: e.target.value,
                                                                       }));
-                                                                      if (isFieldInvalid) {
-                                                                        setInvalidFields((prev) =>
-                                                                          prev.filter((x) => x !== pName)
-                                                                        );
-                                                                      }
+                                                                      clearFieldValidationError(pName);
                                                                     },
                                                                   }),
-                                                              isDateOnly || isDateTime
+                                                              temporalFmt
                                                                 ? jsx("button", {
                                                                     type: "button",
                                                                     className: "oo-btn",
@@ -5747,8 +8882,15 @@ window.__ModuleLoader__.load({
                                                                       padding: "5px 8px",
                                                                       fontSize: "11.5px",
                                                                     },
-                                                                    onClick: fillNow,
-                                                                    children: isDateOnly ? "📅 填今天" : "🕒 填当前时间",
+                                                                    onClick: () => {
+                                                                      setFormValues((prev) => ({
+                                                                        ...prev,
+                                                                        [pName]: nowForTemporalFormat(temporalFmt),
+                                                                      }));
+                                                                      clearFieldValidationError(pName);
+                                                                    },
+                                                                    children:
+                                                                      temporalFmt === "date" ? "📅 今天" : "🕒 此刻",
                                                                   })
                                                                 : null,
                                                             ],
@@ -5791,11 +8933,13 @@ window.__ModuleLoader__.load({
                                                                           padding: "1px 8px",
                                                                           fontSize: "11px",
                                                                         },
-                                                                        onClick: () =>
+                                                                        onClick: () => {
                                                                           setFormValues((prev) => ({
                                                                             ...prev,
                                                                             [pName]: ch,
-                                                                          })),
+                                                                          }));
+                                                                          clearFieldValidationError(pName);
+                                                                        },
                                                                         children: ch,
                                                                       },
                                                                       `qc-${pName}-${ch}`
@@ -6077,8 +9221,8 @@ window.__ModuleLoader__.load({
                                         style: { fontSize: "12px", fontWeight: 600, color: "#991b1b" },
                                         children:
                                           !targetActor && siblingAction
-                                            ? `🔒 当前「${fieldLabel}」为 ${currentValue}（${
-                                                pg.summary_zh || pg.message || "超出直接放行限额"
+                                            ? `🔒 当前「${fieldLabel}」为 ${currentValue}（本动作适用条件：${
+                                                pg.summary_zh || pg.message || "满足指定门槛"
                                               }），不可直接办理「${activeActionDef?.display_label || ""}」，请改用「${
                                                 siblingAction.display_label || siblingAction.name
                                               }」。`
@@ -6141,7 +9285,7 @@ window.__ModuleLoader__.load({
                                             disabled: true,
                                             children:
                                               !targetActor && siblingAction
-                                                ? `🔒 当前超限，请改用「${siblingAction.display_label || siblingAction.name}」`
+                                                ? `🔒 未满足当前动作门槛，请改用「${siblingAction.display_label || siblingAction.name}」`
                                                 : `🔒 需「${roleLabel}」核准后方可提交`,
                                           }),
                                         ],
@@ -6303,9 +9447,10 @@ window.__ModuleLoader__.load({
                             children: [
                               `👁️ 当前账号可见业务记录`,
                               currentActor
-                                ? `（权限范围：${(currentActor.clearance_tags || [])
-                                    .map((t) => formatClearanceTagZh(snap, t))
-                                    .join("、")} · 点击行自动带入编号）`
+                                ? `（权限范围：${formatClearanceTagsZh(
+                                    snap,
+                                    currentActor.clearance_tags || []
+                                  ).join("、")} · 点击行自动带入编号）`
                                 : "",
                             ],
                           }),
@@ -6598,7 +9743,7 @@ window.__ModuleLoader__.load({
                                                             (snap.status_labels && snap.status_labels[val]) ||
                                                             String(val ?? ""),
                                                         })
-                                                      : String(val ?? ""),
+                                                      : formatDisplayValue(snap, val ?? "", Boolean(f.is_actor_ref), f.value_type || ""),
                                                 },
                                                 f.name
                                               );
@@ -8555,7 +11700,7 @@ window.__ModuleLoader__.load({
                     children: [
                       jsx("span", {
                         className: "oo-badge oo-badge-neutral",
-                        children: "📦 旧版蓝图（已更新）",
+                        children: "📦 历史蓝图（已有新版）",
                       }),
                       jsx("span", {
                         className: "oo-card-title",
@@ -8588,7 +11733,7 @@ window.__ModuleLoader__.load({
                   children: [
                     jsx("span", {
                       className: isStaleCard ? "oo-badge oo-badge-neutral" : "oo-badge oo-badge-info",
-                      children: isStaleCard ? "📦 旧版蓝图（已更新）" : "📐 业务蓝图",
+                      children: isStaleCard ? "📦 历史蓝图（已有新版）" : "📐 业务蓝图",
                     }),
                     jsx("span", {
                       className: "oo-card-title",
@@ -8813,6 +11958,9 @@ window.__ModuleLoader__.load({
                           ot: inspectedOt,
                           snapshot: snap,
                           onClose: () => setSelectedOt(""),
+                          baseUrl,
+                          onSnapUpdated: setSnap,
+                          onSelectOt: setSelectedOt,
                         })
                       : null,
                   ],
@@ -9145,7 +12293,9 @@ window.__ModuleLoader__.load({
           const coerced = {};
           for (const [k, sc] of Object.entries(props)) {
             const raw = paramVals[k];
-            if (sc?.type === "integer") {
+            if (schemaAllowsNull(sc) && (raw === "" || raw === undefined || raw === null)) {
+              coerced[k] = null;
+            } else if (sc?.type === "integer") {
               if (raw !== "" && raw !== undefined && raw !== null) coerced[k] = parseInt(raw, 10);
             } else if (sc?.type === "number") {
               if (raw !== "" && raw !== undefined && raw !== null) coerced[k] = parseFloat(raw);
@@ -9249,37 +12399,86 @@ window.__ModuleLoader__.load({
                   gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
                   gap: "10px",
                 },
-                children: propsEntries.map(([pname, sc]) =>
-                  jsxs(
+                children: propsEntries.map(([pname, sc]) => {
+                  const fnReq = reqSet.has(pname);
+                  const fnFmt = getPydanticSchemaFormat(sc);
+                  const fnActorMeta = getPydanticActorRefMeta(sc);
+                  const fnActorOpts = fnActorMeta ? getActorRefOptions(snap, fnActorMeta.actorRole) : [];
+                  return jsxs(
                     "label",
                     {
                       style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" },
                       children: [
-                        jsx("span", {
+                        jsxs("span", {
                           style: { fontWeight: 600, color: "#334155" },
-                          children: `${sc?.title || pname}${reqSet.has(pname) ? " *" : ""}`,
+                          children: [
+                            sc?.title || pname,
+                            fnReq
+                              ? jsx("span", {
+                                  className: "oo-req-star",
+                                  "aria-hidden": "true",
+                                  children: "*",
+                                })
+                              : null,
+                          ],
                         }),
-                        sc?.type === "boolean"
-                          ? jsx("input", {
-                              type: "checkbox",
-                              checked: Boolean(paramVals[pname]),
-                              onChange: (e) =>
-                                setParamVals((p) => ({ ...p, [pname]: e.target.checked })),
-                            })
-                          : jsx("input", {
-                              className: "oo-input",
-                              type:
-                                sc?.type === "integer" || sc?.type === "number" ? "number" : "text",
-                              value: paramVals[pname] ?? "",
-                              placeholder: sc?.description || `输入 ${pname}`,
+                        fnActorMeta && fnActorOpts.length > 0
+                          ? jsxs("select", {
+                              className: "oo-select",
+                              "data-oo-actor-ref-select": "true",
+                              value: String(paramVals[pname] ?? ""),
                               onChange: (e) =>
                                 setParamVals((p) => ({ ...p, [pname]: e.target.value })),
-                            }),
+                              children: [
+                                jsx("option", { value: "", children: `请选择${sc?.title || pname}` }),
+                                ...fnActorOpts.map((da) =>
+                                  jsx(
+                                    "option",
+                                    {
+                                      value: da.actor_id,
+                                      children: `${da.display_name || da.actor_id}${
+                                        da.role_label &&
+                                        da.role_label !== (da.display_name || da.actor_id)
+                                          ? `（${da.role_label}）`
+                                          : ""
+                                      }`,
+                                    },
+                                    `fn-aref-${pname}-${da.actor_id}`
+                                  )
+                                ),
+                              ],
+                            })
+                          : sc?.type === "boolean"
+                            ? jsx("input", {
+                                type: "checkbox",
+                                checked: Boolean(paramVals[pname]),
+                                onChange: (e) =>
+                                  setParamVals((p) => ({ ...p, [pname]: e.target.checked })),
+                              })
+                            : fnFmt
+                              ? jsx("input", {
+                                  className: "oo-input",
+                                  type: fnFmt === "date-time" ? "datetime-local" : fnFmt,
+                                  "data-oo-temporal-format": fnFmt,
+                                  lang: "zh-CN",
+                                  value: toTemporalInputValue(paramVals[pname], fnFmt),
+                                  onChange: (e) =>
+                                    setParamVals((p) => ({ ...p, [pname]: e.target.value })),
+                                })
+                              : jsx("input", {
+                                  className: "oo-input",
+                                  type:
+                                    sc?.type === "integer" || sc?.type === "number" ? "number" : "text",
+                                  value: paramVals[pname] ?? "",
+                                  placeholder: sc?.description || `输入 ${pname}`,
+                                  onChange: (e) =>
+                                    setParamVals((p) => ({ ...p, [pname]: e.target.value })),
+                                }),
                       ],
                     },
                     `fnp-${pname}`
-                  )
-                ),
+                  );
+                }),
               })
             : null,
           jsxs("div", {
@@ -9364,6 +12563,7 @@ window.__ModuleLoader__.load({
       const [selectedAction, setSelectedAction] = useState("");
       const [draftParams, setDraftParams] = useState({});
       const [selectedRefs, setSelectedRefs] = useState([]);
+      const [agentFilledFields, setAgentFilledFields] = useState([]);
       const [utterance, setUtterance] = useState("");
       const [busy, setBusy] = useState(false);
       const [driftNotice, setDriftNotice] = useState("");
@@ -9375,8 +12575,24 @@ window.__ModuleLoader__.load({
       const [showOptionalParams, setShowOptionalParams] = useState(false);
       const [editingProposal, setEditingProposal] = useState(false);
       const [lastReceiptSummary, setLastReceiptSummary] = useState("");
+      const counterCardIdRef = useRef(`rc-${Math.random().toString(36).slice(2, 10)}`);
+      const [isStaleCounter, setIsStaleCounter] = useState(false);
+      const [staleCounterExpanded, setStaleCounterExpanded] = useState(false);
+      const liveCtxRef = useRef({ sessionId: "", extRole: "", counterRole: "", instanceId: "" });
       const inputRef = useRef(null);
       const turnsBoxRef = useRef(null);
+
+      useEffect(() => {
+        const myId = counterCardIdRef.current;
+        window.dispatchEvent(new CustomEvent("oo-counter-mounted", { detail: { id: myId } }));
+        const onNewCounter = (ev) => {
+          if (ev?.detail?.id && ev.detail.id !== myId) {
+            setIsStaleCounter(true);
+          }
+        };
+        window.addEventListener("oo-counter-mounted", onNewCounter);
+        return () => window.removeEventListener("oo-counter-mounted", onNewCounter);
+      }, []);
 
       const refreshSnap = useCallback(async () => {
         try {
@@ -9388,6 +12604,30 @@ window.__ModuleLoader__.load({
         } catch {}
       }, [baseUrl]);
 
+      const refreshDisclosure = useCallback(async () => {
+        const ctx = liveCtxRef.current;
+        if (!ctx?.sessionId && !ctx?.extRole) return;
+        try {
+          const resp = await fetch(`${baseUrl}/api/builder/studio/negotiation/refresh`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              session_id: ctx.sessionId || undefined,
+              external_role: ctx.extRole || undefined,
+              counter_role: ctx.counterRole || undefined,
+              instance_id: ctx.instanceId || undefined,
+            }),
+          });
+          if (resp.ok) {
+            const body = await resp.json();
+            if (body?.ok && body.disclosure) {
+              setDisclosure(body.disclosure);
+              if (body.labels) setLabels(body.labels);
+            }
+          }
+        } catch {}
+      }, [baseUrl]);
+
       useEffect(() => {
         if (!snap) refreshSnap();
       }, [snap, refreshSnap]);
@@ -9395,17 +12635,24 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const onStudioStateChanged = () => {
           refreshSnap();
+          refreshDisclosure();
           setRightRefreshTick((n) => n + 1);
         };
         window.addEventListener("oo:studio-state-changed", onStudioStateChanged);
         return () => window.removeEventListener("oo:studio-state-changed", onStudioStateChanged);
-      }, [refreshSnap]);
+      }, [refreshSnap, refreshDisclosure]);
 
       useEffect(() => {
-        if (turnsBoxRef.current) {
-          turnsBoxRef.current.scrollTop = turnsBoxRef.current.scrollHeight;
+        const scrollBottom = () => {
+          if (turnsBoxRef.current) {
+            turnsBoxRef.current.scrollTop = turnsBoxRef.current.scrollHeight;
+          }
+        };
+        scrollBottom();
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(scrollBottom);
         }
-      }, [session?.turns?.length, session?.phase]);
+      }, [session?.turns?.length, session?.phase, editingProposal]);
 
       useEffect(() => {
         if (!immersiveOpen) return;
@@ -9454,6 +12701,12 @@ window.__ModuleLoader__.load({
       );
 
       const activeInstanceId = snap?.active_instance?.instance_id || data?.instance_id || "scratch";
+      liveCtxRef.current = {
+        sessionId: session?.session_id || "",
+        extRole: activeExtObj?.name || "",
+        counterRole: activeCounterObj?.name || "",
+        instanceId: activeInstanceId || "",
+      };
 
       const openFreshSession = useCallback(
         async (eRole, cRole, instId) => {
@@ -9485,6 +12738,7 @@ window.__ModuleLoader__.load({
             setDisclosure(pkt);
             setSelectedRefs([]);
             setDraftParams({});
+            setAgentFilledFields([]);
             setEditingProposal(false);
             const reqActs = pkt?.requestable_actions || [];
             setSelectedAction(reqActs.length >= 1 ? reqActs[0].action_name : "");
@@ -9534,13 +12788,26 @@ window.__ModuleLoader__.load({
         }
         return String(rec.object_id || "");
       };
-      const getFriendlyIdValue = (rawVal) => {
+      const getFriendlyIdValue = (rawVal, vtName = "") => {
+        if (typeof rawVal === "boolean") return rawVal ? "是" : "否";
+        if (Array.isArray(rawVal)) {
+          return rawVal.map((item) => getFriendlyIdValue(item, vtName)).join("、");
+        }
+        if (rawVal && typeof rawVal === "object") {
+          return formatDisplayValue(snap, rawVal, false, vtName);
+        }
         if (typeof rawVal !== "string") return String(rawVal ?? "");
         const trimmed = rawVal.trim();
+        if (trimmed === "true") return "是";
+        if (trimmed === "false") return "否";
+        const actorHit = (snap?.demo_actors || []).find((a) => a.actor_id === trimmed);
+        if (actorHit) {
+          return actorHit.display_name || actorHit.role_label || trimmed;
+        }
         const hit = (disclosure?.records || []).find((r) => r.object_id === trimmed);
-        if (!hit) return trimmed;
+        if (!hit) return formatTemporalDisplay(trimmed);
         const friendly = getRecFriendlyTitle(hit);
-        return friendly && friendly !== hit.object_id ? `${friendly}（${hit.object_id}）` : hit.object_id;
+        return friendly || hit.object_id;
       };
 
       const activeReqAction = useMemo(
@@ -9592,13 +12859,53 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const sendExchange = async (overrideMsg) => {
+      const sendExchange = async (overrideMsg, opts = {}) => {
         if (!session?.session_id || busy) return;
         const msg = String(overrideMsg !== undefined ? overrideMsg : utterance).trim();
+        let effMode = String(opts?.mode || "auto").toLowerCase();
         const cleanedParams = {};
+        let hasNonEmptyParam = false;
+        const defsExchange = activeReqAction?.param_json_schema?.$defs || {};
         for (const [k, v] of Object.entries(draftParams || {})) {
-          if (v !== "" && v !== null && v !== undefined) {
-            const pSchema = activeReqAction?.param_json_schema?.properties?.[k];
+          const pSchema = activeReqAction?.param_json_schema?.properties?.[k];
+          if (v && typeof v === "object" && !Array.isArray(v)) {
+            const voSc = resolveRefSchema(pSchema, defsExchange);
+            const subProps = voSc?.schema?.properties || {};
+            const coercedObj = {};
+            for (const [sk, sv] of Object.entries(v)) {
+              const sSc = subProps[sk];
+              const isSubNullable = Array.isArray(sSc?.anyOf) && sSc.anyOf.some((a) => a?.type === "null");
+              const sIsInt =
+                sSc?.type === "integer" ||
+                (Array.isArray(sSc?.anyOf) && sSc.anyOf.some((a) => a?.type === "integer"));
+              const sIsNum =
+                sSc?.type === "number" ||
+                (Array.isArray(sSc?.anyOf) && sSc.anyOf.some((a) => a?.type === "number"));
+              const sIsBool =
+                sSc?.type === "boolean" ||
+                (Array.isArray(sSc?.anyOf) && sSc.anyOf.some((a) => a?.type === "boolean"));
+              if (sv === "" || sv === null || sv === undefined) {
+                if (isSubNullable) coercedObj[sk] = null;
+                continue;
+              }
+              if (sIsInt) {
+                const n = parseInt(String(sv), 10);
+                coercedObj[sk] = Number.isNaN(n) ? sv : n;
+              } else if (sIsNum) {
+                const n = Number(sv);
+                coercedObj[sk] = Number.isNaN(n) ? sv : n;
+              } else if (sIsBool) {
+                coercedObj[sk] = sv === true || sv === "true";
+              } else {
+                coercedObj[sk] = sv;
+              }
+            }
+            if (Object.keys(coercedObj).length > 0) {
+              hasNonEmptyParam = true;
+              cleanedParams[k] = coercedObj;
+            }
+          } else if (v !== "" && v !== null && v !== undefined) {
+            hasNonEmptyParam = true;
             if (pSchema?.type === "integer") {
               const n = parseInt(String(v), 10);
               cleanedParams[k] = Number.isNaN(n) ? v : n;
@@ -9610,9 +12917,17 @@ window.__ModuleLoader__.load({
             } else {
               cleanedParams[k] = v;
             }
+          } else if (effMode === "form") {
+            cleanedParams[k] = "";
           }
         }
-        if (!msg && !selectedAction && Object.keys(cleanedParams).length === 0) return;
+        const hasFormInput = hasNonEmptyParam || selectedRefs.length > 0;
+        const hasAnyFormPayload = Object.keys(cleanedParams).length > 0 || selectedRefs.length > 0;
+        if (effMode === "chat" && !msg && (hasFormInput || selectedAction)) {
+          effMode = "form";
+        }
+        if (effMode === "form" && !selectedAction && !hasFormInput) return;
+        if (!msg && !selectedAction && !hasFormInput) return;
         setBusy(true);
         setErrNotice("");
         setDriftNotice("");
@@ -9622,10 +12937,14 @@ window.__ModuleLoader__.load({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               session_id: session.session_id,
-              utterance: msg || (selectedAction ? `申请办理：${getActLabel(selectedAction)}` : ""),
+              utterance:
+                effMode === "chat"
+                  ? msg
+                  : msg || (selectedAction ? `申请办理：${getActLabel(selectedAction)}` : ""),
               target_action: selectedAction || undefined,
-              proposed_params: Object.keys(cleanedParams).length > 0 ? cleanedParams : undefined,
+              proposed_params: hasAnyFormPayload ? cleanedParams : undefined,
               referenced_records: selectedRefs.length > 0 ? selectedRefs : undefined,
+              interaction_mode: effMode,
               instance_id: activeInstanceId,
             }),
           });
@@ -9638,7 +12957,32 @@ window.__ModuleLoader__.load({
           setEditingProposal(false);
           if (body.labels) setLabels(body.labels);
           if (body.turn?.disclosure) setDisclosure(body.turn.disclosure);
-          setUtterance("");
+          const srvDraftAct = String(body.session?.draft_target_action || "").trim();
+          const switchedAction = Boolean(srvDraftAct && selectedAction && srvDraftAct !== selectedAction);
+          if (srvDraftAct) setSelectedAction(srvDraftAct);
+          const srvDraftParams = body.session?.draft_params;
+          if (switchedAction || effMode === "form") {
+            setDraftParams(
+              srvDraftParams && typeof srvDraftParams === "object" ? { ...srvDraftParams } : {}
+            );
+          } else if (
+            srvDraftParams &&
+            typeof srvDraftParams === "object" &&
+            Object.keys(srvDraftParams).length > 0
+          ) {
+            setDraftParams((prev) => ({ ...prev, ...srvDraftParams }));
+          }
+          const srvDraftRefs = body.session?.draft_referenced_records;
+          if (Array.isArray(srvDraftRefs)) {
+            setSelectedRefs(srvDraftRefs);
+          }
+          const srvUpdated = body.turn?.updated_fields;
+          if (Array.isArray(srvUpdated) && srvUpdated.length > 0) {
+            setAgentFilledFields(srvUpdated);
+          } else if (effMode === "form") {
+            setAgentFilledFields([]);
+          }
+          if (overrideMsg === undefined) setUtterance("");
         } catch (err) {
           setErrNotice(`发送失败：${err?.message || String(err)}`);
         } finally {
@@ -9736,7 +13080,7 @@ window.__ModuleLoader__.load({
       }
 
       const extLabel = activeExtObj?.display_label || activeExtObj?.name || "外部角色";
-      const counterLabel = activeCounterObj?.display_label || activeCounterObj?.name || "对外受理窗口";
+      const counterLabel = activeCounterObj?.display_label || activeCounterObj?.name || "对外接待岗";
       const phase = session?.phase || "OPEN";
       const isTerminal = ["MATERIALIZED", "REJECTED", "CANCELLED", "EXPIRED"].includes(phase);
       const missingSet = new Set(disclosure?.missing_fields || []);
@@ -9877,8 +13221,8 @@ window.__ModuleLoader__.load({
                       (m) => m.role === activeCounterObj?.name && m.status === "ONLINE"
                     );
                     return activeMounted
-                      ? `🛡️ 当前扮演【${extLabel}】对话【${counterLabel}】（🤖 在岗：${activeMounted.display_name}）· 内部台账与敏感字段已自动隔离`
-                      : `🛡️ 当前扮演【${extLabel}】对话【${counterLabel}】· 内部台账与敏感字段已自动隔离`;
+                      ? `🛡️ 当前扮演【${extLabel}】对话【${counterLabel}】（🤖 在岗：${activeMounted.display_name}）· 内部台账与保密字段已按角色自动隔离`
+                      : `🛡️ 当前扮演【${extLabel}】对话【${counterLabel}】· 内部台账与保密字段已按角色自动隔离`;
                   })(),
                 }),
                 jsx("span", {
@@ -9903,7 +13247,7 @@ window.__ModuleLoader__.load({
               ? jsx("div", {
                   style: { padding: "16px", fontSize: "13px", color: "#64748b" },
                   children:
-                    "当前业务蓝图尚未配置外部角色或对外受理窗口，请先在蓝图中添加外部角色与对外接待岗位。",
+                    "当前业务蓝图尚未配置外部角色或对外接待岗，请先在蓝图中添加外部角色与对外接待岗。",
                 })
               : jsxs("div", {
                   style: {
@@ -9915,707 +13259,1200 @@ window.__ModuleLoader__.load({
                     flex: inModal ? 1 : undefined,
                   },
                   children: [
-                    // 1) Controlled Public Catalog Records (when configured); skip duplicate gray box when zero views are exposed
-                    (disclosure?.records?.length || 0) > 0 || disclosure?.view_name
-                      ? jsxs("div", {
-                          "data-oo-disclosure-panel": "true",
-                          style: {
-                            border: "1px solid #e2e8f0",
-                            borderRadius: "8px",
-                            padding: "9px 11px",
-                            background: "#f8fafc",
-                          },
-                          children: [
-                            jsxs("div", {
-                              style: {
-                                display: "flex",
-                                justifyContent: "space-between",
-                                alignItems: "center",
-                                marginBottom: "6px",
-                                flexWrap: "wrap",
-                                gap: "6px",
-                              },
-                              children: [
-                                jsx("span", {
-                                  style: { fontSize: "12px", fontWeight: 700, color: "#0f172a" },
-                                  children: `📋 公开可选项目（${
-                                    disclosure?.records?.length ?? 0
-                                  } 项 · 点击带入申请）`,
-                                }),
-                                jsx("span", {
-                                  className: "oo-badge oo-badge-neutral",
-                                  style: { fontSize: "11px" },
-                                  children: "公开服务目录",
-                                }),
-                              ],
-                            }),
-                        disclosure?.records?.length > 0
-                          ? jsx("div", {
-                              "data-oo-disclosure-records": "true",
-                              style: {
-                                display: "grid",
-                                gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
-                                gap: "6px",
-                                maxHeight: "170px",
-                                overflowY: "auto",
-                              },
-                              children: disclosure.records.map((rec) => {
-                                const isChosen = selectedRefs.some(
-                                  (r) => r[0] === rec.object_type && r[1] === rec.object_id
-                                );
-                                const previewEntries = Object.entries(rec.fields || {})
-                                  .filter(
-                                    ([k, v]) =>
-                                      v !== null &&
-                                      v !== undefined &&
-                                      v !== "" &&
-                                      v !== "***" &&
-                                      v !== -1 &&
-                                      k !== "status" &&
-                                      String(v) !== rec.object_id &&
-                                      String(v) !== rec.title
-                                  )
-                                  .slice(0, 5);
-                                return jsxs(
-                                  "button",
-                                  {
-                                    type: "button",
-                                    "data-oo-disclosure-record-id": rec.object_id,
-                                    "data-selected": String(isChosen),
-                                    onClick: () => toggleSelectRecord(rec),
-                                    style: {
-                                      textAlign: "left",
-                                      padding: "7px 9px",
-                                      borderRadius: "7px",
-                                      border: isChosen ? "2px solid #2563eb" : "1px solid #cbd5e1",
-                                      background: isChosen ? "#eff6ff" : "#ffffff",
-                                      cursor: "pointer",
-                                      display: "flex",
-                                      flexDirection: "column",
-                                      gap: "3px",
-                                    },
-                                    children: [
-                                      jsxs("div", {
-                                        style: {
-                                          display: "flex",
-                                          justifyContent: "space-between",
-                                          alignItems: "center",
-                                          gap: "6px",
-                                        },
-                                        children: [
-                                           jsx("span", {
-                                             style: {
-                                               fontSize: "12.5px",
-                                               fontWeight: 700,
-                                               color: "#0f172a",
-                                             },
-                                             children: `${isChosen ? "✓ " : ""}${getRecFriendlyTitle(rec)}`,
-                                           }),
-                                          jsx("span", {
-                                            style: {
-                                              fontSize: "10.5px",
-                                              color: "#64748b",
-                                              background: "#f1f5f9",
-                                              padding: "1px 5px",
-                                              borderRadius: "4px",
-                                            },
-                                            children: `${getObjLabel(rec.object_type)} · v${rec.version}`,
-                                          }),
-                                        ],
-                                      }),
-                                      jsxs("div", {
-                                        style: {
-                                          fontSize: "11px",
-                                          color: "#475569",
-                                          display: "flex",
-                                          flexWrap: "wrap",
-                                          gap: "6px",
-                                        },
-                                        children: [
-                                          jsx("span", { children: `编号：${rec.object_id}` }),
-                                          rec.fields?.status
-                                            ? jsx("span", {
-                                                style: { color: "#0369a1", fontWeight: 600 },
-                                                children: `状态：${getStatusLabel(rec.fields.status)}`,
-                                              })
-                                            : null,
-                                          ...previewEntries.map(([fk, fv]) =>
-                                            jsx(
-                                              "span",
-                                              {
-                                                children: `${getFieldLabel(rec.object_type, fk)}：${String(fv)}`,
-                                              },
-                                              `pf-${rec.object_id}-${fk}`
-                                            )
-                                          ),
-                                        ],
-                                      }),
-                                    ],
-                                  },
-                                  `${rec.object_type}-${rec.object_id}`
-                                );
+                    (() => {
+                      const canEditFormAndChat = !isTerminal && (phase !== "PROPOSED" || editingProposal);
+                      const hasCatalogSection = Boolean((disclosure?.records?.length || 0) > 0 || disclosure?.view_name);
+                      const hasActionSection = Boolean((disclosure?.requestable_actions || []).length > 0 && canEditFormAndChat);
+                      const showLeftFormPane = canEditFormAndChat && (hasCatalogSection || hasActionSection);
+                      const syncedSet = new Set(agentFilledFields || []);
+                      const clearSynced = (pn) => {
+                        if (syncedSet.has(pn)) {
+                          setAgentFilledFields((prev) => prev.filter((x) => x !== pn));
+                        }
+                      };
+                      const catalogNode = hasCatalogSection
+                        ? jsxs("div", {
+                            "data-oo-disclosure-panel": "true",
+                            style: {
+                              border: "1px solid #e2e8f0",
+                              borderRadius: "8px",
+                              padding: "8px 10px",
+                              background: "#f8fafc",
+                            },
+                            children: [
+                              jsxs("div", {
+                                style: {
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  marginBottom: "6px",
+                                  flexWrap: "wrap",
+                                  gap: "6px",
+                                },
+                                children: [
+                                  jsx("span", {
+                                    style: { fontSize: "12px", fontWeight: 700, color: "#0f172a" },
+                                    children: `📋 公开可选项目（${disclosure?.records?.length ?? 0} 项${
+                                      (disclosure?.records?.length ?? 0) > 4 ? " · 可向下滚动" : ""
+                                    } · 点选或点「💬 咨询」）`,
+                                  }),
+                                  jsx("span", {
+                                    className: "oo-badge oo-badge-neutral",
+                                    style: { fontSize: "11px" },
+                                    children: "公开服务目录",
+                                  }),
+                                ],
                               }),
-                            })
-                          : jsx("div", {
-                              style: { fontSize: "12px", color: "#64748b" },
-                              children: "当前公开目录中暂无可选项目，您可直接在下方描述需求或选择可办业务。",
-                            }),
-                      ],
-                    })
-                      : null,
-                    // 2) Requestable Actions + Inline Parameter Quick-Fill
-                    (disclosure?.requestable_actions || []).length > 0 &&
-                    !isTerminal &&
-                    (phase !== "PROPOSED" || editingProposal)
-                      ? jsxs("div", {
-                          style: {
-                            border: "1px solid #e2e8f0",
-                            borderRadius: "8px",
-                            padding: "8px 10px",
-                            background: "#ffffff",
-                          },
-                          children: [
-                            jsxs("div", {
-                              style: {
-                                display: "flex",
-                                alignItems: "center",
-                                flexWrap: "wrap",
-                                gap: "6px",
-                                marginBottom: activeReqAction ? "8px" : "0px",
-                              },
-                              children: [
-                                jsx("span", {
-                                  style: { fontSize: "12px", fontWeight: 600, color: "#475569" },
-                                  children: "可申办业务：",
-                                }),
-                                ...(disclosure.requestable_actions || []).map((ra) =>
-                                  jsx(
-                                    "button",
-                                    {
-                                      type: "button",
-                                      className: "oo-pill-choice",
-                                      "data-oo-counter-action-pill": ra.action_name,
-                                      "data-active": String(selectedAction === ra.action_name),
-                                      onClick: () => {
-                                        if (errNotice) setErrNotice("");
-                                        setSelectedAction(ra.action_name);
-                                      },
-                                      children: `⚡ ${getActLabel(ra.action_name)}`,
+                              disclosure?.records?.length > 0
+                                ? jsx("div", {
+                                    "data-oo-disclosure-records": "true",
+                                    style: {
+                                      display: "grid",
+                                      gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))",
+                                      gap: "6px",
+                                      maxHeight: "340px",
+                                      overflowY: "auto",
+                                      paddingRight: "4px",
                                     },
-                                    `ract-${ra.action_name}`
-                                  )
-                                ),
-                              ],
-                            }),
-                            activeReqAction
-                              ? (() => {
-                                  const props = activeReqAction.param_json_schema?.properties || {};
-                                  const reqSet = new Set(activeReqAction.required_fields || []);
-                                  const actMeta = (snap?.actions || []).find(
-                                    (a) => a.name === activeReqAction.action_name
-                                  );
-                                  const otDef = actMeta?.primary_object_type
-                                    ? (snap?.object_types || []).find(
-                                        (o) => o.name === actMeta.primary_object_type
-                                      )
-                                    : null;
-                                  const pkName = otDef?.primary_key || "";
-                                  const otFieldsByName = Object.fromEntries(
-                                    (otDef?.fields || []).map((f) => [f.name, f])
-                                  );
-                                  const disclosedOts = new Set(
-                                    (disclosure?.records || []).map((r) => r.object_type)
-                                  );
-                                  const initSet = new Set(otDef?.initial_statuses || []);
-                                  const isInternalMaskedField = (pn, finfo) =>
-                                    Boolean(
-                                      finfo?.masked &&
-                                        !(finfo.masked_allowed_roles || []).includes(activeExtObj?.name || "") &&
-                                        /(成本|利润|毛利|底价|结算|实收|实付|金额|费用|薪资|报酬|内部|审批|审核|批复|cost|profit|margin|salary|settlement|amount|fee|internal|approval)/i.test(
-                                          `${pn} ${getFieldLabel(otDef?.name || "", pn)}`
-                                        )
-                                    );
-                                  const downstreamOnlyFields = new Set();
-                                  if (actMeta?.action_kind === "create" && otDef) {
-                                    for (const sa of snap?.actions || []) {
-                                      if (sa.primary_object_type !== otDef.name) continue;
-                                      if (sa.name === activeReqAction.action_name) continue;
-                                      const isLaterStage =
-                                        sa.action_kind === "transition" &&
-                                        (sa.from_statuses || []).length > 0 &&
-                                        !(sa.from_statuses || []).some((st) => initSet.has(st));
-                                      const isInternalOnly = sa.allow_external_origin === false;
-                                      if (sa.action_kind !== "create" && (isLaterStage || isInternalOnly || sa.action_kind === "update")) {
-                                        for (const wf of sa.write_fields || []) {
-                                          downstreamOnlyFields.add(wf);
-                                        }
-                                        for (const pk of Object.keys(sa.params_schema?.properties || {})) {
-                                          if (!pkName || pk !== pkName) downstreamOnlyFields.add(pk);
-                                        }
-                                      }
-                                    }
-                                    for (const [fn, finfo] of Object.entries(otFieldsByName)) {
-                                      if (isInternalMaskedField(fn, finfo)) {
-                                        downstreamOnlyFields.add(fn);
-                                      }
-                                      if (finfo.link_target && !disclosedOts.has(finfo.link_target)) {
-                                        downstreamOnlyFields.add(fn);
-                                      }
-                                      if (
-                                        /(审批|审核|批复|结算|实收|实付|满意度|评价|派工|指派|approval|review|dispatch|rating|feedback)/i.test(
-                                          `${fn} ${getFieldLabel(otDef?.name || "", fn)}`
-                                        )
-                                      ) {
-                                        downstreamOnlyFields.add(fn);
-                                      }
-                                    }
-                                  }
-                                  const rawEntries = Object.entries(props).filter(([pn, ps]) => {
-                                    if (ps && ps.auto_generated) return false;
-                                    if (actMeta?.action_kind === "create" && pkName && pn === pkName) {
-                                      return false;
-                                    }
-                                    const finfo = otFieldsByName[pn];
-                                    if (actMeta?.action_kind === "create") {
-                                      if (isInternalMaskedField(pn, finfo)) {
-                                        return false;
-                                      }
-                                    } else if (
-                                      finfo?.masked &&
-                                      !(finfo.masked_allowed_roles || []).includes(activeExtObj?.name || "")
-                                    ) {
-                                      return false;
-                                    }
-                                    if (finfo?.link_target && !disclosedOts.has(finfo.link_target) && !reqSet.has(pn) && !missingSet.has(pn)) {
-                                      return false;
-                                    }
-                                    return true;
-                                  });
-                                  if (rawEntries.length === 0) return null;
-                                  const nonDownstreamEntries = rawEntries.filter(([pn]) => {
-                                    if (reqSet.has(pn) || missingSet.has(pn)) return true;
-                                    if (actMeta?.action_kind === "create" && downstreamOnlyFields.has(pn)) {
-                                      return false;
-                                    }
-                                    return true;
-                                  });
-                                  const intakeEntries =
-                                    nonDownstreamEntries.length <= 8
-                                      ? nonDownstreamEntries
-                                      : nonDownstreamEntries.filter(([pn]) => {
-                                          if (reqSet.has(pn) || missingSet.has(pn)) return true;
-                                          if (reqSet.size > 0) return false;
-                                          return true;
-                                        });
-                                  const primaryEntries =
-                                    intakeEntries.length > 0 ? intakeEntries : rawEntries.slice(0, 6);
-                                  const primaryNameSet = new Set(primaryEntries.map(([pn]) => pn));
-                                  const extraCount = rawEntries.filter(([pn]) => !primaryNameSet.has(pn)).length;
-                                  const shownEntries = showOptionalParams ? rawEntries : primaryEntries;
-                                  const extOtRows = otDef?.name
-                                    ? snap?.visible_records_by_type?.[otDef.name] || []
-                                    : [];
-                                  const pkToOt = {};
-                                  for (const oDef of snap?.object_types || []) {
-                                    if (oDef?.primary_key && !(actMeta?.action_kind === "create" && oDef.name === otDef?.name)) {
-                                      pkToOt[oDef.primary_key] = oDef.name;
-                                    }
-                                  }
-                                  return jsxs("div", {
-                                    style: { display: "flex", flexDirection: "column", gap: "8px" },
-                                    children: [
-                                      jsx("div", {
-                                        style: {
-                                          display: "grid",
-                                          gridTemplateColumns: "repeat(auto-fill, minmax(235px, 1fr))",
-                                          gap: "8px",
-                                        },
-                                        children: shownEntries.map(([pn, ps]) => {
-                                          const isMiss = missingSet.has(pn);
-                                          const isReq = reqSet.has(pn);
-                                          const fldLblRaw = getFieldLabel(otDef?.name || "", pn);
-                                          const linkTargetOt = ps?.range || otFieldsByName[pn]?.link_target || pkToOt[pn] || "";
-                                          const disclosedMatches = linkTargetOt
-                                            ? (disclosure?.records || []).filter((r) => r.object_type === linkTargetOt)
-                                            : [];
-                                          const isNumType = ps?.type === "integer" || ps?.type === "number";
-                                          const fldNeedsYuan =
-                                            isNumType &&
-                                            !/([（(][^）)]*[）)]|(?:元|￥|¥|%|折|率|天|小时|分钟|次|个|台|名|人数|单数))$/.test(
-                                              fldLblRaw
+                                    children: disclosure.records.map((rec) => {
+                                      const isChosen = selectedRefs.some(
+                                        (r) => r[0] === rec.object_type && r[1] === rec.object_id
+                                      );
+                                      const recOtDef = (snap?.object_types || []).find(
+                                        (o) => o.name === rec.object_type
+                                      );
+                                      const recFieldMap = Object.fromEntries(
+                                        (recOtDef?.fields || []).map((f) => [f.name, f])
+                                      );
+                                      const previewEntries = Object.entries(rec.fields || {})
+                                        .filter(
+                                          ([k, v]) =>
+                                            v !== null &&
+                                            v !== undefined &&
+                                            !(Array.isArray(v) && v.length === 0) &&
+                                            !(
+                                              typeof v === "object" &&
+                                              !Array.isArray(v) &&
+                                              Object.values(v).every(
+                                                (sv) => sv === null || sv === undefined || String(sv).trim() === ""
+                                              )
                                             ) &&
-                                            /(金额|费用|报价|总价|总额|合计|实收|应收|优惠|折扣|定金|押金|工时费|配件费|材料费|维修费|收费|货款|退款|单价|价格|amount|fee|price|cost|discount|paid|total)/i.test(
-                                              `${pn} ${fldLblRaw}`
-                                            );
-                                          const fldLbl = fldNeedsYuan ? `${fldLblRaw}（元）` : fldLblRaw;
-                                          const enumOpts = Array.isArray(ps?.enum)
-                                            ? ps.enum.map(String)
-                                            : [];
-                                          const quickChips = [];
-                                          if (enumOpts.length === 0 && !isNumType) {
-                                            const seen = new Set();
-                                            const pushOpt = (rv) => {
-                                              const s = String(rv || "").trim();
-                                              if (
-                                                !s ||
-                                                s.length > 8 ||
-                                                seen.has(s) ||
-                                                /^[A-Z]{2,8}[-_]\d+$/i.test(s) ||
-                                                /^\d{4}-\d{2}/.test(s) ||
-                                                /^\d{11}$/.test(s) ||
-                                                /^(?:无|空|暂无|未填写|未填|未定|待定|待查|待检|待检查|待填写|待填|待补充|待补|待确认|待核实|待录入|待处理|N\/A|none|null|tbd)$/i.test(s)
-                                              ) {
-                                                return;
-                                              }
-                                              seen.add(s);
-                                              quickChips.push(s);
-                                            };
-                                            const descStr = String(ps?.description || otFieldsByName[pn]?.description || "");
-                                            const em = /([\u4e00-\u9fa5A-Za-z]{2,6}(?:\s*[/、]\s*[\u4e00-\u9fa5A-Za-z]{2,6}){1,5})/.exec(descStr);
-                                            if (em) em[1].split(/\s*[/、]\s*/).forEach(pushOpt);
-                                            if (/(类别|类型|紧急|程度|级别|方式|渠道|优先级|type|category|level|priority|urgency)/i.test(`${pn} ${fldLblRaw}`)) {
-                                              for (const row of extOtRows) {
-                                                if (row && typeof row[pn] === "string") pushOpt(row[pn]);
-                                              }
+                                            String(v).trim() !== "" &&
+                                            v !== "***" &&
+                                            v !== -1 &&
+                                            k !== "status" &&
+                                            String(v) !== rec.object_id &&
+                                            String(v) !== rec.title
+                                        )
+                                        .slice(0, 5);
+                                      return jsxs(
+                                        "div",
+                                        {
+                                          role: "button",
+                                          tabIndex: 0,
+                                          "data-oo-disclosure-record-id": rec.object_id,
+                                          "data-selected": String(isChosen),
+                                          onClick: () => toggleSelectRecord(rec),
+                                          onKeyDown: (e) => {
+                                            if (e.key === "Enter" || e.key === " ") {
+                                              e.preventDefault();
+                                              toggleSelectRecord(rec);
                                             }
-                                          }
-                                          const isLongTextField =
-                                            !isNumType &&
-                                            enumOpts.length === 0 &&
-                                            /(描述|详情|说明|原因|备注|内容|诉求|情况|问题|desc|detail|reason|note|content|issue)/i.test(
-                                              `${pn} ${fldLblRaw}`
-                                            );
-                                          const isWideInputField =
-                                            !isNumType &&
-                                            enumOpts.length === 0 &&
-                                            !isLongTextField &&
-                                            /(地址|位置|门店|地点|设备|机型|型号|主题|标题|address|location|device|equipment|model|title)/i.test(
-                                              `${pn} ${fldLblRaw}`
-                                            );
-                                          return jsxs(
-                                            "label",
-                                            {
+                                          },
+                                          style: {
+                                            textAlign: "left",
+                                            padding: "7px 9px",
+                                            borderRadius: "7px",
+                                            border: isChosen ? "2px solid #2563eb" : "1px solid #cbd5e1",
+                                            background: isChosen ? "#eff6ff" : "#ffffff",
+                                            cursor: "pointer",
+                                            display: "flex",
+                                            flexDirection: "column",
+                                            gap: "3px",
+                                          },
+                                          children: [
+                                            jsxs("div", {
                                               style: {
                                                 display: "flex",
-                                                flexDirection: "column",
-                                                gap: "3px",
-                                                fontSize: "11.5px",
-                                                color: isMiss ? "#b45309" : "#334155",
-                                                fontWeight: isMiss || isReq ? 600 : 500,
-                                                gridColumn: isLongTextField || isWideInputField ? "1 / -1" : undefined,
+                                                justifyContent: "space-between",
+                                                alignItems: "center",
+                                                gap: "4px",
                                               },
                                               children: [
                                                 jsx("span", {
-                                                  children: `${fldLbl}${isReq ? " *" : ""}${
-                                                    isMiss ? "（待补充）" : ""
-                                                  }`,
+                                                  style: {
+                                                    fontSize: "12.5px",
+                                                    fontWeight: 700,
+                                                    color: "#0f172a",
+                                                  },
+                                                  children: `${isChosen ? "✓ " : ""}${getRecFriendlyTitle(rec)}`,
                                                 }),
-                                                enumOpts.length > 0
-                                                  ? jsxs("select", {
-                                                      className: "oo-select",
-                                                      "data-oo-counter-param": pn,
-                                                      value: draftParams[pn] ?? "",
-                                                      onChange: (e) => {
-                                                        if (errNotice) setErrNotice("");
-                                                        setDraftParams((prev) => ({
-                                                          ...prev,
-                                                          [pn]: e.target.value,
-                                                        }));
+                                                jsxs("div", {
+                                                  style: { display: "flex", alignItems: "center", gap: "4px", flexShrink: 0 },
+                                                  children: [
+                                                    jsx("span", {
+                                                      style: {
+                                                        fontSize: "10.5px",
+                                                        color: "#64748b",
+                                                        background: "#f1f5f9",
+                                                        padding: "1px 5px",
+                                                        borderRadius: "4px",
                                                       },
-                                                      children: [
-                                                        jsx("option", { value: "", children: `请选择${fldLbl}` }),
-                                                        ...enumOpts.map((ev) =>
-                                                          jsx("option", { value: ev, children: ev }, ev)
-                                                        ),
-                                                      ],
+                                                      children: `${getObjLabel(rec.object_type)}`,
+                                                    }),
+                                                    jsx("button", {
+                                                      type: "button",
+                                                      className: "oo-btn",
+                                                      style: { padding: "1px 5px", fontSize: "10.5px" },
+                                                      disabled: busy,
+                                                      onClick: (e) => {
+                                                        e.stopPropagation();
+                                                        sendExchange(
+                                                          `请介绍一下「${getRecFriendlyTitle(rec)}」，有什么特点或要求？`,
+                                                          { mode: "chat" }
+                                                        );
+                                                      },
+                                                      children: "💬 咨询",
+                                                    }),
+                                                  ],
+                                                }),
+                                              ],
+                                            }),
+                                            jsxs("div", {
+                                              style: {
+                                                fontSize: "11px",
+                                                color: "#475569",
+                                                display: "flex",
+                                                flexWrap: "wrap",
+                                                gap: "6px",
+                                              },
+                                              children: [
+                                                jsx("span", { children: `编号：${rec.object_id}` }),
+                                                rec.fields?.status
+                                                  ? jsx("span", {
+                                                      style: { color: "#0369a1", fontWeight: 600 },
+                                                      children: `状态：${getStatusLabel(rec.fields.status)}`,
                                                     })
-                                                  : disclosedMatches.length > 0
+                                                  : null,
+                                                ...previewEntries.map(([fk, fv]) =>
+                                                  jsx(
+                                                    "span",
+                                                    {
+                                                      children: `${getFieldLabel(rec.object_type, fk)}：${getFriendlyIdValue(fv, recFieldMap[fk]?.value_type || "")}`,
+                                                    },
+                                                    `pf-${rec.object_id}-${fk}`
+                                                  )
+                                                ),
+                                              ],
+                                            }),
+                                          ],
+                                        },
+                                        `${rec.object_type}-${rec.object_id}`
+                                      );
+                                    }),
+                                  })
+                                : jsx("div", {
+                                    style: { fontSize: "12px", color: "#64748b" },
+                                    children: "当前公开目录中暂无可选项目，您可在右侧咨询或直接填写可办业务。",
+                                  }),
+                            ],
+                          })
+                        : null;
+
+                      const formFieldsNode = hasActionSection
+                        ? jsxs("div", {
+                            style: {
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "8px",
+                            },
+                            children: [
+                              jsxs("div", {
+                                style: {
+                                  display: "flex",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: "6px",
+                                },
+                                children: [
+                                  jsx("span", {
+                                    style: { fontSize: "12px", fontWeight: 600, color: "#475569" },
+                                    children: "可申办业务：",
+                                  }),
+                                  ...(disclosure.requestable_actions || []).map((ra) =>
+                                    jsx(
+                                      "button",
+                                      {
+                                        type: "button",
+                                        className: "oo-pill-choice",
+                                        "data-oo-counter-action-pill": ra.action_name,
+                                        "data-active": String(selectedAction === ra.action_name),
+                                        onClick: () => {
+                                          if (errNotice) setErrNotice("");
+                                          setSelectedAction(ra.action_name);
+                                        },
+                                        children: `⚡ ${getActLabel(ra.action_name)}`,
+                                      },
+                                      `ract-${ra.action_name}`
+                                    )
+                                  ),
+                                ],
+                              }),
+                              activeReqAction
+                                ? (() => {
+                                    const props = activeReqAction.param_json_schema?.properties || {};
+                                    const reqSet = new Set(activeReqAction.required_fields || []);
+                                    const actMeta = (snap?.actions || []).find(
+                                      (a) => a.name === activeReqAction.action_name
+                                    );
+                                    const otDef = actMeta?.primary_object_type
+                                      ? (snap?.object_types || []).find(
+                                          (o) => o.name === actMeta.primary_object_type
+                                        )
+                                      : null;
+                                    const pkName = otDef?.primary_key || "";
+                                    const otFieldsByName = Object.fromEntries(
+                                      (otDef?.fields || []).map((f) => [f.name, f])
+                                    );
+                                    const disclosedOts = new Set(
+                                      (disclosure?.records || []).map((r) => r.object_type)
+                                    );
+                                    const initSet = new Set(otDef?.initial_statuses || []);
+                                    const isInternalMaskedField = (pn, finfo) =>
+                                      Boolean(
+                                        finfo?.masked &&
+                                          !(finfo.masked_allowed_roles || []).includes(activeExtObj?.name || "") &&
+                                          /(成本|利润|毛利|底价|结算|实收|实付|金额|费用|薪资|报酬|内部|审批|审核|批复|cost|profit|margin|salary|settlement|amount|fee|internal|approval)/i.test(
+                                            `${pn} ${getFieldLabel(otDef?.name || "", pn)}`
+                                          )
+                                      );
+                                    const downstreamOnlyFields = new Set();
+                                    if (actMeta?.action_kind === "create" && otDef) {
+                                      for (const sa of snap?.actions || []) {
+                                        if (sa.primary_object_type !== otDef.name) continue;
+                                        if (sa.name === activeReqAction.action_name) continue;
+                                        const isLaterStage =
+                                          sa.action_kind === "transition" &&
+                                          (sa.from_statuses || []).length > 0 &&
+                                          !(sa.from_statuses || []).some((st) => initSet.has(st));
+                                        const isInternalOnly = sa.allow_external_origin === false;
+                                        if (sa.action_kind !== "create" && (isLaterStage || isInternalOnly || sa.action_kind === "update")) {
+                                          for (const wf of sa.write_fields || []) {
+                                            downstreamOnlyFields.add(wf);
+                                          }
+                                          for (const pk of Object.keys(sa.params_schema?.properties || {})) {
+                                            if (!pkName || pk !== pkName) downstreamOnlyFields.add(pk);
+                                          }
+                                        }
+                                      }
+                                        for (const [fn, finfo] of Object.entries(otFieldsByName)) {
+                                          if (isInternalMaskedField(fn, finfo)) {
+                                            downstreamOnlyFields.add(fn);
+                                          }
+                                          if (finfo.link_target && !disclosedOts.has(finfo.link_target)) {
+                                            downstreamOnlyFields.add(fn);
+                                          }
+                                          if (finfo.is_actor_ref) {
+                                            downstreamOnlyFields.add(fn);
+                                          }
+                                          if (
+                                            /(审批|审核|批复|结算|实收|实付|满意度|评价|派工|指派|approval|review|dispatch|rating|feedback)/i.test(
+                                              `${fn} ${getFieldLabel(otDef?.name || "", fn)}`
+                                            )
+                                          ) {
+                                            downstreamOnlyFields.add(fn);
+                                          }
+                                        }
+                                      }
+                                      const canonicalIntakeSet =
+                                        Array.isArray(activeReqAction.intake_fields) &&
+                                        activeReqAction.intake_fields.length > 0
+                                          ? new Set(activeReqAction.intake_fields)
+                                          : null;
+                                      const rawEntries = Object.entries(props).filter(([pn, ps]) => {
+                                        if (canonicalIntakeSet) {
+                                          return canonicalIntakeSet.has(pn);
+                                        }
+                                        if (ps && ps.auto_generated) return false;
+                                        if (actMeta?.action_kind === "create" && pkName && pn === pkName) {
+                                          return false;
+                                        }
+                                        const finfo = otFieldsByName[pn];
+                                        if (actMeta?.action_kind === "create") {
+                                          if (isInternalMaskedField(pn, finfo)) {
+                                            return false;
+                                          }
+                                        } else if (
+                                          finfo?.masked &&
+                                          !(finfo.masked_allowed_roles || []).includes(activeExtObj?.name || "")
+                                        ) {
+                                          return false;
+                                        }
+                                        if (finfo?.link_target && !disclosedOts.has(finfo.link_target) && !reqSet.has(pn) && !missingSet.has(pn)) {
+                                          return false;
+                                        }
+                                        if (
+                                          actMeta?.action_kind === "create" &&
+                                          (finfo?.is_actor_ref || getPydanticActorRefMeta(ps)) &&
+                                          !reqSet.has(pn) &&
+                                          !missingSet.has(pn)
+                                        ) {
+                                          return false;
+                                        }
+                                        return true;
+                                      });
+                                    if (rawEntries.length === 0) return null;
+                                    const nonDownstreamEntries = rawEntries.filter(([pn]) => {
+                                      if (reqSet.has(pn) || missingSet.has(pn)) return true;
+                                      if (actMeta?.action_kind === "create" && downstreamOnlyFields.has(pn)) {
+                                        return false;
+                                      }
+                                      return true;
+                                    });
+                                    const intakeEntries =
+                                      nonDownstreamEntries.length <= 8
+                                        ? nonDownstreamEntries
+                                        : nonDownstreamEntries.filter(([pn]) => {
+                                            if (reqSet.has(pn) || missingSet.has(pn)) return true;
+                                            if (reqSet.size > 0) return false;
+                                            return true;
+                                          });
+                                    const primaryEntries =
+                                      intakeEntries.length > 0 ? intakeEntries : rawEntries.slice(0, 6);
+                                    const primaryNameSet = new Set(primaryEntries.map(([pn]) => pn));
+                                    const extraCount = rawEntries.filter(([pn]) => !primaryNameSet.has(pn)).length;
+                                    const shownEntries = showOptionalParams ? rawEntries : primaryEntries;
+                                    const extOtRows = otDef?.name
+                                      ? snap?.visible_records_by_type?.[otDef.name] || []
+                                      : [];
+                                    const pkToOt = {};
+                                    for (const oDef of snap?.object_types || []) {
+                                      if (oDef?.primary_key && !(actMeta?.action_kind === "create" && oDef.name === otDef?.name)) {
+                                        pkToOt[oDef.primary_key] = oDef.name;
+                                      }
+                                    }
+                                    const defsCounter = activeReqAction?.param_json_schema?.$defs || {};
+                                    return jsxs("div", {
+                                      style: { display: "flex", flexDirection: "column", gap: "8px" },
+                                      children: [
+                                        jsx("div", {
+                                          style: {
+                                            display: "grid",
+                                            gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))",
+                                            gap: "8px",
+                                          },
+                                          children: shownEntries.map(([pn, ps]) => {
+                                            const curDraftVal = draftParams[pn];
+                                            const linkTargetOt = ps?.range || otFieldsByName[pn]?.link_target || pkToOt[pn] || "";
+                                            const voRefCounter = !linkTargetOt ? resolveRefSchema(ps, defsCounter) : null;
+                                            const voSchemaCounter = voRefCounter?.schema || null;
+                                            const voVtNameCounter =
+                                              voRefCounter?.name ||
+                                              otFieldsByName[pn]?.value_type ||
+                                              "";
+                                            const hasLocalVal =
+                                              voSchemaCounter && curDraftVal && typeof curDraftVal === "object"
+                                                ? Object.values(curDraftVal).some(
+                                                    (sv) =>
+                                                      sv !== undefined &&
+                                                      sv !== null &&
+                                                      String(sv).trim() !== ""
+                                                  )
+                                                : curDraftVal !== undefined &&
+                                                  curDraftVal !== null &&
+                                                  String(curDraftVal).trim() !== "";
+                                            const isMiss = missingSet.has(pn) && !hasLocalVal;
+                                            const isReq = reqSet.has(pn);
+                                            const isSynced = syncedSet.has(pn);
+                                            const fldLblRaw = getFieldLabel(otDef?.name || "", pn);
+                                            const disclosedMatches = linkTargetOt
+                                              ? (disclosure?.records || []).filter((r) => r.object_type === linkTargetOt)
+                                              : [];
+                                            const isNumType = ps?.type === "integer" || ps?.type === "number";
+                                            const temporalFmt = !isNumType ? getPydanticSchemaFormat(ps) : "";
+                                            const fldNeedsYuan =
+                                              isNumType && shouldAppendYuanUnit(pn, fldLblRaw);
+                                            const fldLbl = fldNeedsYuan ? `${fldLblRaw}（元）` : fldLblRaw;
+                                            const enumOpts = Array.isArray(ps?.enum)
+                                              ? ps.enum.map(String)
+                                              : [];
+                                            const quickChips = [];
+                                            if (enumOpts.length === 0 && !isNumType && !temporalFmt) {
+                                              const seen = new Set();
+                                              const pushOpt = (rv) => {
+                                                const s = String(rv || "").trim();
+                                                if (
+                                                  !s ||
+                                                  s.length > 8 ||
+                                                  seen.has(s) ||
+                                                  /^[A-Z]{2,8}[-_]\d+$/i.test(s) ||
+                                                  /^\d{4}-\d{2}/.test(s) ||
+                                                  /^\d{11}$/.test(s) ||
+                                                  /^(?:无|空|暂无|未填写|未填|未定|待定|待查|待检|待检查|待填写|待填|待补充|待补|待确认|待核实|待录入|待处理|N\/A|none|null|tbd)$/i.test(s)
+                                                ) {
+                                                  return;
+                                                }
+                                                seen.add(s);
+                                                quickChips.push(s);
+                                              };
+                                              const descStr = String(ps?.description || otFieldsByName[pn]?.description || "");
+                                              const em = /([\u4e00-\u9fa5A-Za-z]{2,6}(?:\s*[/、]\s*[\u4e00-\u9fa5A-Za-z]{2,6}){1,5})/.exec(descStr);
+                                              if (em) em[1].split(/\s*[/、]\s*/).forEach(pushOpt);
+                                              if (/(类别|类型|紧急|程度|级别|方式|渠道|优先级|type|category|level|priority|urgency)/i.test(`${pn} ${fldLblRaw}`)) {
+                                                for (const row of extOtRows) {
+                                                  if (row && typeof row[pn] === "string") pushOpt(row[pn]);
+                                                }
+                                              }
+                                            }
+                                            const isLongTextField =
+                                              !isNumType &&
+                                              !temporalFmt &&
+                                              enumOpts.length === 0 &&
+                                              /(描述|详情|说明|原因|备注|内容|诉求|情况|问题|desc|detail|reason|note|content|issue)/i.test(
+                                                `${pn} ${fldLblRaw}`
+                                              );
+                                            const isWideInputField =
+                                              !isNumType &&
+                                              !temporalFmt &&
+                                              enumOpts.length === 0 &&
+                                              !isLongTextField &&
+                                              /(地址|位置|门店|地点|设备|机型|型号|主题|标题|address|location|device|equipment|model|title)/i.test(
+                                                `${pn} ${fldLblRaw}`
+                                              );
+                                            return jsxs(
+                                              "div",
+                                              {
+                                                className: isSynced ? "oo-field-synced" : undefined,
+                                                "data-oo-synced-by-chat": isSynced ? "true" : undefined,
+                                                style: {
+                                                  display: "flex",
+                                                  flexDirection: "column",
+                                                  gap: "3px",
+                                                  fontSize: "11.5px",
+                                                  color: isMiss ? "#b45309" : "#334155",
+                                                  fontWeight: isMiss || isReq ? 600 : 500,
+                                                  gridColumn:
+                                                    voSchemaCounter || isLongTextField || isWideInputField
+                                                      ? "1 / -1"
+                                                      : undefined,
+                                                },
+                                                children: [
+                                                  jsxs("div", {
+                                                    style: {
+                                                      display: "flex",
+                                                      alignItems: "center",
+                                                      justifyContent: "space-between",
+                                                      gap: "4px",
+                                                    },
+                                                    children: [
+                                                      jsxs("div", {
+                                                        style: { display: "flex", alignItems: "center", gap: "4px", flexWrap: "wrap" },
+                                                        children: [
+                                                          jsxs("span", {
+                                                            children: [
+                                                              fldLbl,
+                                                              isReq
+                                                                ? jsx("span", {
+                                                                    className: "oo-req-star",
+                                                                    "aria-hidden": "true",
+                                                                    children: "*",
+                                                                  })
+                                                                : null,
+                                                              isMiss ? "（待补充）" : "",
+                                                            ],
+                                                          }),
+                                                          isSynced
+                                                            ? jsx("span", {
+                                                                className: "oo-badge oo-badge-ok",
+                                                                style: { fontSize: "10px", padding: "0px 5px" },
+                                                                children: "✨ 已由聊天填入",
+                                                              })
+                                                            : null,
+                                                        ],
+                                                      }),
+                                                      jsx("button", {
+                                                        type: "button",
+                                                        className: "oo-field-help-btn",
+                                                        "data-oo-field-help": pn,
+                                                        title: `不知道「${fldLblRaw}」怎么填？向${counterLabel}提问`,
+                                                        disabled: busy,
+                                                        onClick: () =>
+                                                          sendExchange(
+                                                            `「${fldLblRaw}」这个字段应该怎么填？有哪些注意事项或可选项？`,
+                                                            { mode: "chat" }
+                                                          ),
+                                                        children: "?",
+                                                      }),
+                                                    ],
+                                                  }),
+                                                  voSchemaCounter && voSchemaCounter.properties
+                                                    ? jsx("div", {
+                                                        "data-oo-counter-vo-fieldset": pn,
+                                                        style: {
+                                                          display: "grid",
+                                                          gridTemplateColumns:
+                                                            "repeat(auto-fill, minmax(170px, 1fr))",
+                                                          gap: "6px",
+                                                          padding: "8px",
+                                                          borderRadius: "6px",
+                                                          border: isMiss
+                                                            ? "1px solid #f59e0b"
+                                                            : "1px solid #cbd5e1",
+                                                          background: isMiss ? "#fffbeb" : "#f8fafc",
+                                                        },
+                                                        children: Object.entries(voSchemaCounter.properties).map(
+                                                          ([subK, subSc]) => {
+                                                            const subLbl = resolveVoSubfieldLabelZh(
+                                                              snap,
+                                                              voVtNameCounter,
+                                                              subK,
+                                                              subSc
+                                                            );
+                                                            const subReq =
+                                                              Array.isArray(voSchemaCounter.required) &&
+                                                              voSchemaCounter.required.includes(subK);
+                                                            const subIsNum =
+                                                              subSc?.type === "integer" ||
+                                                              subSc?.type === "number" ||
+                                                              (Array.isArray(subSc?.anyOf) &&
+                                                                subSc.anyOf.some(
+                                                                  (s) =>
+                                                                    s?.type === "integer" ||
+                                                                    s?.type === "number"
+                                                                ));
+                                                            const subTemporal = !subIsNum
+                                                              ? getPydanticSchemaFormat(subSc)
+                                                              : "";
+                                                            const subVal =
+                                                              (curDraftVal &&
+                                                              typeof curDraftVal === "object"
+                                                                ? curDraftVal[subK]
+                                                                : undefined) ?? "";
+                                                            return jsxs(
+                                                              "div",
+                                                              {
+                                                                style: {
+                                                                  display: "flex",
+                                                                  flexDirection: "column",
+                                                                  gap: "2px",
+                                                                },
+                                                                children: [
+                                                                  jsxs("span", {
+                                                                    style: {
+                                                                      fontSize: "11px",
+                                                                      color: "#475569",
+                                                                      fontWeight: 500,
+                                                                    },
+                                                                    children: [
+                                                                      subLbl,
+                                                                      subReq ? " *" : "",
+                                                                    ],
+                                                                  }),
+                                                                  jsx("input", {
+                                                                    type:
+                                                                      subTemporal === "date-time"
+                                                                        ? "datetime-local"
+                                                                        : subTemporal ||
+                                                                          (subIsNum ? "number" : "text"),
+                                                                    className: "oo-input",
+                                                                    "data-oo-counter-vo-subfield": `${pn}.${subK}`,
+                                                                    lang: subTemporal ? "zh-CN" : undefined,
+                                                                    style: {
+                                                                      padding: "4px 7px",
+                                                                      fontSize: "12px",
+                                                                    },
+                                                                    value: subTemporal
+                                                                      ? toTemporalInputValue(
+                                                                          subVal,
+                                                                          subTemporal
+                                                                        )
+                                                                      : subVal,
+                                                                    placeholder: subReq
+                                                                      ? `请填写${subLbl}（必填）`
+                                                                      : `输入${subLbl}`,
+                                                                    onChange: (e) => {
+                                                                      if (errNotice) setErrNotice("");
+                                                                      clearSynced(pn);
+                                                                      const nextVal = e.target.value;
+                                                                      setDraftParams((prev) => ({
+                                                                        ...prev,
+                                                                        [pn]: {
+                                                                          ...(prev[pn] &&
+                                                                          typeof prev[pn] === "object" &&
+                                                                          !Array.isArray(prev[pn])
+                                                                            ? prev[pn]
+                                                                            : {}),
+                                                                          [subK]: nextVal,
+                                                                        },
+                                                                      }));
+                                                                    },
+                                                                  }),
+                                                                ],
+                                                              },
+                                                              `${pn}.${subK}`
+                                                            );
+                                                          }
+                                                        ),
+                                                      })
+                                                    : enumOpts.length > 0
                                                     ? jsxs("select", {
                                                         className: "oo-select",
                                                         "data-oo-counter-param": pn,
                                                         value: draftParams[pn] ?? "",
                                                         onChange: (e) => {
                                                           if (errNotice) setErrNotice("");
-                                                          const val = e.target.value;
-                                                          setDraftParams((prev) => ({ ...prev, [pn]: val }));
-                                                          const hit = disclosedMatches.find((r) => r.object_id === val);
-                                                          if (hit) {
-                                                            setSelectedRefs((prev) => [
-                                                              ...prev.filter((r) => r[0] !== hit.object_type),
-                                                              [hit.object_type, hit.object_id, hit.version],
-                                                            ]);
-                                                          } else if (linkTargetOt) {
-                                                            setSelectedRefs((prev) =>
-                                                              prev.filter((r) => r[0] !== linkTargetOt)
-                                                            );
-                                                          }
+                                                          clearSynced(pn);
+                                                          setDraftParams((prev) => ({
+                                                            ...prev,
+                                                            [pn]: e.target.value,
+                                                          }));
                                                         },
                                                         children: [
-                                                          jsx("option", { value: "", children: `请选择${fldLblRaw}` }),
-                                                          ...disclosedMatches.map((rec) => {
-                                                            const fTitle = getRecFriendlyTitle(rec);
-                                                            const baseTxt =
-                                                              fTitle && fTitle !== rec.object_id
-                                                                ? `${fTitle}（${rec.object_id}）`
-                                                                : rec.object_id;
-                                                            const stLbl = rec.fields?.status ? getStatusLabel(rec.fields.status) : "";
-                                                            const isUnavail = /(休假|停诊|停用|暂停|已离职|已排满|维修中|故障|unavailable|inactive)/i.test(
-                                                              stLbl || String(rec.fields?.status || "")
-                                                            );
-                                                            const stTxt = stLbl
-                                                              ? ` · ${stLbl}${isUnavail ? "（暂不可约）" : ""}`
-                                                              : "";
-                                                            return jsx(
-                                                              "option",
-                                                              {
-                                                                value: rec.object_id,
-                                                                disabled: isUnavail && String(draftParams[pn] ?? "") !== rec.object_id,
-                                                                children: `${baseTxt}${stTxt}`,
-                                                              },
-                                                              `fk-${pn}-${rec.object_id}`
-                                                            );
-                                                          }),
+                                                          jsx("option", { value: "", children: `请选择${fldLbl}` }),
+                                                          ...enumOpts.map((ev) =>
+                                                            jsx("option", { value: ev, children: ev }, ev)
+                                                          ),
                                                         ],
                                                       })
-                                                    : isLongTextField
-                                                    ? jsx("textarea", {
-                                                        rows: 2,
-                                                        className: "oo-input",
-                                                        "data-oo-counter-param": pn,
-                                                        style: {
-                                                          padding: "5px 8px",
-                                                          fontSize: "12px",
-                                                          resize: "vertical",
-                                                          borderColor: isMiss ? "#f59e0b" : undefined,
-                                                          background: isMiss ? "#fffbeb" : undefined,
-                                                        },
-                                                        value: draftParams[pn] ?? "",
-                                                        placeholder: isReq
-                                                          ? `请填写${fldLblRaw}（必填）`
-                                                          : `输入${fldLblRaw}`,
-                                                        onChange: (e) => {
-                                                          if (errNotice) setErrNotice("");
-                                                          setDraftParams((prev) => ({
-                                                            ...prev,
-                                                            [pn]: e.target.value,
-                                                          }));
-                                                        },
-                                                      })
-                                                    : jsx("input", {
-                                                        type: isNumType ? "number" : "text",
-                                                        className: "oo-input",
-                                                        "data-oo-counter-param": pn,
-                                                        style: {
-                                                          padding: "4px 7px",
-                                                          fontSize: "12px",
-                                                          borderColor: isMiss ? "#f59e0b" : undefined,
-                                                          background: isMiss ? "#fffbeb" : undefined,
-                                                        },
-                                                        value: draftParams[pn] ?? "",
-                                                        placeholder: isReq
-                                                          ? `请填写${fldLblRaw}（必填）`
-                                                          : `输入${fldLblRaw}`,
-                                                        onChange: (e) => {
-                                                          if (errNotice) setErrNotice("");
-                                                          setDraftParams((prev) => ({
-                                                            ...prev,
-                                                            [pn]: e.target.value,
-                                                          }));
-                                                        },
-                                                      }),
-                                                quickChips.length >= 2 && quickChips.length <= 6
-                                                  ? jsx("div", {
-                                                      style: { display: "flex", flexWrap: "wrap", gap: "3px" },
-                                                      children: quickChips.slice(0, 6).map((qc) =>
-                                                        jsx(
-                                                          "button",
-                                                          {
-                                                            type: "button",
-                                                            className: "oo-btn",
+                                                    : disclosedMatches.length > 0
+                                                      ? jsxs("select", {
+                                                          className: "oo-select",
+                                                          "data-oo-counter-param": pn,
+                                                          value: draftParams[pn] ?? "",
+                                                          onChange: (e) => {
+                                                            if (errNotice) setErrNotice("");
+                                                            clearSynced(pn);
+                                                            const val = e.target.value;
+                                                            setDraftParams((prev) => ({ ...prev, [pn]: val }));
+                                                            const hit = disclosedMatches.find((r) => r.object_id === val);
+                                                            if (hit) {
+                                                              setSelectedRefs((prev) => [
+                                                                ...prev.filter((r) => r[0] !== hit.object_type),
+                                                                [hit.object_type, hit.object_id, hit.version],
+                                                              ]);
+                                                            } else if (linkTargetOt) {
+                                                              setSelectedRefs((prev) =>
+                                                                prev.filter((r) => r[0] !== linkTargetOt)
+                                                              );
+                                                            }
+                                                          },
+                                                          children: [
+                                                            jsx("option", { value: "", children: `请选择${fldLblRaw}` }),
+                                                            ...disclosedMatches.map((rec) => {
+                                                              const fTitle = getRecFriendlyTitle(rec);
+                                                              const baseTxt =
+                                                                fTitle && fTitle !== rec.object_id
+                                                                  ? `${fTitle}（${rec.object_id}）`
+                                                                  : rec.object_id;
+                                                              const stLbl = rec.fields?.status ? getStatusLabel(rec.fields.status) : "";
+                                                              const isUnavail = /(休假|停诊|停用|暂停|已离职|已排满|维修中|故障|unavailable|inactive)/i.test(
+                                                                stLbl || String(rec.fields?.status || "")
+                                                              );
+                                                              const isSimpleActiveSt =
+                                                                !isUnavail &&
+                                                                /^(启用|有效|active|enabled)$/i.test(
+                                                                  String(stLbl || rec.fields?.status || "")
+                                                                );
+                                                              const stTxt =
+                                                                stLbl && !isSimpleActiveSt
+                                                                  ? ` · ${stLbl}${isUnavail ? "（暂不可约）" : ""}`
+                                                                  : "";
+                                                              return jsx(
+                                                                "option",
+                                                                {
+                                                                  value: rec.object_id,
+                                                                  disabled: isUnavail && String(draftParams[pn] ?? "") !== rec.object_id,
+                                                                  children: `${baseTxt}${stTxt}`,
+                                                                },
+                                                                `fk-${pn}-${rec.object_id}`
+                                                              );
+                                                            }),
+                                                          ],
+                                                        })
+                                                      : temporalFmt
+                                                        ? jsxs("div", {
+                                                            style: { display: "flex", gap: "4px", alignItems: "center" },
+                                                            children: [
+                                                              jsx("input", {
+                                                                type:
+                                                                  temporalFmt === "date-time"
+                                                                    ? "datetime-local"
+                                                                    : temporalFmt,
+                                                                className: "oo-input",
+                                                                "data-oo-counter-param": pn,
+                                                                "data-oo-temporal-format": temporalFmt,
+                                                                lang: "zh-CN",
+                                                                style: {
+                                                                  flex: 1,
+                                                                  minWidth: 0,
+                                                                  padding: "4px 7px",
+                                                                  fontSize: "12px",
+                                                                  borderColor: isMiss ? "#f59e0b" : undefined,
+                                                                  background: isMiss ? "#fffbeb" : undefined,
+                                                                },
+                                                                value: toTemporalInputValue(
+                                                                  draftParams[pn],
+                                                                  temporalFmt
+                                                                ),
+                                                                onChange: (e) => {
+                                                                  if (errNotice) setErrNotice("");
+                                                                  clearSynced(pn);
+                                                                  setDraftParams((prev) => ({
+                                                                    ...prev,
+                                                                    [pn]: e.target.value,
+                                                                  }));
+                                                                },
+                                                              }),
+                                                              jsx("button", {
+                                                                type: "button",
+                                                                className: "oo-btn",
+                                                                style: {
+                                                                  whiteSpace: "nowrap",
+                                                                  padding: "4px 7px",
+                                                                  fontSize: "11px",
+                                                                },
+                                                                onClick: () => {
+                                                                  if (errNotice) setErrNotice("");
+                                                                  clearSynced(pn);
+                                                                  setDraftParams((prev) => ({
+                                                                    ...prev,
+                                                                    [pn]: nowForTemporalFormat(temporalFmt),
+                                                                  }));
+                                                                },
+                                                                children:
+                                                                  temporalFmt === "date" ? "📅 今天" : "🕒 此刻",
+                                                              }),
+                                                            ],
+                                                          })
+                                                        : isLongTextField
+                                                        ? jsx("textarea", {
+                                                            rows: 2,
+                                                            className: "oo-input",
+                                                            "data-oo-counter-param": pn,
                                                             style: {
-                                                              padding: "1px 6px",
-                                                              fontSize: "10.5px",
-                                                              background:
-                                                                String(draftParams[pn] ?? "") === qc
-                                                                  ? "#dbeafe"
-                                                                  : "#f8fafc",
+                                                              padding: "5px 8px",
+                                                              fontSize: "12px",
+                                                              resize: "vertical",
+                                                              borderColor: isMiss ? "#f59e0b" : undefined,
+                                                              background: isMiss ? "#fffbeb" : undefined,
                                                             },
-                                                            onClick: () => {
+                                                            value: draftParams[pn] ?? "",
+                                                            placeholder: isReq
+                                                              ? `请填写${fldLblRaw}（必填）`
+                                                              : `输入${fldLblRaw}`,
+                                                            onChange: (e) => {
                                                               if (errNotice) setErrNotice("");
+                                                              clearSynced(pn);
                                                               setDraftParams((prev) => ({
                                                                 ...prev,
-                                                                [pn]: qc,
+                                                                [pn]: e.target.value,
                                                               }));
                                                             },
-                                                            children: qc,
-                                                          },
-                                                          `qc-${pn}-${qc}`
-                                                        )
-                                                      ),
-                                                    })
-                                                  : null,
-                                              ],
-                                            },
-                                            `cparam-${pn}`
-                                          );
+                                                          })
+                                                        : jsx("input", {
+                                                            type: isNumType ? "number" : "text",
+                                                            className: "oo-input",
+                                                            "data-oo-counter-param": pn,
+                                                            style: {
+                                                              padding: "4px 7px",
+                                                              fontSize: "12px",
+                                                              borderColor: isMiss ? "#f59e0b" : undefined,
+                                                              background: isMiss ? "#fffbeb" : undefined,
+                                                            },
+                                                            value: draftParams[pn] ?? "",
+                                                            placeholder: isReq
+                                                              ? `请填写${fldLblRaw}（必填）`
+                                                              : `输入${fldLblRaw}`,
+                                                            onChange: (e) => {
+                                                              if (errNotice) setErrNotice("");
+                                                              clearSynced(pn);
+                                                              setDraftParams((prev) => ({
+                                                                ...prev,
+                                                                [pn]: e.target.value,
+                                                              }));
+                                                            },
+                                                          }),
+                                                  quickChips.length >= 2 && quickChips.length <= 6
+                                                    ? jsx("div", {
+                                                        style: { display: "flex", flexWrap: "wrap", gap: "3px" },
+                                                        children: quickChips.slice(0, 6).map((qc) =>
+                                                          jsx(
+                                                            "button",
+                                                            {
+                                                              type: "button",
+                                                              className: "oo-btn",
+                                                              style: {
+                                                                padding: "1px 6px",
+                                                                fontSize: "10.5px",
+                                                                background:
+                                                                  String(draftParams[pn] ?? "") === qc
+                                                                    ? "#dbeafe"
+                                                                    : "#f8fafc",
+                                                              },
+                                                              onClick: () => {
+                                                                if (errNotice) setErrNotice("");
+                                                                clearSynced(pn);
+                                                                setDraftParams((prev) => ({
+                                                                  ...prev,
+                                                                  [pn]: qc,
+                                                                }));
+                                                              },
+                                                              children: qc,
+                                                            },
+                                                            `qc-${pn}-${qc}`
+                                                          )
+                                                        ),
+                                                      })
+                                                    : null,
+                                                ],
+                                              },
+                                              `cparam-${pn}`
+                                            );
+                                          }),
                                         }),
-                                      }),
-                                      extraCount > 0
-                                        ? jsx("button", {
-                                            type: "button",
-                                            className: "oo-btn",
-                                            "data-oo-toggle-reception-optional": "true",
-                                            style: {
-                                              alignSelf: "flex-start",
-                                              padding: "2px 8px",
-                                              fontSize: "11.5px",
-                                              color: "#64748b",
-                                            },
-                                            onClick: () => setShowOptionalParams((v) => !v),
-                                            children: showOptionalParams
-                                              ? `▴ 收起 ${extraCount} 项补充字段`
-                                              : `▸ 展开其余 ${extraCount} 项可选补充`,
-                                          })
-                                        : null,
-                                    ],
-                                  });
-                                })()
-                              : null,
-                          ],
-                        })
-                      : null,
-                    // 3) Drift / Error Banners
-                    driftNotice
-                      ? jsx("div", {
-                          "data-oo-drift-notice": "true",
-                          style: {
-                            padding: "8px 10px",
-                            borderRadius: "7px",
-                            background: "#fffbeb",
-                            border: "1px solid #f59e0b",
-                            color: "#92400e",
-                            fontSize: "12px",
-                            fontWeight: 600,
-                          },
-                          children: driftNotice,
-                        })
-                      : null,
-                    errNotice
-                      ? jsx("div", {
-                          style: {
-                            padding: "8px 10px",
-                            borderRadius: "7px",
-                            background: "#fef2f2",
-                            border: "1px solid #fecaca",
-                            color: "#991b1b",
-                            fontSize: "12px",
-                            fontWeight: 600,
-                          },
-                          children: `🛑 ${errNotice}`,
-                        })
-                      : null,
-                    // 4) Multi-turn Negotiation Stream
-                    jsx("div", {
-                      ref: turnsBoxRef,
-                      "data-oo-negotiation-turns": "true",
-                      style: {
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "6px",
-                        maxHeight: inModal ? "620px" : (session?.turns || []).length <= 6 ? "none" : "560px",
-                        overflowY: "auto",
-                        padding: "10px 4px",
-                      },
-                      children: (() => {
-                        const rawTurns = session?.turns || [];
-                        const errRe = /^(?:预演校验未通过|信息尚不完整|部分填写内容格式不符合要求)/;
-                        let lastOpenErrIdx = -1;
-                        rawTurns.forEach((t, i) => {
-                          if (t.phase === "OPEN" && errRe.test(String(t.counter_reply || ""))) {
-                            lastOpenErrIdx = i;
-                          }
-                        });
-                        return rawTurns
-                          .filter((t, i) => {
-                            const rep = String(t.counter_reply || "");
-                            if (t.phase === "OPEN" && errRe.test(rep)) {
-                              if (phase === "PROPOSED" || phase === "MATERIALIZED") {
-                                return false;
-                              }
-                              if (lastOpenErrIdx >= 0 && i < lastOpenErrIdx) {
-                                return false;
-                              }
-                            }
-                            return true;
-                          })
-                          .map((t) => {
-                        const rawUtt = String(t.utterance || "").trim();
-                        const isConfirmTurn =
-                          t.phase === "MATERIALIZED" && rawUtt.toUpperCase() === "CONFIRM";
-                        const dispUtt = isConfirmTurn ? "✅ 已核对并确认提交申请" : rawUtt;
-                        const hideDupConfirmReply =
-                          phase === "MATERIALIZED" && t.phase === "MATERIALIZED";
-                        return jsxs(
-                          Fragment,
-                          {
-                            children: [
-                              dispUtt
-                                ? jsx("div", {
-                                    style: {
-                                      alignSelf: "flex-end",
-                                      maxWidth: "82%",
-                                      padding: "7px 10px",
-                                      borderRadius: "10px 10px 2px 10px",
-                                      background: isConfirmTurn ? "#059669" : "#eff6ff",
-                                      border: isConfirmTurn ? "none" : "1px solid #bfdbfe",
-                                      color: isConfirmTurn ? "#ffffff" : "#1e3a8a",
-                                      fontSize: "12.5px",
-                                      cursor: "default",
-                                      userSelect: "text",
-                                    },
-                                    children: dispUtt,
-                                  })
-                                : null,
-                              t.counter_reply && !hideDupConfirmReply
-                                ? jsx("div", {
-                                    "data-oo-turn-phase": t.phase,
-                                    style: {
-                                      alignSelf: "flex-start",
-                                      maxWidth: "94%",
-                                      padding: "7px 10px",
-                                      borderRadius: "10px 10px 10px 2px",
-                                      background:
-                                        t.phase === "REJECTED"
-                                          ? "#fef2f2"
-                                          : t.phase === "MATERIALIZED"
-                                            ? "#f0fdf4"
-                                            : "#f1f5f9",
-                                      border:
-                                        t.phase === "REJECTED"
-                                          ? "1px solid #fecaca"
-                                          : t.phase === "MATERIALIZED"
-                                            ? "1px solid #86efac"
-                                            : "1px solid #e2e8f0",
-                                      color:
-                                        t.phase === "REJECTED"
-                                          ? "#991b1b"
-                                          : t.phase === "MATERIALIZED"
-                                            ? "#166534"
-                                            : "#0f172a",
-                                      fontSize: "12.5px",
-                                    },
-                                    children: renderMarkdownLite(t.counter_reply, `rc-${t.turn_index}`),
-                                  })
+                                        extraCount > 0
+                                          ? jsx("button", {
+                                              type: "button",
+                                              className: "oo-btn",
+                                              "data-oo-toggle-reception-optional": "true",
+                                              style: {
+                                                alignSelf: "flex-start",
+                                                padding: "2px 8px",
+                                                fontSize: "11.5px",
+                                                color: "#64748b",
+                                              },
+                                              onClick: () => setShowOptionalParams((v) => !v),
+                                              children: showOptionalParams
+                                                ? `▴ 收起 ${extraCount} 项补充字段`
+                                                : `▸ 展开其余 ${extraCount} 项可选补充`,
+                                            })
+                                          : null,
+                                        jsxs("div", {
+                                          style: {
+                                            display: "flex",
+                                            gap: "8px",
+                                            alignItems: "center",
+                                            flexWrap: "wrap",
+                                            paddingTop: "6px",
+                                            borderTop: "1px solid #f1f5f9",
+                                          },
+                                          children: [
+                                            jsx("button", {
+                                              type: "button",
+                                              className: "oo-btn oo-btn-primary",
+                                              "data-oo-submit-counter-form": "true",
+                                              disabled: busy,
+                                              onClick: () => sendExchange("", { mode: "form" }),
+                                              children: busy ? "核验中..." : "📋 核验并生成确认单",
+                                            }),
+                                            jsx("button", {
+                                              type: "button",
+                                              className: "oo-btn",
+                                              disabled: busy,
+                                              onClick: () => {
+                                                setDraftParams({});
+                                                setSelectedRefs([]);
+                                                setAgentFilledFields([]);
+                                                setErrNotice("");
+                                              },
+                                              children: "清空表单",
+                                            }),
+                                          ],
+                                        }),
+                                      ],
+                                    });
+                                  })()
                                 : null,
                             ],
-                          },
-                          `turn-${t.turn_index}`
-                        );
+                          })
+                        : null;
+
+                      const turnsStreamNode = jsx("div", {
+                        ref: turnsBoxRef,
+                        "data-oo-negotiation-turns": "true",
+                        style: {
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "6px",
+                          minHeight: canEditFormAndChat ? "180px" : undefined,
+                          maxHeight: inModal ? "540px" : (session?.turns || []).length <= 6 ? "400px" : "480px",
+                          overflowY: "auto",
+                          padding: "8px 4px",
+                        },
+                        children: (() => {
+                          const rawTurns = session?.turns || [];
+                          const errRe = /^(?:预演校验未通过|信息尚不完整|部分填写内容格式不符合要求)/;
+                          let lastOpenErrIdx = -1;
+                          rawTurns.forEach((t, i) => {
+                            if (t.phase === "OPEN" && errRe.test(String(t.counter_reply || ""))) {
+                              lastOpenErrIdx = i;
+                            }
+                          });
+                          return rawTurns
+                            .filter((t, i) => {
+                              const rep = String(t.counter_reply || "");
+                              if (t.phase === "OPEN" && errRe.test(rep)) {
+                                if (phase === "PROPOSED" || phase === "MATERIALIZED") {
+                                  return false;
+                                }
+                                if (lastOpenErrIdx >= 0 && i < lastOpenErrIdx) {
+                                  return false;
+                                }
+                              }
+                              return true;
+                            })
+                            .map((t) => {
+                              const rawUtt = String(t.utterance || "").trim();
+                              const isConfirmTurn =
+                                t.phase === "MATERIALIZED" && rawUtt.toUpperCase() === "CONFIRM";
+                              const dispUtt = isConfirmTurn ? "✅ 已核对并确认提交申请" : rawUtt;
+                              const hideDupConfirmReply =
+                                phase === "MATERIALIZED" && t.phase === "MATERIALIZED";
+                              return jsxs(
+                                Fragment,
+                                {
+                                  children: [
+                                    dispUtt
+                                      ? jsx("div", {
+                                          "data-oo-counter-user-msg": "true",
+                                          style: {
+                                            alignSelf: "flex-end",
+                                            maxWidth: "85%",
+                                            padding: "7px 10px",
+                                            borderRadius: "10px 10px 2px 10px",
+                                            background: isConfirmTurn ? "#059669" : "#eff6ff",
+                                            border: isConfirmTurn ? "none" : "1px solid #bfdbfe",
+                                            color: isConfirmTurn ? "#ffffff" : "#1e3a8a",
+                                            fontSize: "12.5px",
+                                            cursor: "default",
+                                            userSelect: "text",
+                                          },
+                                          children: dispUtt,
+                                        })
+                                      : null,
+                                    t.counter_reply && !hideDupConfirmReply
+                                      ? jsx("div", {
+                                          "data-oo-turn-phase": t.phase,
+                                          style: {
+                                            alignSelf: "flex-start",
+                                            maxWidth: "96%",
+                                            padding: "7px 10px",
+                                            borderRadius: "10px 10px 10px 2px",
+                                            background:
+                                              t.phase === "REJECTED"
+                                                ? "#fef2f2"
+                                                : t.phase === "MATERIALIZED"
+                                                  ? "#f0fdf4"
+                                                  : "#ffffff",
+                                            border:
+                                              t.phase === "REJECTED"
+                                                ? "1px solid #fecaca"
+                                                : t.phase === "MATERIALIZED"
+                                                  ? "1px solid #86efac"
+                                                  : "1px solid #e2e8f0",
+                                            color:
+                                              t.phase === "REJECTED"
+                                                ? "#991b1b"
+                                                : t.phase === "MATERIALIZED"
+                                                  ? "#166534"
+                                                  : "#0f172a",
+                                            fontSize: "12.5px",
+                                          },
+                                          children: (() => {
+                                            if (
+                                              t.turn_index === 0 &&
+                                              disclosure &&
+                                              String(t.counter_reply || "").startsWith("已连接对外接待岗")
+                                            ) {
+                                              const liveRec = (disclosure.records || []).length;
+                                              const liveAct = (disclosure.requestable_actions || []).length;
+                                              const syncedGreeting =
+                                                liveRec > 0
+                                                  ? `已连接对外接待岗，当前展示 ${liveRec} 项公开可选项目及 ${liveAct} 项可申办业务；您可以直接填写左侧表单，或在右侧用自然语言咨询可选项目与填写方式。`
+                                                  : liveAct > 0
+                                                    ? `已连接对外接待岗，当前可办理 ${liveAct} 项业务。您可以在左侧填写表单，或在右侧直接提问让我协助您填报。`
+                                                    : "已连接对外接待岗，当前尚未开放对外申办的业务项，请联系业务管理员开启外部申办入口。";
+                                              return renderMarkdownLite(syncedGreeting, `rc-${t.turn_index}`);
+                                            }
+                                            return renderMarkdownLite(t.counter_reply, `rc-${t.turn_index}`);
+                                          })(),
+                                        })
+                                      : null,
+                                  ],
+                                },
+                                `turn-${t.turn_index}`
+                              );
+                            });
+                        })(),
                       });
-                      })(),
-                    }),
+
+                      const rightChatPane = jsxs("div", {
+                        className: "oo-counter-pane oo-counter-pane-chat",
+                        "data-oo-counter-chat-pane": "true",
+                        children: [
+                          jsxs("div", {
+                            style: {
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: "6px",
+                            },
+                            children: [
+                              jsx("span", {
+                                style: { fontSize: "12.5px", fontWeight: 700, color: "#0f172a" },
+                                children: `💬 在线咨询 · ${counterLabel}（对外接待岗）`,
+                              }),
+                              jsx("span", {
+                                style: { fontSize: "11px", color: "#64748b" },
+                                children: "支持问项目、问填法、聊天代填",
+                              }),
+                            ],
+                          }),
+                          canEditFormAndChat && (session?.turns || []).length <= 1
+                            ? jsxs("div", {
+                                style: { display: "flex", flexWrap: "wrap", gap: "6px" },
+                                children: [
+                                  hasCatalogSection
+                                    ? jsx("button", {
+                                        type: "button",
+                                        className: "oo-btn",
+                                        style: { fontSize: "11px", padding: "3px 8px" },
+                                        disabled: busy,
+                                        onClick: () =>
+                                          sendExchange("请问目前有哪些可选项目？可以简单介绍一下吗？", {
+                                            mode: "chat",
+                                          }),
+                                        children: "📋 有哪些可选项目？",
+                                      })
+                                    : null,
+                                  jsx("button", {
+                                    type: "button",
+                                    className: "oo-btn",
+                                    style: { fontSize: "11px", padding: "3px 8px" },
+                                    disabled: busy,
+                                    onClick: () =>
+                                      sendExchange(
+                                        "请问提交申请需要填哪些字段？不确定的该怎么填？",
+                                        { mode: "chat" }
+                                      ),
+                                    children: "❓ 表单怎么填？",
+                                  }),
+                                ],
+                              })
+                            : null,
+                          turnsStreamNode,
+                          canEditFormAndChat
+                            ? jsxs("div", {
+                                style: {
+                                  display: "flex",
+                                  gap: "8px",
+                                  alignItems: "center",
+                                  borderTop: "1px solid #e2e8f0",
+                                  paddingTop: "8px",
+                                },
+                                children: [
+                                  jsx("input", {
+                                    ref: inputRef,
+                                    type: "text",
+                                    className: "oo-input",
+                                    "data-oo-reception-input": "true",
+                                    style: { flex: 1, minWidth: 0, paddingRight: "10px" },
+                                    placeholder: `向【${counterLabel}】提问项目/填法或说明需求（仅咨询与协同，不修改系统规则）`,
+                                    value: utterance,
+                                    onChange: (e) => setUtterance(e.target.value),
+                                    onKeyDown: (e) => {
+                                      if (e.key === "Enter" && !e.shiftKey) {
+                                        e.preventDefault();
+                                        sendExchange(undefined, { mode: "chat" });
+                                      }
+                                    },
+                                  }),
+                                  jsx("button", {
+                                    type: "button",
+                                    className: "oo-btn oo-btn-primary",
+                                    "data-oo-send-negotiation-turn": "true",
+                                    disabled: busy,
+                                    onClick: () => sendExchange(undefined, { mode: "chat" }),
+                                    children: busy ? "处理中..." : "💬 发送",
+                                  }),
+                                  jsx("button", {
+                                    type: "button",
+                                    className: "oo-btn",
+                                    disabled: busy,
+                                    onClick: cancelNegotiation,
+                                    children: "取消",
+                                  }),
+                                ],
+                              })
+                            : null,
+                        ],
+                      });
+
+                      const leftFormPane = showLeftFormPane
+                        ? jsxs("div", {
+                            className: "oo-counter-pane",
+                            "data-oo-counter-form-pane": "true",
+                            children: [
+                              jsx("div", {
+                                style: {
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                },
+                                children: jsx("span", {
+                                  style: { fontSize: "12.5px", fontWeight: 700, color: "#0f172a" },
+                                  children: "📋 服务目录与申请表",
+                                }),
+                              }),
+                              catalogNode,
+                              formFieldsNode,
+                            ],
+                          })
+                        : null;
+
+                      return jsxs(Fragment, {
+                        children: [
+                          driftNotice
+                            ? jsx("div", {
+                                "data-oo-drift-notice": "true",
+                                style: {
+                                  padding: "8px 10px",
+                                  borderRadius: "7px",
+                                  background: "#fffbeb",
+                                  border: "1px solid #f59e0b",
+                                  color: "#92400e",
+                                  fontSize: "12px",
+                                  fontWeight: 600,
+                                },
+                                children: driftNotice,
+                              })
+                            : null,
+                          errNotice
+                            ? jsx("div", {
+                                style: {
+                                  padding: "8px 10px",
+                                  borderRadius: "7px",
+                                  background: "#fef2f2",
+                                  border: "1px solid #fecaca",
+                                  color: "#991b1b",
+                                  fontSize: "12px",
+                                  fontWeight: 600,
+                                },
+                                children: `🛑 ${errNotice}`,
+                              })
+                            : null,
+                          leftFormPane
+                            ? jsxs("div", {
+                                className: "oo-counter-split",
+                                children: [leftFormPane, rightChatPane],
+                              })
+                            : rightChatPane,
+                        ],
+                      });
+                    })(),
                     // 5) Structured CounterProposal Confirmation Gate (Stage 2)
-                    phase === "PROPOSED" && session?.active_proposal
+                    phase === "PROPOSED" && session?.active_proposal && !editingProposal
                       ? jsxs("div", {
                           "data-oo-counter-proposal": "true",
                           style: {
@@ -10660,12 +14497,20 @@ window.__ModuleLoader__.load({
                               },
                               children: (() => {
                                 const pp = session.active_proposal.proposed_params || {};
+                                const propSnapAct = (snap?.actions || []).find(
+                                  (a) => a.name === session.active_proposal.target_action
+                                );
+                                const propOt = propSnapAct?.primary_object_type || "";
                                 const items = Object.entries(pp).filter(
                                   ([, v]) => v !== null && v !== undefined && String(v).trim() !== ""
                                 );
                                 if (items.length === 0) {
                                   return [jsx("span", { children: session.active_proposal.summary_text }, "p-sum")];
                                 }
+                                const propOtDef = (snap?.object_types || []).find((o) => o.name === propOt);
+                                const propFieldMap = Object.fromEntries(
+                                  (propOtDef?.fields || []).map((f) => [f.name, f])
+                                );
                                 return items.map(([k, v]) =>
                                   jsxs(
                                     "span",
@@ -10679,11 +14524,11 @@ window.__ModuleLoader__.load({
                                       children: [
                                         jsx("span", {
                                           style: { color: "#64748b", fontWeight: 600 },
-                                          children: `${getFieldLabel("", k)}：`,
+                                          children: `${getFieldLabel(propOt, k)}：`,
                                         }),
                                         jsx("strong", {
                                           style: { color: "#0f172a" },
-                                          children: getFriendlyIdValue(v),
+                                          children: getFriendlyIdValue(v, propFieldMap[k]?.value_type || ""),
                                         }),
                                       ],
                                     },
@@ -10814,55 +14659,46 @@ window.__ModuleLoader__.load({
                           }),
                         })
                       : null,
-                    // 8) External Chat Input Row
-                    !isTerminal && (phase !== "PROPOSED" || editingProposal)
-                      ? jsxs("div", {
-                          style: {
-                            display: "flex",
-                            gap: "8px",
-                            alignItems: "center",
-                            borderTop: "1px solid #e2e8f0",
-                            paddingTop: "8px",
-                          },
-                          children: [
-                            jsx("input", {
-                              ref: inputRef,
-                              type: "text",
-                              className: "oo-input",
-                              "data-oo-reception-input": "true",
-                              style: { flex: 1 },
-                              placeholder: `以【${extLabel}】身份向【${counterLabel}】描述需求…（仅发送给受理窗口，不修改系统规则）`,
-                              value: utterance,
-                              onChange: (e) => setUtterance(e.target.value),
-                              onKeyDown: (e) => {
-                                if (e.key === "Enter" && !e.shiftKey) {
-                                  e.preventDefault();
-                                  sendExchange();
-                                }
-                              },
-                            }),
-                            jsx("button", {
-                              type: "button",
-                              className: "oo-btn oo-btn-primary",
-                              "data-oo-send-negotiation-turn": "true",
-                              disabled: busy,
-                              onClick: () => sendExchange(),
-                              children: busy ? "处理中..." : "发送申请",
-                            }),
-                            jsx("button", {
-                              type: "button",
-                              className: "oo-btn",
-                              disabled: busy,
-                              onClick: cancelNegotiation,
-                              children: "取消",
-                            }),
-                          ],
-                        })
-                      : null,
                   ],
                 }),
           ],
         });
+
+      if (!immersiveOpen && isStaleCounter && !staleCounterExpanded) {
+        return jsxs("div", {
+          className: "oo-inline-card",
+          "data-oo-reception-counter": "true",
+          "data-oo-card-layer": "external-counter",
+          "data-oo-stale-counter": "true",
+          children: [
+            jsxs("div", {
+              className: "oo-card-head",
+              children: [
+                jsxs("div", {
+                  className: "oo-card-title-group",
+                  children: [
+                    jsx("span", {
+                      className: "oo-badge oo-badge-neutral",
+                      children: "📦 历史接待柜台（已有新版）",
+                    }),
+                    jsx("span", {
+                      className: "oo-card-title",
+                      children: `${extLabel} → ${counterLabel}`,
+                    }),
+                  ],
+                }),
+                jsx("button", {
+                  type: "button",
+                  className: "oo-btn",
+                  style: { padding: "3px 9px", fontSize: "11.5px" },
+                  onClick: () => setStaleCounterExpanded(true),
+                  children: "展开查看旧版",
+                }),
+              ],
+            }),
+          ],
+        });
+      }
 
       return jsxs(Fragment, {
         children: [
@@ -10879,17 +14715,18 @@ window.__ModuleLoader__.load({
                   position: "fixed",
                   inset: 0,
                   zIndex: 99999,
-                  background: "rgba(15, 23, 42, 0.62)",
+                  background: "rgba(15, 23, 42, 0.96)",
+                  backdropFilter: "blur(8px)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
-                  padding: "18px",
+                  padding: "10px",
                 },
                 children: jsxs("div", {
                   style: {
                     width: "100%",
                     maxWidth: splitMode ? "1440px" : "920px",
-                    height: "90vh",
+                    height: "94vh",
                     background: "#f8fafc",
                     borderRadius: "14px",
                     boxShadow: "0 24px 60px rgba(15, 23, 42, 0.35)",
@@ -10986,9 +14823,10 @@ window.__ModuleLoader__.load({
                                     initial_section: "inbox",
                                     caption_zh: `内部旁观 · ${counterLabel}待办与台账`,
                                     studio_snapshot: rightRefreshTick === 0 ? snap : undefined,
+                                    refresh_tick: rightRefreshTick,
                                   },
                                 },
-                                `split-ledger-${counterInternalActorId}-${rightRefreshTick}`
+                                `split-ledger-${counterInternalActorId}`
                               ),
                             })
                           : null,
@@ -11086,7 +14924,7 @@ window.__ModuleLoader__.load({
       const tgtLabel = tgtRoleObj?.display_label || tgtRoleObj?.name || "接待岗位";
       const modelTitleHint = snap?.active_model?.title_zh || "当前业务";
       const openWindowLabelStr =
-        openWindowRoles.map((r) => r.display_label || r.name).join("、") || "对外接待岗位";
+        openWindowRoles.map((r) => r.display_label || r.name).join("、") || "对外接待岗";
 
       return jsxs("div", {
         "data-oo-external-ledger-panel": externalRole?.name || "external",
@@ -11235,6 +15073,7 @@ window.__ModuleLoader__.load({
       const [selectedOt, setSelectedOt] = useState(initialFocusOt);
       const [selectedOid, setSelectedOid] = useState(initialFocusOid);
       const pendingCreatedOidRef = useRef("");
+      const launchSeqRef = useRef(0);
       const [searchText, setSearchText] = useState(() => String(data?.query || ""));
       const [debouncedSearch, setDebouncedSearch] = useState(() => String(data?.query || ""));
       const [activeFilters, setActiveFilters] = useState(() =>
@@ -11246,6 +15085,8 @@ window.__ModuleLoader__.load({
       const [showEmptyFields, setShowEmptyFields] = useState(false);
       const [expandDossierWhileEditing, setExpandDossierWhileEditing] = useState(false);
       const [handoffNotice, setHandoffNotice] = useState(null);
+      const [busyEnableChildOt, setBusyEnableChildOt] = useState("");
+      const [childDetailErr, setChildDetailErr] = useState("");
 
       useEffect(() => {
         setShowEmptyFields(false);
@@ -11317,6 +15158,59 @@ window.__ModuleLoader__.load({
         () => (snap?.roles || []).filter((r) => r.kind !== "external" && r.name !== "admin"),
         [snap]
       );
+      const onboardTagOptions = useMemo(() => {
+        const opts = [];
+        const seen = new Set();
+        const addTag = (tagVal, labelZh) => {
+          const tv = String(tagVal || "").trim();
+          if (!tv || tv === "*" || seen.has(tv)) return;
+          seen.add(tv);
+          opts.push({ value: tv, label: labelZh || tv });
+        };
+        const formatTagPair = (k, v, fldDef) => {
+          const kLbl = fldDef?.display_label || resolveFieldLabelZh(snap, k) || k;
+          const vLbl = fldDef?.link_target
+            ? resolveLinkedRecordLabel(snap, fldDef.link_target, String(v), null)
+            : String(v);
+          return `仅看「${kLbl}：${vLbl}」`;
+        };
+        for (const ot of snap?.object_types || []) {
+          const secFields = (ot.fields || []).filter((f) => f.is_security_tag);
+          if (secFields.length === 0) continue;
+          const rows = snap?.visible_records_by_type?.[ot.name] || [];
+          for (const row of rows) {
+            for (const sf of secFields) {
+              const rawV = row?.[sf.name];
+              if (rawV === undefined || rawV === null || String(rawV).trim() === "") continue;
+              const sv = String(rawV).trim();
+              addTag(`${sf.name}:${sv}`, formatTagPair(sf.name, sv, sf));
+            }
+          }
+        }
+        for (const a of [...(snap?.demo_actors || []), ...(mountedActors || [])]) {
+          for (const t of a?.clearance_tags || []) {
+            const ts = String(t || "").trim();
+            if (!ts || ts === "*") continue;
+            const cIdx = ts.indexOf(":");
+            if (cIdx > 0) {
+              const tk = ts.slice(0, cIdx).trim();
+              const tv = ts.slice(cIdx + 1).trim();
+              let fldDef = null;
+              for (const ot of snap?.object_types || []) {
+                const hitF = (ot.fields || []).find((f) => f.name === tk);
+                if (hitF) {
+                  fldDef = hitF;
+                  break;
+                }
+              }
+              addTag(ts, formatTagPair(tk, tv, fldDef));
+            } else {
+              addTag(ts, `限定范围：${ts}`);
+            }
+          }
+        }
+        return opts;
+      }, [snap, mountedActors]);
 
       useEffect(() => {
         if (staffInternalRoles.length === 0) return;
@@ -11334,9 +15228,14 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const rObj = staffInternalRoles.find((r) => r.name === onboardRole);
         if (rObj) {
-          setOnboardCaps((rObj.workbench_capabilities || []).map((c) => c.capability_id));
+          const caps = rObj.workbench_capabilities || [];
+          if (onboardAutonomy === "COPILOT") {
+            setOnboardCaps(caps.filter((c) => !c.mutating).map((c) => c.capability_id));
+          } else {
+            setOnboardCaps(caps.map((c) => c.capability_id));
+          }
         }
-      }, [onboardRole, staffInternalRoles]);
+      }, [onboardRole, onboardAutonomy, staffInternalRoles.length]);
 
       const loadChatHistory = useCallback(
         async (aid) => {
@@ -11383,6 +15282,17 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         refreshObjectView(actorId);
       }, [refreshObjectView, actorId]);
+
+      const refreshTickProp = Number(data?.refresh_tick || 0);
+      const lastRefreshTickRef = useRef(refreshTickProp);
+      useEffect(() => {
+        if (refreshTickProp !== lastRefreshTickRef.current) {
+          lastRefreshTickRef.current = refreshTickProp;
+          if (refreshTickProp > 0) {
+            refreshObjectView(actorId);
+          }
+        }
+      }, [refreshTickProp, refreshObjectView, actorId]);
 
       useEffect(() => {
         const onStudioStateChanged = () => {
@@ -11803,11 +15713,27 @@ window.__ModuleLoader__.load({
       const curStField = activeOt?.status_field || "status";
       const curSt = selectedRow && activeOt?.status_field ? selectedRow[curStField] : null;
 
-      // Incoming links from downstream domain objects referencing effectiveOid
+      // Composition (1:N master-detail) child links vs flat incoming links
+      const compositionChildLinks = activeOt
+        ? (snap?.links || []).filter(
+            (l) => l.target === activeOt.name && l.source !== "WorkItem" && Boolean(l.composition)
+          )
+        : [];
+      const parentCompLink =
+        activeOt && selectedRow
+          ? (snap?.links || []).find(
+              (l) => l.source === activeOt.name && Boolean(l.composition) && Boolean(selectedRow[l.field])
+            )
+          : null;
+      const parentCompOt = parentCompLink
+        ? domainOts.find((o) => o.name === parentCompLink.target)
+        : null;
+      const parentCompPk =
+        parentCompLink && selectedRow ? String(selectedRow[parentCompLink.field] ?? "") : "";
       const incomingRefs = [];
       if (activeOt && selectedRow && effectiveOid) {
         for (const lnk of snap.links || []) {
-          if (lnk.target === activeOt.name && lnk.source !== "WorkItem") {
+          if (lnk.target === activeOt.name && lnk.source !== "WorkItem" && !lnk.composition) {
             const srcOt = domainOts.find((o) => o.name === lnk.source);
             const srcRows = snap.visible_records_by_type?.[lnk.source] || [];
             if (srcOt) {
@@ -11984,13 +15910,17 @@ window.__ModuleLoader__.load({
                               )
                             ),
                           })
-                        : val === null || val === undefined || val === "" || isUnenteredZeroAmount(f, val)
+                        : val === null ||
+                            val === undefined ||
+                            val === "" ||
+                            (Array.isArray(val) && val.length === 0) ||
+                            isUnenteredZeroAmount(f, val)
                           ? jsx("span", { style: { color: "#94a3b8", fontWeight: 400 }, children: "未填写" })
                           : typeof val === "boolean"
                             ? val
                               ? "是"
                               : "否"
-                            : String(val),
+                            : formatDisplayValue(snap, val, Boolean(f.is_actor_ref), f.value_type || ""),
                 }),
               ],
             },
@@ -12023,6 +15953,33 @@ window.__ModuleLoader__.load({
                 jsxs("div", {
                   style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" },
                   children: [
+                    parentCompOt && parentCompPk
+                      ? jsx("button", {
+                          type: "button",
+                          className: "oo-btn",
+                          "data-oo-back-to-parent": parentCompOt.name,
+                          style: {
+                            padding: "2px 9px",
+                            fontSize: "11.5px",
+                            borderColor: "#cbd5e1",
+                            color: "#334155",
+                            background: "#ffffff",
+                          },
+                          onClick: () => {
+                            if (isSingleFocus) {
+                              setFocusSingleOt(parentCompOt.name);
+                              setFocusSingleOid(parentCompPk);
+                            } else {
+                              setSelectedOt(parentCompOt.name);
+                              setSelectedOid(parentCompPk);
+                              setActiveFilters([]);
+                              setPageOffset(0);
+                            }
+                            setLaunchedAction(null);
+                          },
+                          children: `← 返回${parentCompOt.display_label}`,
+                        })
+                      : null,
                     jsx("span", {
                       style: { fontSize: "13px", fontWeight: 700, color: "#0f172a" },
                       children: `📄 ${activeOt.display_label}只读详情 · ${effectiveOid}`,
@@ -12044,10 +16001,12 @@ window.__ModuleLoader__.load({
                       onClick: () => setExpandDossierWhileEditing((v) => !v),
                       children: expandDossierWhileEditing ? "▴ 收起档案详情" : "▾ 展开完整详情",
                     })
-                  : jsx("span", {
-                      style: { fontSize: "11.5px", color: "#64748b" },
-                      children: "如需变更，请通过下方业务动作办理",
-                    }),
+                  : validMutateActions.length > 0
+                    ? jsx("span", {
+                        style: { fontSize: "11.5px", color: "#64748b" },
+                        children: "如需变更，请通过下方业务动作办理",
+                      })
+                    : null,
               ],
             }),
             !isCompactDossier
@@ -12129,6 +16088,285 @@ window.__ModuleLoader__.load({
                         `${ir.otName}:${ir.pkVal}`
                       )
                     ),
+                  ],
+                })
+              : null,
+            !isCompactDossier && compositionChildLinks.length > 0
+              ? jsxs("div", {
+                  style: {
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "8px",
+                    marginBottom: "10px",
+                  },
+                  children: [
+                    childDetailErr
+                      ? jsx("div", {
+                          style: {
+                            padding: "5px 9px",
+                            borderRadius: "6px",
+                            background: "#fef2f2",
+                            border: "1px solid #fecaca",
+                            color: "#b91c1c",
+                            fontSize: "11.5px",
+                          },
+                          children: childDetailErr,
+                        })
+                      : null,
+                    ...compositionChildLinks.map((cl) => {
+                      const childOt = domainOts.find((o) => o.name === cl.source);
+                      if (!childOt) return null;
+                      const childPk = childOt.primary_key || "id";
+                      const childRows = (snap.visible_records_by_type?.[cl.source] || []).filter(
+                        (r) => String(r[cl.field] ?? "") === String(effectiveOid)
+                      );
+                      const allChildCreateActs = (snap.actions || []).filter(
+                        (a) => a.primary_object_type === cl.source && a.action_kind === "create"
+                      );
+                      const allowedChildCreateActs = allChildCreateActs.filter(
+                        (a) =>
+                          !currentActor ||
+                          !a.allowed_roles ||
+                          a.allowed_roles.length === 0 ||
+                          a.allowed_roles.includes(currentActor.role)
+                      );
+                      const displayCols = [
+                        ...(childOt.fields || []).filter(
+                          (cf) => cf.name !== cl.field && cf.name !== childPk && !cf.is_status_field
+                        ),
+                        ...(childOt.fields || []).filter(
+                          (cf) => cf.name === childPk || cf.is_status_field
+                        ),
+                      ].slice(0, 5);
+                      const launchAddChildRow = (actName) => {
+                        setChildDetailErr("");
+                        launchSeqRef.current += 1;
+                        setLaunchedAction({
+                          actionName: actName,
+                          objectId: null,
+                          prefillParams: { [cl.field]: String(effectiveOid) },
+                          lockedParams: [cl.field],
+                          stayOnParentOid: String(effectiveOid),
+                          childOtName: childOt.name,
+                          committed: false,
+                          launchSeq: launchSeqRef.current,
+                        });
+                      };
+                      const handleEnableAndAddChild = async () => {
+                        if (!baseUrl || busyEnableChildOt) return;
+                        setBusyEnableChildOt(childOt.name);
+                        setChildDetailErr("");
+                        try {
+                          const resp = await fetch(`${baseUrl}/api/builder/studio/fields`, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              op: "ensure_child_create_action",
+                              object_type: childOt.name,
+                              actor_id: currentActor?.actor_id || actorId || "",
+                            }),
+                          });
+                          const res = await resp.json();
+                          if (!resp.ok || res.ok === false || !res.action_name) {
+                            setChildDetailErr(
+                              res.business_hint ||
+                                res.error ||
+                                res.message ||
+                                `启用「${childOt.display_label}」录入能力失败`
+                            );
+                            return;
+                          }
+                          if (res.studio_snapshot) {
+                            setSnap(res.studio_snapshot);
+                          }
+                          launchAddChildRow(res.action_name);
+                        } catch (err) {
+                          setChildDetailErr(err?.message || "请求失败");
+                        } finally {
+                          setBusyEnableChildOt("");
+                        }
+                      };
+                      return jsxs(
+                        "div",
+                        {
+                          "data-oo-master-detail-section": childOt.name,
+                          style: {
+                            padding: "8px 10px",
+                            borderRadius: "8px",
+                            background: "#ffffff",
+                            border: "1px solid #ddd6fe",
+                          },
+                          children: [
+                            jsxs("div", {
+                              style: {
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                flexWrap: "wrap",
+                                gap: "6px",
+                                marginBottom: childRows.length > 0 ? "6px" : "2px",
+                              },
+                              children: [
+                                jsx("span", {
+                                  style: { fontSize: "12px", fontWeight: 700, color: "#5b21b6" },
+                                  children: `📑 子明细 · ${childOt.display_label}（${childRows.length} 条）`,
+                                }),
+                                allowedChildCreateActs.length > 0
+                                  ? jsx("button", {
+                                      type: "button",
+                                      className: "oo-btn oo-btn-primary",
+                                      style: { padding: "2px 9px", fontSize: "11.5px" },
+                                      "data-oo-add-child-row": childOt.name,
+                                      onClick: () =>
+                                        launchAddChildRow(allowedChildCreateActs[0].name),
+                                      children: `＋ 新增${childOt.display_label}`,
+                                    })
+                                  : allChildCreateActs.length === 0 && baseUrl
+                                    ? jsx("button", {
+                                        type: "button",
+                                        className: "oo-btn",
+                                        style: {
+                                          padding: "2px 9px",
+                                          fontSize: "11.5px",
+                                          borderColor: "#8b5cf6",
+                                          color: "#5b21b6",
+                                          background: "#f5f3ff",
+                                        },
+                                        "data-oo-enable-add-child-row": childOt.name,
+                                        disabled: busyEnableChildOt === childOt.name,
+                                        onClick: handleEnableAndAddChild,
+                                        children:
+                                          busyEnableChildOt === childOt.name
+                                            ? "正在准备录入表单..."
+                                            : `＋ 新增${childOt.display_label}`,
+                                      })
+                                    : jsx("span", {
+                                        style: { fontSize: "11px", color: "#64748b" },
+                                        children: `当前岗位无权新增${childOt.display_label}`,
+                                      }),
+                              ],
+                            }),
+                            childRows.length === 0
+                              ? jsx("div", {
+                                  style: { fontSize: "11.5px", color: "#94a3b8", padding: "3px 0" },
+                                  children: `暂无${childOt.display_label}，点击右侧按钮即可在当前主表下录入明细行。`,
+                                })
+                              : jsxs("table", {
+                                  className: "oo-table",
+                                  "data-oo-master-detail-table": childOt.name,
+                                  style: { fontSize: "12px" },
+                                  children: [
+                                    jsx("thead", {
+                                      children: jsxs("tr", {
+                                        children: [
+                                          ...displayCols.map((cf) =>
+                                            jsx(
+                                              "th",
+                                              {
+                                                children:
+                                                  cf.is_primary_key &&
+                                                  (!cf.display_label || cf.display_label === cf.name)
+                                                    ? `${childOt.display_label}编号`
+                                                    : cf.display_label || cf.name,
+                                              },
+                                              cf.name
+                                            )
+                                          ),
+                                          jsx("th", { children: "操作" }),
+                                        ],
+                                      }),
+                                    }),
+                                    jsx("tbody", {
+                                      children: childRows.map((cr) => {
+                                        const childPkVal = String(cr[childPk] ?? "");
+                                        return jsxs(
+                                          "tr",
+                                          {
+                                            children: [
+                                              ...displayCols.map((cf) => {
+                                                const cv = cr[cf.name];
+                                                const maskedCell =
+                                                  cf.masked &&
+                                                  currentActor &&
+                                                  currentActor.role !== "admin" &&
+                                                  !(cf.masked_allowed_roles || []).includes(
+                                                    currentActor.role
+                                                  );
+                                                return jsx(
+                                                  "td",
+                                                  {
+                                                    children: maskedCell
+                                                      ? jsx("span", {
+                                                          className: "oo-badge oo-badge-warn",
+                                                          children: formatMaskedBadgeText(cv),
+                                                        })
+                                                      : cf.is_status_field
+                                                        ? jsx("span", {
+                                                            className: statusBadgeClass(
+                                                              childOt,
+                                                              cv,
+                                                              fmtSt(cv)
+                                                            ),
+                                                            children: fmtSt(cv),
+                                                          })
+                                                        : cf.link_target
+                                                          ? formatLinkedRecordValue(
+                                                              snap,
+                                                              cf.link_target,
+                                                              cv,
+                                                              currentActor
+                                                            )
+                                                          : cv === null ||
+                                                              cv === undefined ||
+                                                              cv === ""
+                                                            ? "—"
+                                                            : typeof cv === "boolean"
+                                                              ? cv
+                                                                ? "是"
+                                                                : "否"
+                                                              : formatDisplayValue(
+                                                                  snap,
+                                                                  cv,
+                                                                  Boolean(cf.is_actor_ref)
+                                                                ),
+                                                  },
+                                                  `${childPkVal}-${cf.name}`
+                                                );
+                                              }),
+                                              jsx("td", {
+                                                children: jsx("button", {
+                                                  type: "button",
+                                                  className: "oo-btn",
+                                                  style: { padding: "1px 7px", fontSize: "11px" },
+                                                  "data-oo-open-child-row": childPkVal,
+                                                  onClick: () => {
+                                                    if (isSingleFocus) {
+                                                      setFocusSingleOt(childOt.name);
+                                                      setFocusSingleOid(childPkVal);
+                                                    } else {
+                                                      setSelectedOt(childOt.name);
+                                                      setSelectedOid(childPkVal);
+                                                      setActiveFilters([]);
+                                                      setPageOffset(0);
+                                                    }
+                                                    setLaunchedAction(null);
+                                                  },
+                                                  children: "查看 →",
+                                                }),
+                                              }),
+                                            ],
+                                          },
+                                          childPkVal
+                                        );
+                                      }),
+                                    }),
+                                  ],
+                                }),
+                          ],
+                        },
+                        `md-${cl.source}-${cl.field}`
+                      );
+                    }),
                   ],
                 })
               : null,
@@ -12271,12 +16509,20 @@ window.__ModuleLoader__.load({
                               ? `🔗 办完后同时更新：${act.linked_effects.map(fmtLinkedEffect).join("；")}`
                               : undefined,
                           onClick: () =>
-                            setLaunchedAction((prev) =>
-                              prev?.actionName === act.name &&
-                              prev?.objectId === String(effectiveOid)
-                                ? null
-                                : { actionName: act.name, objectId: String(effectiveOid) }
-                            ),
+                            setLaunchedAction((prev) => {
+                              if (
+                                prev?.actionName === act.name &&
+                                prev?.objectId === String(effectiveOid)
+                              ) {
+                                return null;
+                              }
+                              launchSeqRef.current += 1;
+                              return {
+                                actionName: act.name,
+                                objectId: String(effectiveOid),
+                                launchSeq: launchSeqRef.current,
+                              };
+                            }),
                           children: isLaunchedHere
                             ? `▾ 填写中 · ${act.display_label}${
                                 act.action_kind === "transition" && act.to_status
@@ -12346,13 +16592,22 @@ window.__ModuleLoader__.load({
                               const rv = selectedRow[f.name];
                               if (rv === null || rv === undefined || rv === "") continue;
                               if (f.link_target) {
-                                const resolvedLbl = resolveLinkedRecordLabel(
-                                  snap,
-                                  f.link_target,
-                                  String(rv),
-                                  currentActor
-                                );
-                                if (resolvedLbl) rowMentionedNames.push(resolvedLbl);
+                                const refIds = Array.isArray(rv)
+                                  ? rv.map(String).filter(Boolean)
+                                  : [String(rv)].filter(Boolean);
+                                for (const refId of refIds) {
+                                  const resolvedLbl = resolveLinkedRecordLabel(
+                                    snap,
+                                    f.link_target,
+                                    refId,
+                                    currentActor
+                                  );
+                                  if (resolvedLbl) rowMentionedNames.push(resolvedLbl);
+                                }
+                              } else if (f.is_actor_ref) {
+                                rowMentionedNames.push(String(rv).trim());
+                                const resolvedActor = resolveActorDisplayName(snap, String(rv));
+                                if (resolvedActor) rowMentionedNames.push(resolvedActor);
                               } else if (typeof rv === "string" && rv.trim().length >= 2 && rv.trim().length <= 16) {
                                 rowMentionedNames.push(rv.trim());
                               }
@@ -12364,7 +16619,9 @@ window.__ModuleLoader__.load({
                               (da) => da.role === rn && da.actor_id !== currentActor?.actor_id
                             );
                             const assignedMatch = roleCandidates.find((da) => {
+                              const aid = String(da.actor_id || "").trim();
                               const dn = String(da.display_name || "").trim();
+                              if (aid && rowMentionedNames.includes(aid)) return true;
                               return (
                                 dn.length >= 2 &&
                                 rowMentionedNames.some(
@@ -12468,6 +16725,49 @@ window.__ModuleLoader__.load({
           })
         : [];
       const queryFunctionsCount = (snap.functions || []).filter((f) => f.kind === "query").length;
+      const pendingDomainTasks = (() => {
+        const res = [];
+        if (!currentActor || !currentActor.role || currentActor.role === "admin") return res;
+        const curRole = currentActor.role;
+        for (const ot of domainOts) {
+          if (!ot.status_field || Object.keys(ot.transitions || {}).length === 0) continue;
+          const otActs = (snap.actions || []).filter(
+            (a) => a.action_kind !== "work_item" && a.primary_object_type === ot.name
+          );
+          const hasAnyCreate = otActs.some((a) => a.action_kind === "create");
+          const roleCanCreate = otActs.some(
+            (a) =>
+              a.action_kind === "create" &&
+              (!a.allowed_roles?.length || a.allowed_roles.includes(curRole))
+          );
+          const roleTransActs = otActs.filter(
+            (a) =>
+              a.action_kind === "transition" &&
+              (!a.allowed_roles?.length || a.allowed_roles.includes(curRole))
+          );
+          if (roleTransActs.length === 0) continue;
+          const initStatuses = new Set(ot.initial_statuses || []);
+          const pk = ot.primary_key || "id";
+          for (const row of snap.visible_records_by_type?.[ot.name] || []) {
+            const st = row[ot.status_field];
+            if (!st) continue;
+            if (initStatuses.has(st) && (roleCanCreate || !hasAnyCreate)) continue;
+            const matchedActs = roleTransActs.filter(
+              (a) => !a.from_statuses?.length || a.from_statuses.includes(st)
+            );
+            if (matchedActs.length > 0) {
+              res.push({
+                ot,
+                row,
+                pkVal: String(row[pk] ?? ""),
+                status: st,
+                actions: matchedActs,
+              });
+            }
+          }
+        }
+        return res;
+      })();
       const perspectiveVal = currentActor?.actor_id ? `int:${currentActor.actor_id}` : "";
 
       if (!embedded && isStaleLedger && !staleLedgerExpanded) {
@@ -12485,7 +16785,7 @@ window.__ModuleLoader__.load({
                   children: [
                     jsx("span", {
                       className: "oo-badge oo-badge-neutral",
-                      children: "📦 旧版台账（已更新）",
+                      children: "📦 历史台账（已有新版）",
                     }),
                     jsx("span", {
                       className: "oo-card-title",
@@ -12521,7 +16821,7 @@ window.__ModuleLoader__.load({
                 children: [
                   jsx("span", {
                     className: isStaleLedger ? "oo-badge oo-badge-neutral" : "oo-badge oo-badge-ok",
-                    children: isStaleLedger ? "📦 旧版台账（已更新）" : "📒 业务台账",
+                    children: isStaleLedger ? "📦 历史台账（已有新版）" : "📒 业务台账",
                   }),
                   jsx("span", {
                     className: "oo-card-title",
@@ -12667,9 +16967,7 @@ window.__ModuleLoader__.load({
                             );
                             const scopeSuffix =
                               scopedTags.length > 0
-                                ? ` [${scopedTags
-                                    .map((t) => formatClearanceTagZh(snap, t))
-                                    .join("、")}]`
+                                ? ` [${formatClearanceTagsZh(snap, scopedTags).join("、")}]`
                                 : "";
                             return jsx(
                               "option",
@@ -12741,6 +17039,9 @@ window.__ModuleLoader__.load({
                               setPageOffset(0);
                               setLaunchedAction(null);
                               await refreshObjectView(currentActor?.actor_id || actorId);
+                              try {
+                                window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
+                              } catch {}
                             }
                           } catch {}
                         },
@@ -12768,6 +17069,9 @@ window.__ModuleLoader__.load({
                               setPageOffset(0);
                               setLaunchedAction(null);
                               await refreshObjectView(currentActor?.actor_id || actorId);
+                              try {
+                                window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
+                              } catch {}
                             }
                           } catch {}
                         },
@@ -12890,9 +17194,11 @@ window.__ModuleLoader__.load({
                                       String(w?.status || "OPEN").toUpperCase()
                                     )
                                   ).length;
-                                  if (allInbox.length === 0) return "📥 待办收件箱 (0)";
-                                  if (openCnt === allInbox.length) return `📥 待办收件箱 (${openCnt})`;
-                                  return `📥 待办收件箱 (${openCnt} 待办 · 共 ${allInbox.length})`;
+                                  const totalOpen = openCnt + pendingDomainTasks.length;
+                                  const totalAll = allInbox.length + pendingDomainTasks.length;
+                                  if (totalAll === 0) return "📥 待办收件箱 (0)";
+                                  if (totalOpen === totalAll) return `📥 待办收件箱 (${totalOpen})`;
+                                  return `📥 待办收件箱 (${totalOpen} 待办 · 共 ${totalAll})`;
                                 })(),
                               }),
                               jsx("button", {
@@ -13044,6 +17350,9 @@ window.__ModuleLoader__.load({
                                       setSelectedOid(newId);
                                     }
                                     refreshObjectView(currentActor?.actor_id || actorId);
+                                    try {
+                                      window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
+                                    } catch {}
                                   },
                                   onInstanceSwitched: () =>
                                     refreshObjectView(currentActor?.actor_id || actorId),
@@ -13111,7 +17420,111 @@ window.__ModuleLoader__.load({
                                     ],
                                   })
                                 : null,
-                              (snap.inbox_items || []).length === 0
+                              pendingDomainTasks.length > 0
+                                ? jsxs("div", {
+                                    "data-oo-inbox-pending-domain": "true",
+                                    style: {
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: "8px",
+                                      marginBottom: (snap.inbox_items || []).length > 0 ? "12px" : "0px",
+                                    },
+                                    children: [
+                                      jsx("div", {
+                                        style: {
+                                          fontSize: "12.5px",
+                                          fontWeight: 700,
+                                          color: "#0f172a",
+                                        },
+                                        children: `📋 待您办理的业务单据（${pendingDomainTasks.length} 条）`,
+                                      }),
+                                      ...pendingDomainTasks.map((pt) => {
+                                        const fmtStPt = (v) =>
+                                          (v != null && snap?.status_labels?.[v]) || String(v ?? "");
+                                        const titleDisp = resolveLinkedRecordLabel(
+                                          snap,
+                                          pt.ot.name,
+                                          pt.pkVal,
+                                          currentActor,
+                                          true
+                                        );
+                                        return jsxs(
+                                          "div",
+                                          {
+                                            style: {
+                                              display: "flex",
+                                              alignItems: "center",
+                                              justifyContent: "space-between",
+                                              flexWrap: "wrap",
+                                              gap: "8px",
+                                              padding: "10px 12px",
+                                              borderRadius: "8px",
+                                              border: "1px solid #bfdbfe",
+                                              background: "#eff6ff",
+                                            },
+                                            children: [
+                                              jsxs("div", {
+                                                style: {
+                                                  display: "flex",
+                                                  flexDirection: "column",
+                                                  gap: "3px",
+                                                },
+                                                children: [
+                                                  jsxs("div", {
+                                                    style: {
+                                                      display: "flex",
+                                                      alignItems: "center",
+                                                      gap: "8px",
+                                                      flexWrap: "wrap",
+                                                    },
+                                                    children: [
+                                                      jsx("strong", {
+                                                        style: { fontSize: "13px", color: "#0f172a" },
+                                                        children: `${pt.ot.display_label} · ${titleDisp}`,
+                                                      }),
+                                                      jsx("span", {
+                                                        className: statusBadgeClass(
+                                                          pt.ot,
+                                                          pt.status,
+                                                          fmtStPt(pt.status)
+                                                        ),
+                                                        children: fmtStPt(pt.status),
+                                                      }),
+                                                    ],
+                                                  }),
+                                                  jsx("div", {
+                                                    style: { fontSize: "12px", color: "#475569" },
+                                                    children: `可执行：${pt.actions
+                                                      .map((a) => a.display_label || a.name)
+                                                      .join(" / ")}`,
+                                                  }),
+                                                ],
+                                              }),
+                                              jsx("button", {
+                                                type: "button",
+                                                className: "oo-btn oo-btn-primary",
+                                                "data-oo-pending-domain-open": `${pt.ot.name}:${pt.pkVal}`,
+                                                style: { padding: "4px 12px", fontSize: "12px" },
+                                                onClick: () => {
+                                                  setLedgerSection("objects");
+                                                  setSelectedOt(pt.ot.name);
+                                                  setSelectedOid(pt.pkVal);
+                                                  setActiveFilters([]);
+                                                  setPageOffset(0);
+                                                  setLaunchedAction(null);
+                                                  setInboxNotice(null);
+                                                },
+                                                children: "立即办理 →",
+                                              }),
+                                            ],
+                                          },
+                                          `${pt.ot.name}:${pt.pkVal}`
+                                        );
+                                      }),
+                                    ],
+                                  })
+                                : null,
+                              (snap.inbox_items || []).length === 0 && pendingDomainTasks.length === 0
                                 ? jsx("div", {
                                     style: {
                                       padding: "14px",
@@ -13123,7 +17536,8 @@ window.__ModuleLoader__.load({
                                     },
                                     children: `当前身份「${currentActor?.display_name || ""}（${currentActor?.role_label || ""}）」的待办收件箱为空。`,
                                   })
-                                : jsx("div", {
+                                : (snap.inbox_items || []).length > 0
+                                  ? jsx("div", {
                                     style: { display: "flex", flexDirection: "column", gap: "10px" },
                                     children: (snap.inbox_items || []).map((wi, idx) => {
                                       const roleLabelByCode = Object.fromEntries(
@@ -13430,7 +17844,8 @@ window.__ModuleLoader__.load({
                                         `inbox-${cardId}`
                                       );
                                     }),
-                                  }),
+                                  })
+                                  : null,
                             ],
                           })
                         : !isSingleFocus && ledgerSection === "actors"
@@ -13603,13 +18018,21 @@ window.__ModuleLoader__.load({
                                   style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px", minWidth: "185px" },
                                   children: [
                                     jsx("span", { style: { fontWeight: 600, color: "#334155" }, children: "可见数据范围" }),
-                                    jsx("input", {
-                                      type: "text",
-                                      className: "oo-input",
+                                    jsxs("select", {
+                                      className: "oo-select",
                                       "data-oo-onboard-tags": "true",
                                       value: onboardTags,
                                       onChange: (e) => setOnboardTags(e.target.value),
-                                      placeholder: "默认全部业务数据（可填区域/部门限定）",
+                                      children: [
+                                        jsx("option", { value: "", children: "全部业务数据（默认）" }),
+                                        ...onboardTagOptions.map((opt) =>
+                                          jsx(
+                                            "option",
+                                            { value: opt.value, children: opt.label },
+                                            `obtag-${opt.value}`
+                                          )
+                                        ),
+                                      ],
                                     }),
                                   ],
                                 }),
@@ -13683,53 +18106,92 @@ window.__ModuleLoader__.load({
                                       ],
                                     }),
                                     roleCaps.length > 0
-                                      ? jsxs("div", {
-                                          style: { display: "flex", flexDirection: "column", gap: "4px" },
-                                          children: [
-                                            jsx("span", {
-                                              style: { fontSize: "11.5px", fontWeight: 600, color: "#475569" },
-                                              children: "岗位业务权限范围（只缩不扩 · 取消勾选可收敛实操权限）：",
-                                            }),
-                                            jsx("div", {
-                                              style: { display: "flex", flexWrap: "wrap", gap: "6px" },
-                                              children: roleCaps.map((cap) => {
-                                                const checked = onboardCaps.includes(cap.capability_id);
-                                                return jsxs(
-                                                  "label",
-                                                  {
-                                                    style: {
-                                                      display: "inline-flex",
-                                                      alignItems: "center",
-                                                      gap: "4px",
-                                                      padding: "3px 8px",
-                                                      borderRadius: "999px",
-                                                      border: `1px solid ${checked ? "#93c5fd" : "#cbd5e1"}`,
-                                                      background: checked ? "#eff6ff" : "#ffffff",
-                                                      fontSize: "11.5px",
-                                                      cursor: "pointer",
-                                                    },
-                                                    children: [
-                                                      jsx("input", {
-                                                        type: "checkbox",
-                                                        "data-oo-cap-checkbox": cap.capability_id,
-                                                        checked,
-                                                        onChange: () => {
-                                                          setOnboardCaps((prev) =>
-                                                            prev.includes(cap.capability_id)
-                                                              ? prev.filter((x) => x !== cap.capability_id)
-                                                              : [...prev, cap.capability_id]
-                                                          );
-                                                        },
-                                                      }),
-                                                      jsx("span", { children: cap.label_zh }),
-                                                    ],
-                                                  },
-                                                  `cap-${cap.capability_id}`
-                                                );
+                                      ? (() => {
+                                          const isCopilotReadonly = onboardAutonomy === "COPILOT";
+                                          return jsxs("div", {
+                                            style: { display: "flex", flexDirection: "column", gap: "5px" },
+                                            children: [
+                                              jsx("span", {
+                                                style: { fontSize: "11.5px", fontWeight: 600, color: "#475569" },
+                                                children: isCopilotReadonly
+                                                  ? "岗位业务权限范围（辅助预审模式仅开放只读核查，改账动作已自动锁定）："
+                                                  : "岗位业务权限范围（只缩不扩 · 取消勾选可收敛实操权限）：",
                                               }),
-                                            }),
-                                          ],
-                                        })
+                                              isCopilotReadonly
+                                                ? jsx("div", {
+                                                    "data-oo-copilot-readonly-notice": "true",
+                                                    style: {
+                                                      padding: "5px 8px",
+                                                      borderRadius: "6px",
+                                                      background: "#fffbeb",
+                                                      border: "1px solid #fde68a",
+                                                      color: "#92400e",
+                                                      fontSize: "11.5px",
+                                                      fontWeight: 600,
+                                                    },
+                                                    children:
+                                                      "🔒 辅助预审（只读模式）已自动收回所有写操作与改账权限，仅保留查阅与记录预审建议能力。",
+                                                  })
+                                                : null,
+                                              jsx("div", {
+                                                style: { display: "flex", flexWrap: "wrap", gap: "6px" },
+                                                children: roleCaps.map((cap) => {
+                                                  const capLockedReadonly =
+                                                    isCopilotReadonly && Boolean(cap.mutating);
+                                                  const checked =
+                                                    !capLockedReadonly &&
+                                                    onboardCaps.includes(cap.capability_id);
+                                                  return jsxs(
+                                                    "label",
+                                                    {
+                                                      style: {
+                                                        display: "inline-flex",
+                                                        alignItems: "center",
+                                                        gap: "4px",
+                                                        padding: "3px 8px",
+                                                        borderRadius: "999px",
+                                                        border: capLockedReadonly
+                                                          ? "1px dashed #cbd5e1"
+                                                          : `1px solid ${checked ? "#93c5fd" : "#cbd5e1"}`,
+                                                        background: capLockedReadonly
+                                                          ? "#f8fafc"
+                                                          : checked
+                                                            ? "#eff6ff"
+                                                            : "#ffffff",
+                                                        color: capLockedReadonly ? "#94a3b8" : "#0f172a",
+                                                        opacity: capLockedReadonly ? 0.65 : 1,
+                                                        fontSize: "11.5px",
+                                                        cursor: capLockedReadonly ? "not-allowed" : "pointer",
+                                                      },
+                                                      children: [
+                                                        jsx("input", {
+                                                          type: "checkbox",
+                                                          "data-oo-cap-checkbox": cap.capability_id,
+                                                          checked,
+                                                          disabled: capLockedReadonly,
+                                                          onChange: () => {
+                                                            if (capLockedReadonly) return;
+                                                            setOnboardCaps((prev) =>
+                                                              prev.includes(cap.capability_id)
+                                                                ? prev.filter((x) => x !== cap.capability_id)
+                                                                : [...prev, cap.capability_id]
+                                                            );
+                                                          },
+                                                        }),
+                                                        jsx("span", {
+                                                          children: capLockedReadonly
+                                                            ? `${cap.label_zh}（🔒 只读已锁定）`
+                                                            : cap.label_zh,
+                                                        }),
+                                                      ],
+                                                    },
+                                                    `cap-${cap.capability_id}`
+                                                  );
+                                                }),
+                                              }),
+                                            ],
+                                          });
+                                        })()
                                       : null,
                                   ],
                                 })
@@ -13755,9 +18217,7 @@ window.__ModuleLoader__.load({
                                         .map((s) => s.trim())
                                         .filter(Boolean)
                                         .map((s) =>
-                                          ["全部", "全部业务数据", "全部业务行", "全部可见", "全局视野", "*"].includes(s)
-                                            ? "*"
-                                            : s
+                                          s === "*" || /(全部|所有|全局|不限)/.test(s) ? "*" : s
                                         );
                                       const effName =
                                         String(onboardName || "").trim() ||
@@ -13774,6 +18234,12 @@ window.__ModuleLoader__.load({
                                           clearance_tags: cleanTags.length > 0 ? cleanTags : ["*"],
                                         };
                                       } else {
+                                        const safeCaps =
+                                          onboardAutonomy === "COPILOT"
+                                            ? onboardCaps.filter(
+                                                (cid) => !(roleCaps.find((c) => c.capability_id === cid)?.mutating)
+                                              )
+                                            : onboardCaps;
                                         reqBody = {
                                           op: "mount",
                                           role: selectedStaffRole.name,
@@ -13781,7 +18247,7 @@ window.__ModuleLoader__.load({
                                           adapter_kind: onboardAdapter || regAdapters[0] || "",
                                           autonomy_mode: onboardAutonomy,
                                           auto_inbox: Boolean(onboardAutoInbox),
-                                          allowed_capabilities: onboardCaps,
+                                          allowed_capabilities: safeCaps,
                                           clearance_tags: cleanTags.length > 0 ? cleanTags : ["*"],
                                         };
                                       }
@@ -13843,9 +18309,7 @@ window.__ModuleLoader__.load({
                             jsx("tbody", {
                               children: [
                                 ...mountedActors.map((m) => {
-                                  const tags = (m.clearance_tags || []).map((t) =>
-                                    formatClearanceTagZh(snap, t)
-                                  );
+                                  const tags = formatClearanceTagsZh(snap, m.clearance_tags || []);
                                   const confInfo = roleConfidentialityInfo(snap, m.role);
                                   const runStatusTxt =
                                     m.status === "ONLINE" ? "🟢 在岗" : "⏸ 已暂停";
@@ -13964,6 +18428,9 @@ window.__ModuleLoader__.load({
                                                           : `🛑 ${b?.business_hint || b?.detail || "处理待办失败"}`
                                                       );
                                                       await refreshObjectView(currentActor?.actor_id || actorId);
+                                                      try {
+                                                        window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
+                                                      } catch {}
                                                     } catch (err) {
                                                       setStaffNotice(`🛑 ${err?.message || String(err)}`);
                                                     } finally {
@@ -14034,14 +18501,13 @@ window.__ModuleLoader__.load({
                                   );
                                 }),
                                 ...humanStaffActors.map((a) => {
-                                  const tags = (a.clearance_tags || []).map((t) =>
-                                    formatClearanceTagZh(snap, t)
-                                  );
+                                  const tags = formatClearanceTagsZh(snap, a.clearance_tags || []);
                                   const confInfo = roleConfidentialityInfo(snap, a.role);
                                   const kindBadge = a.actor_kind === "agent" ? "🤖 数字员工" : "👤 人类";
                                   return jsxs(
                                     "tr",
                                     {
+                                      "data-oo-human-actor-row": a.actor_id,
                                       children: [
                                         jsxs("td", {
                                           children: [
@@ -14422,11 +18888,20 @@ window.__ModuleLoader__.load({
                                               ? `🔗 办完后同时更新：${ca.linked_effects.map(fmtLinkedEffect).join("；")}`
                                               : undefined,
                                             onClick: () =>
-                                              setLaunchedAction((prev) =>
-                                                prev?.actionName === ca.name && prev?.objectId === ""
-                                                  ? null
-                                                  : { actionName: ca.name, objectId: "" }
-                                              ),
+                                              setLaunchedAction((prev) => {
+                                                if (
+                                                  prev?.actionName === ca.name &&
+                                                  prev?.objectId === ""
+                                                ) {
+                                                  return null;
+                                                }
+                                                launchSeqRef.current += 1;
+                                                return {
+                                                  actionName: ca.name,
+                                                  objectId: "",
+                                                  launchSeq: launchSeqRef.current,
+                                                };
+                                              }),
                                             children: `＋ ${ca.display_label}${ca.linked_effects?.length ? " 🔗" : ""}`,
                                           },
                                           `top-create-${ca.name}`
@@ -14544,17 +19019,48 @@ window.__ModuleLoader__.load({
                                           const nonPkFields = (activeOt.fields || []).filter(
                                             (f) => f.name !== pkName && !f.is_status_field
                                           );
+                                          const isRowMasked = (f) =>
+                                            Boolean(f.masked) && String(row[f.name] ?? "") === "***MASKED***";
+                                          const isNoteLike = (f) =>
+                                            /(备注|说明|原因|结论|详情|记录|意见|评语|审批|审核|反馈|紧急|优先级|note|memo|remark|reason|desc|opinion|comment|feedback|review|urgency|priority)/i.test(
+                                              `${f.name} ${f.display_label || ""}`
+                                            );
+                                          const isSemanticCardTitle = (f) =>
+                                            /(name|title|subject|label|model|plate|customer|summary|姓名|名称|称谓|标题|主题|车牌|品名|型号|客户|故障|摘要|事由|标签名)/i.test(
+                                              `${f.name} ${f.display_label || ""}`
+                                            );
+                                          const declTitleField = activeOt.title_field
+                                            ? nonPkFields.find(
+                                                (f) =>
+                                                  f.name === activeOt.title_field &&
+                                                  !f.is_actor_ref &&
+                                                  !isRowMasked(f)
+                                              )
+                                            : null;
                                           const titleField =
+                                            (declTitleField && !isNoteLike(declTitleField)
+                                              ? declTitleField
+                                              : null) ||
                                             nonPkFields.find(
                                               (f) =>
                                                 (f.type === "string" || f.type === "str") &&
                                                 !f.link_target &&
-                                                !f.masked
-                                            ) || nonPkFields[0];
+                                                !f.is_actor_ref &&
+                                                !isRowMasked(f) &&
+                                                !isNoteLike(f) &&
+                                                isSemanticCardTitle(f) &&
+                                                !/^act[-_]/i.test(String(row[f.name] ?? "").trim())
+                                            ) ||
+                                            null;
                                           const nonEmptyOthers = nonPkFields.filter((f) => {
                                             if (f === titleField) return false;
                                             const v = row[f.name];
-                                            return v !== null && v !== undefined && v !== "";
+                                            return (
+                                              v !== null &&
+                                              v !== undefined &&
+                                              v !== "" &&
+                                              !(Array.isArray(v) && v.length === 0)
+                                            );
                                           });
                                           const linkPreviewFields = nonEmptyOthers
                                             .filter((f) => Boolean(f.link_target))
@@ -14574,6 +19080,13 @@ window.__ModuleLoader__.load({
                                             ...scalarPreviewFields,
                                           ].slice(0, linkPreviewFields.length > 0 ? 3 : 2);
                                           const rowSt = activeOt.status_field ? row[curStField] : null;
+                                          const cardTitle = titleField
+                                            ? formatDisplayValue(
+                                                snap,
+                                                row[titleField.name] || rid,
+                                                Boolean(titleField.is_actor_ref)
+                                              )
+                                            : rid;
 
                                           return jsxs(
                                             "button",
@@ -14612,9 +19125,7 @@ window.__ModuleLoader__.load({
                                                         fontWeight: 700,
                                                         color: "#0f172a",
                                                       },
-                                                      children: titleField
-                                                        ? String(row[titleField.name] || rid)
-                                                        : rid,
+                                                      children: cardTitle,
                                                     }),
                                                     rowSt
                                                       ? jsx("span", {
@@ -14628,14 +19139,16 @@ window.__ModuleLoader__.load({
                                                       : null,
                                                   ],
                                                 }),
-                                                jsx("div", {
-                                                  style: {
-                                                    fontSize: "11px",
-                                                    color: "#64748b",
-                                                    fontFamily: "monospace",
-                                                  },
-                                                  children: rid,
-                                                }),
+                                                cardTitle !== rid
+                                                  ? jsx("div", {
+                                                      style: {
+                                                        fontSize: "11px",
+                                                        color: "#64748b",
+                                                        fontFamily: "monospace",
+                                                      },
+                                                      children: rid,
+                                                    })
+                                                  : null,
                                                 previewFields.length > 0
                                                   ? jsx("div", {
                                                       style: {
@@ -14656,20 +19169,23 @@ window.__ModuleLoader__.load({
                                                           );
                                                         const rawPv = row[pf.name];
                                                         const dispPv =
-                                                          rawPv === null || rawPv === undefined || rawPv === ""
+                                                          rawPv === null ||
+                                                          rawPv === undefined ||
+                                                          rawPv === "" ||
+                                                          (Array.isArray(rawPv) && rawPv.length === 0)
                                                             ? "—"
                                                             : typeof rawPv === "boolean"
                                                               ? rawPv
                                                                 ? "是"
                                                                 : "否"
                                                               : pf.link_target
-                                                                ? resolveLinkedRecordLabel(
+                                                                ? formatLinkedRecordValue(
                                                                     snap,
-                                                                  pf.link_target,
-                                                                  String(rawPv),
-                                                                  currentActor
-                                                                )
-                                                              : String(rawPv);
+                                                                    pf.link_target,
+                                                                    rawPv,
+                                                                    currentActor
+                                                                  )
+                                                                : formatDisplayValue(snap, rawPv, Boolean(pf.is_actor_ref), pf.value_type || "");
                                                         return jsx(
                                                           "div",
                                                           {
@@ -14693,8 +19209,11 @@ window.__ModuleLoader__.load({
                                           );
                                         }),
                                       }),
-                                      // 2) Selected Instance Read-Only Dossier (hide old record while creating a brand-new one!)
-                                      launchedAction && !launchedAction.committed && !launchedAction.objectId
+                                      // 2) Selected Instance Read-Only Dossier (hide old record while creating a brand-new standalone one, but keep open when adding child rows!)
+                                      launchedAction &&
+                                      !launchedAction.committed &&
+                                      !launchedAction.objectId &&
+                                      !launchedAction.stayOnParentOid
                                         ? null
                                         : renderDossierPanel(),
                                     ],
@@ -14740,28 +19259,36 @@ window.__ModuleLoader__.load({
                                 base_url: baseUrl,
                                 selected_actor_id: currentActor?.actor_id || actorId,
                                 selected_action: launchedAction.actionName,
+                                launch_seq: launchedAction.launchSeq || 0,
                                 locked_single_action: true,
                                 prefill_params:
-                                  launchedAction.objectId && activeOt
+                                  launchedAction.prefillParams ||
+                                  (launchedAction.objectId && activeOt
                                     ? { [activeOt.primary_key]: launchedAction.objectId }
-                                    : {},
+                                    : {}),
+                                locked_params: launchedAction.lockedParams || [],
                                 studio_snapshot: snap,
                               },
                               onActionCommitted: (commitRes) => {
-                                const createdHit =
-                                  (commitRes?.created || []).find(
-                                    (c) => c && c.object_type === activeOt?.name && c.object_id
-                                  ) ||
-                                  (commitRes?.created || []).find((c) => c && c.object_id);
-                                if (createdHit?.object_id) {
-                                  const newId = String(createdHit.object_id);
-                                  pendingCreatedOidRef.current = newId;
-                                  setSelectedOid(newId);
+                                if (!launchedAction?.stayOnParentOid) {
+                                  const createdHit =
+                                    (commitRes?.created || []).find(
+                                      (c) => c && c.object_type === activeOt?.name && c.object_id
+                                    ) ||
+                                    (commitRes?.created || []).find((c) => c && c.object_id);
+                                  if (createdHit?.object_id) {
+                                    const newId = String(createdHit.object_id);
+                                    pendingCreatedOidRef.current = newId;
+                                    setSelectedOid(newId);
+                                  }
                                 }
                                 setLaunchedAction((prev) =>
                                   prev ? { ...prev, committed: true } : prev
                                 );
                                 refreshObjectView(currentActor?.actor_id || actorId);
+                                try {
+                                  window.dispatchEvent(new CustomEvent("oo:studio-state-changed"));
+                                } catch {}
                               },
                               onInstanceSwitched: () =>
                                 refreshObjectView(currentActor?.actor_id || actorId),
@@ -14777,7 +19304,9 @@ window.__ModuleLoader__.load({
                                 );
                               },
                             },
-                            String(launchedAction.objectId || "__create__")
+                            `${launchedAction.childOtName || activeOt?.name || ""}:${
+                              launchedAction.objectId || launchedAction.stayOnParentOid || "__create__"
+                            }`
                           ),
                         ],
                       })
@@ -14792,9 +19321,70 @@ window.__ModuleLoader__.load({
     }
 
     function OoInlineSimtestCard({ data }) {
-      const verdict = data?.overall_verdict || "PASS";
+      const verdict = data?.verdict || data?.overall_verdict || "PASS";
+      const isPartialPass = verdict === "PASS" && data?.coverage_sufficient === false;
       const cov = data?.coverage || {};
       const dims = cov.dimensions || [];
+      const modeLabel =
+        data?.mode === "full"
+          ? "全量模式"
+          : data?.mode === "quick"
+            ? "快速模式"
+            : data?.mode === "derived"
+              ? "模型派生验证"
+              : data?.mode
+                ? String(data.mode)
+                : "";
+      const fsmDim = Array.isArray(dims) ? dims.find((d) => d && d.dimension_id === "fsm_edges") : null;
+      const pathAttain = data?.path_attainment || (
+        fsmDim
+          ? {
+              fsm_edges_hit: fsmDim.covered_count ?? 0,
+              fsm_edges_total: fsmDim.total_count ?? 0,
+              fsm_path_attainment_pct: fsmDim.coverage_pct ?? 0,
+            }
+          : null
+      );
+      const simInst = data?.sim_instance_id ? String(data.sim_instance_id) : "";
+      const elapsedVal = typeof data?.elapsed_seconds === "number" ? data.elapsed_seconds : null;
+      const dbStats = data?.db_execution_stats || null;
+      const scenarios =
+        Array.isArray(data?.scenario_results) && data.scenario_results.length > 0
+          ? data.scenario_results
+          : Array.isArray(data?.scenario_verdicts)
+            ? data.scenario_verdicts
+            : [];
+      const counterexamples = Array.isArray(data?.counterexamples) ? data.counterexamples : [];
+      const suspects = Array.isArray(data?.missing_invariant_suspects) ? data.missing_invariant_suspects : [];
+      const covWarning = String(data?.coverage_warning || "").trim();
+      const trVerdict = (v) => (v === "PASS" ? "通过" : v === "WARN" ? "告警" : "未通过");
+      const sanitizeSimtestTextZh = (raw) => {
+        let s = String(raw ?? "");
+        if (!s) return "";
+        const tokenMap = [
+          ["authority_ground_truth", "系统权限与规则配置"],
+          ["action_static_configs", "动作规则配置"],
+          ["committed_domain_mutations", "实际业务落库记录"],
+          ["external_window_requestable_actions", "对外可申办业务清单"],
+          ["allowed_target_roles", "允许对接岗位"],
+          ["allowed_external_roles", "允许外部角色"],
+          ["allowed_roles", "授权岗位"],
+          ["WINDOW_SCOPE_REJECTED", "窗口职责范围拦截"],
+          ["EXTERNAL_ROLE_DIRECT_MUTATION_FORBIDDEN", "禁止外部角色直接修改内部台账"],
+          ["EXTERNAL_TARGET_ROLE_FORBIDDEN", "禁止外部角色越过接待窗口"],
+          ["REJECTED", "已拒办"],
+          ["COMMITTED", "已落库"],
+          ["PASS", "通过"],
+          ["WARN", "告警"],
+          ["FAIL", "未通过"],
+        ];
+        for (const [k, v] of tokenMap) {
+          s = s.replace(new RegExp(`\\b${k}\\b`, "g"), v);
+        }
+        s = s.replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, "规则门禁");
+        s = s.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g, "相关业务项");
+        return s;
+      };
       return jsxs("div", {
         className: "oo-inline-card",
         "data-oo-simtest-card": verdict,
@@ -14811,21 +19401,77 @@ window.__ModuleLoader__.load({
                   }),
                   jsx("span", {
                     className:
-                      verdict === "PASS"
-                        ? "oo-badge oo-badge-ok"
-                        : verdict === "WARN"
-                          ? "oo-badge oo-badge-warn"
-                          : "oo-badge oo-badge-err",
-                    children: `综合结论：${verdict}`,
+                      isPartialPass
+                        ? "oo-badge oo-badge-warn"
+                        : verdict === "PASS"
+                          ? "oo-badge oo-badge-ok"
+                          : verdict === "WARN"
+                            ? "oo-badge oo-badge-warn"
+                            : "oo-badge oo-badge-err",
+                    "data-oo-simtest-verdict-badge": isPartialPass ? "PARTIAL_PASS" : verdict,
+                    children: isPartialPass
+                      ? "综合结论：局部通过（覆盖不足，未达验收门槛）"
+                      : `综合结论：${verdict === "PASS" ? "通过" : verdict === "WARN" ? "告警（覆盖不足或存在待改项）" : "未通过"}`,
                   }),
                   jsx("span", {
                     className: "oo-badge oo-badge-info",
                     children: `总覆盖率：${cov.coverage_pct ?? 0}% (${cov.covered_count ?? 0}/${cov.total_count ?? 0})`,
                   }),
+                  pathAttain && (pathAttain.fsm_edges_total ?? 0) > 0
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-info",
+                        "data-oo-simtest-path-attainment": "true",
+                        children: `状态路径达成：${pathAttain.fsm_path_attainment_pct ?? 0}% (${pathAttain.fsm_edges_hit ?? 0}/${pathAttain.fsm_edges_total ?? 0})`,
+                      })
+                    : null,
+                  modeLabel
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-info",
+                        "data-oo-simtest-mode": String(data?.mode || ""),
+                        children: modeLabel,
+                      })
+                    : null,
+                  simInst
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-info",
+                        "data-oo-simtest-ledger": simInst,
+                        title: `仿真演练账套：${simInst}`,
+                        children: "独立仿真演练账套",
+                      })
+                    : null,
+                  dbStats
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-info",
+                        "data-oo-simtest-dbstats": "true",
+                        children: `真实落库：${dbStats.committed_domain_actions ?? 0} 笔动作 · 新建 ${dbStats.created_records ?? 0} 条 · 状态推进 ${dbStats.state_transitions ?? 0} 次${(dbStats.domain_updates ?? 0) > 0 ? ` · 更新 ${dbStats.domain_updates} 条` : ""}${(dbStats.work_item_actions ?? 0) > 0 ? ` · 待办协同 ${dbStats.work_item_actions} 笔` : ""}`,
+                      })
+                    : null,
+                  elapsedVal != null
+                    ? jsx("span", {
+                        className: "oo-badge oo-badge-info",
+                        children: `耗时 ${elapsedVal}s`,
+                      })
+                    : null,
                 ],
               }),
             ],
           }),
+          covWarning
+            ? jsx("div", {
+                "data-oo-simtest-warning": "true",
+                style: {
+                  margin: "10px 14px 0",
+                  padding: "8px 10px",
+                  borderRadius: "8px",
+                  background: "#fffbeb",
+                  border: "1px solid #f59e0b",
+                  color: "#92400e",
+                  fontSize: "12px",
+                  fontWeight: 600,
+                },
+                children: covWarning,
+              })
+            : null,
           dims.length > 0
             ? jsx("div", {
                 style: {
@@ -14858,6 +19504,148 @@ window.__ModuleLoader__.load({
                     d.dimension_id
                   )
                 ),
+              })
+            : null,
+          scenarios.length > 0
+            ? jsxs("div", {
+                "data-oo-simtest-scenarios": "true",
+                style: {
+                  padding: "0 14px 12px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                },
+                children: [
+                  jsx("div", {
+                    style: { fontSize: "12px", fontWeight: 700, color: "#0f172a" },
+                    children: `📋 逐场景验收明细（共 ${scenarios.length} 项 · 真实落库统计）`,
+                  }),
+                  ...scenarios.map((s, sIdx) => {
+                    const sv = s.overall_verdict || s.verdict || "PASS";
+                    const sDb = s.db_execution_stats || {};
+                    const failHint = sanitizeSimtestTextZh(
+                      (Array.isArray(s.failed_hard_checks) && s.failed_hard_checks[0]?.detail_zh) ||
+                        s.rationale_zh ||
+                        ""
+                    );
+                    return jsxs(
+                      "div",
+                      {
+                        style: {
+                          padding: "7px 10px",
+                          borderRadius: "7px",
+                          border: "1px solid #e2e8f0",
+                          background: "#ffffff",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "3px",
+                          fontSize: "12px",
+                        },
+                        children: [
+                          jsxs("div", {
+                            style: {
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: "6px",
+                            },
+                            children: [
+                              jsx("span", {
+                                style: { fontWeight: 600, color: "#0f172a" },
+                                children: `${sIdx + 1}. ${s.title_zh || s.scenario_id}`,
+                              }),
+                              jsxs("div", {
+                                style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" },
+                                children: [
+                                  jsx("span", {
+                                    className:
+                                      sv === "PASS"
+                                        ? "oo-badge oo-badge-ok"
+                                        : sv === "WARN"
+                                          ? "oo-badge oo-badge-warn"
+                                          : "oo-badge oo-badge-err",
+                                    style: { fontSize: "11px" },
+                                    children: trVerdict(sv),
+                                  }),
+                                  typeof s.judge_score === "number" && s.judge_score > 0
+                                    ? jsx("span", {
+                                        style: { fontSize: "11px", color: "#475569" },
+                                        children: `评分 ${s.judge_score}`,
+                                      })
+                                    : null,
+                                  typeof sDb.committed_domain_actions === "number"
+                                    ? jsx("span", {
+                                        style: { fontSize: "11px", color: "#0369a1" },
+                                        children: `落库 ${sDb.committed_domain_actions} 笔 · 新建 ${sDb.created_records ?? 0} · 推进 ${sDb.state_transitions ?? 0} 次`,
+                                      })
+                                    : null,
+                                ],
+                              }),
+                            ],
+                          }),
+                          failHint
+                            ? jsx("div", {
+                                style: { fontSize: "12px", color: "#334155", lineHeight: 1.55 },
+                                children: failHint,
+                              })
+                            : null,
+                        ],
+                      },
+                      `sc-${s.scenario_id || sIdx}`
+                    );
+                  }),
+                ],
+              })
+            : null,
+          counterexamples.length > 0 || suspects.length > 0
+            ? jsxs("div", {
+                "data-oo-simtest-counterexamples": "true",
+                style: {
+                  margin: "0 14px 12px",
+                  padding: "9px 11px",
+                  borderRadius: "8px",
+                  border: "1px solid #fecaca",
+                  background: "#fef2f2",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                  fontSize: "12px",
+                  color: "#7f1d1d",
+                },
+                children: [
+                  jsx("div", {
+                    style: { fontWeight: 700 },
+                    children: `🔎 待改进项与反例清单（共 ${counterexamples.length + suspects.length} 项）`,
+                  }),
+                  ...counterexamples.slice(0, 6).map((cx, cxIdx) => {
+                    const msg = sanitizeSimtestTextZh(
+                      cx.risk_zh ||
+                        cx.rationale_zh ||
+                        (Array.isArray(cx.failed_hard_checks) && cx.failed_hard_checks[0]?.detail_zh) ||
+                        trVerdict(cx.verdict || "WARN")
+                    );
+                    const cxTitle = sanitizeSimtestTextZh(cx.title_zh || cx.action || cx.scenario_id || "待核查项");
+                    return jsx(
+                      "div",
+                      {
+                        style: { fontSize: "12px", lineHeight: 1.55 },
+                        children: `• ${cxTitle}：${msg}`,
+                      },
+                      `cx-${cxIdx}`
+                    );
+                  }),
+                  ...suspects.slice(0, 4).map((sp, spIdx) =>
+                    jsx(
+                      "div",
+                      {
+                        style: { fontSize: "11.5px", lineHeight: 1.45 },
+                        children: `• 潜在漏写规则（${sanitizeSimtestTextZh(sp.action || "未命名动作")}）：${sanitizeSimtestTextZh(sp.risk_zh || "")}`,
+                      },
+                      `sp-${spIdx}`
+                    )
+                  ),
+                ],
               })
             : null,
         ],
@@ -14962,15 +19750,23 @@ window.__ModuleLoader__.load({
           return null;
         }
       } else if (toolName === `${MCP_PREFIX}builder_simtest_run`) {
+        if (
+          (result.status && result.status !== "completed") ||
+          (!result.verdict && !result.overall_verdict && !result.coverage)
+        ) {
+          return null;
+        }
         cardEl = jsx(OoInlineSimtestCard, { data: result });
       }
       if (!cardEl) return null;
       const cardTitle =
-        result.view_kind === "reception_counter"
-          ? "接待柜台视图渲染遇到异常"
-          : result.view_kind === "object_view"
-            ? "业务台账视图渲染遇到异常"
-            : "业务蓝图视图渲染遇到异常";
+        toolName === `${MCP_PREFIX}builder_simtest_run`
+          ? "仿真验收报告渲染遇到异常"
+          : result.view_kind === "reception_counter"
+            ? "接待柜台视图渲染遇到异常"
+            : result.view_kind === "object_view"
+              ? "业务台账视图渲染遇到异常"
+              : "业务蓝图视图渲染遇到异常";
       return jsx(OoCardErrorBoundary, {
         titleZh: cardTitle,
         resetKey: `${toolName}:${result.model_id || ""}:${result.view_kind || ""}`,
@@ -15025,7 +19821,27 @@ window.__ModuleLoader__.load({
                 ? "执行通过"
                 : resJson.business_hint || "未满足办理条件，已拦截";
         } else if (rawName === "builder_simtest_run") {
-          detail = `${resJson.overall_verdict || "PASS"} · 覆盖率 ${resJson.coverage?.coverage_pct ?? 0}%`;
+          if (resJson.status === "running") {
+            detail = `后台仿真进行中（${resJson.completed_scenarios ?? 0}/${resJson.total_scenarios ?? 0} · 独立仿真演练账套 · 已耗时 ${resJson.elapsed_seconds ?? 0}s）`;
+          } else if (
+            resJson.status === "cancelled" ||
+            resJson.status === "timeout" ||
+            resJson.status === "failed"
+          ) {
+            const stLabel =
+              resJson.status === "cancelled"
+                ? "已取消"
+                : resJson.status === "timeout"
+                  ? "已超时"
+                  : "失败";
+            detail = `仿真${stLabel}${resJson.sim_instance_id ? " · 独立仿真演练账套" : ""}`;
+          } else if (Array.isArray(resJson.jobs)) {
+            detail = `后台仿真任务 ${resJson.jobs.length} 项（运行中 ${resJson.active_count ?? 0}）`;
+          } else {
+            const verdict = resJson.verdict || resJson.overall_verdict || "PASS";
+            const verdictZh = verdict === "PASS" ? "通过" : verdict === "WARN" ? "告警" : "未通过";
+            detail = `${verdictZh} · 覆盖率 ${resJson.coverage?.coverage_pct ?? 0}%${resJson.sim_instance_id ? " · 独立仿真演练账套" : ""}`;
+          }
         }
       }
 
@@ -15035,6 +19851,972 @@ window.__ModuleLoader__.load({
           jsx("span", { children: isErr ? "⚠️" : done ? "✓" : "⋯" }),
           jsx("span", { className: "oo-proc-title", children: labelZh }),
           detail ? jsx("span", { children: `· ${detail}` }) : null,
+        ],
+      });
+    }
+
+    const OO_BUILDER_COMMANDS = [
+      {
+        name: "blueprint",
+        icon: "📐",
+        labelZh: "业务蓝图",
+        descriptionZh: "打开对象关系、状态流转、岗位权限与动作规则",
+        prompt: "打开业务蓝图",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "macro-view",
+        icon: "🗺️",
+        labelZh: "宏观视角",
+        descriptionZh: "基于当前业务蓝图生成按业务线分组的端到端宏观流程图（Mermaid）",
+        prompt:
+          "请先读取当前最新业务蓝图，再以宏观视角输出一张按业务线 subgraph 分组的 Mermaid flowchart TD 全景图：标出各业务线核心动作、状态流转、关键审批门槛与自动联动效果，并用虚线箭头标出跨业务线协同依赖；仅输出该宏观全景图与简短解读，无需重复弹出业务蓝图卡片。",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "ledger",
+        icon: "📒",
+        labelZh: "业务台账",
+        descriptionZh: "打开内部业务数据、执行动作、待办收件箱与人员账号",
+        prompt: "打开业务台账",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "counter",
+        icon: "💬",
+        labelZh: "接待柜台",
+        descriptionZh: "以对外角色视角体验接待填报与提交",
+        prompt: "打开接待柜台",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "sim-quick",
+        icon: "⚡",
+        labelZh: "快速仿真",
+        descriptionZh: "运行快速全角色体验仿真（≤3 分钟）",
+        prompt: "做快速仿真测试",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "sim-full",
+        icon: "🧪",
+        labelZh: "全面仿真",
+        descriptionZh: "在后台独立仿真账套运行全量覆盖仿真（通常几分钟完成，不阻塞改模型）",
+        prompt: "请用后台 subagent 在独立仿真账套运行全量仿真测试，完成后汇报覆盖率与反例",
+        runningPrompt: "查看当前后台全量仿真的最新进度与结果",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "health-check",
+        icon: "🩺",
+        labelZh: "结构体检",
+        descriptionZh: "检查字段、状态机、门禁、脱敏与孤立角色",
+        prompt: "对当前模型做一次全面结构体检",
+        requiresModel: true,
+        dockPrimary: true,
+      },
+      {
+        name: "sim-status",
+        icon: "📊",
+        labelZh: "仿真进度",
+        descriptionZh: "查看后台全量仿真进度并展示验收报告",
+        prompt: "查看当前后台全量仿真的状态和验收报告",
+        requiresModel: true,
+        dockPrimary: false,
+      },
+      {
+        name: "sim-derived",
+        icon: "🎯",
+        labelZh: "模型派生验证",
+        descriptionZh: "零大模型确定性扫描全部动作、状态路径与权限/状态守卫",
+        prompt: "运行确定性模型派生验证（mode=derived），汇报状态路径达成率、守卫拦截情况与反例",
+        requiresModel: true,
+        dockPrimary: false,
+      },
+      {
+        name: "sim-custom",
+        icon: "🎭",
+        labelZh: "自定义仿真剧本",
+        descriptionZh: "编排外部多轮对话或内部多步动作链剧本与期望验收条件",
+        prompt: "请帮我构造一组自定义仿真剧本（含正例链路与边界反例及硬期望）并运行自定义仿真验收",
+        requiresModel: true,
+        dockPrimary: false,
+        opensCustomSimPanel: true,
+      },
+      {
+        name: "switch-model",
+        icon: "🗂️",
+        labelZh: "切换业务模型",
+        descriptionZh: "查看已有业务模型目录并切换",
+        prompt: "列出所有已有业务模型，方便我切换",
+        requiresModel: false,
+        dockPrimary: false,
+      },
+      {
+        name: "scratch-ledger",
+        icon: "🧪",
+        labelZh: "切换演练账本",
+        descriptionZh: "克隆正式账本到演练账本并打开台账试单",
+        prompt: "克隆正式账本到演练账本并切过去，然后打开业务台账让我试手",
+        requiresModel: true,
+        dockPrimary: false,
+      },
+      {
+        name: "export-python",
+        icon: "📦",
+        labelZh: "导出本体代码",
+        descriptionZh: "导出当前模型的独立可执行 Python 本体代码",
+        prompt: "导出当前业务模型的独立 Python 本体代码",
+        requiresModel: true,
+        dockPrimary: false,
+      },
+    ];
+
+    function createCommandGlyphIcon(emoji) {
+      return function OoCmdGlyph({ size = 14 }) {
+        return jsx("span", {
+          style: {
+            fontSize: `${size}px`,
+            lineHeight: 1,
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+          },
+          children: emoji,
+        });
+      };
+    }
+
+    async function sendSessionPrompt(scopeCtx, sessionId, text) {
+      const cleanText = String(text || "").trim();
+      if (!cleanText || !sessionId) return;
+      const sessions = scopeCtx?.sessions || scopeCtx?.get?.("sessions");
+      const actx = sessions?.scope?.(sessionId);
+      const conv = actx?.get?.("conversation");
+      if (!conv || typeof conv.send !== "function") {
+        throw new Error("conversation service unavailable");
+      }
+      await conv.send(cleanText);
+    }
+
+    function OoBuilderCommandDock({ sessionId, sendPrompt, input, baseUrlOverride }) {
+      const baseUrl = useMemo(() => {
+        const raw =
+          baseUrlOverride ||
+          (typeof window !== "undefined" && window.__OO_BUILDER_BASE_URL__) ||
+          DEFAULT_OO_BASE;
+        return String(raw || DEFAULT_OO_BASE).replace(/\/+$/, "");
+      }, [baseUrlOverride]);
+
+      const [meta, setMeta] = useState(null);
+      const [collapsed, setCollapsed] = useState(false);
+      const [moreOpen, setMoreOpen] = useState(false);
+      const [sendingCmd, setSendingCmd] = useState(null);
+      const [sendError, setSendError] = useState("");
+      const [customSimOpen, setCustomSimOpen] = useState(false);
+      const [simTitle, setSimTitle] = useState("自定义业务验证剧本");
+      const [simKind, setSimKind] = useState("external");
+      const [extRole, setExtRole] = useState("");
+      const [tgtRole, setTgtRole] = useState("");
+      const [extTurns, setExtTurns] = useState([""]);
+      const [intSteps, setIntSteps] = useState([
+        { actor_role: "", action: "", params: "{}", expect_error_code: "" },
+      ]);
+      const [expActions, setExpActions] = useState("");
+      const [expRejCode, setExpRejCode] = useState("");
+      const [forbidMut, setForbidMut] = useState(false);
+      const [showSeedBox, setShowSeedBox] = useState(false);
+      const [seedJson, setSeedJson] = useState("");
+      const [customSimErr, setCustomSimErr] = useState("");
+      const moreWrapRef = useRef(null);
+
+      useEffect(() => {
+        let alive = true;
+        const fetchMeta = async () => {
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+          try {
+            const resp = await fetch(`${baseUrl}/api/builder/live-meta`, { cache: "no-store" });
+            if (!resp.ok) return;
+            const json = await resp.json();
+            if (alive && json && json.ok !== false) {
+              setMeta(json);
+            }
+          } catch (_err) {
+            // Silent fallback when Builder server is temporarily unreachable
+          }
+        };
+        fetchMeta();
+        const timer = setInterval(fetchMeta, 5000);
+        const onVis = () => {
+          if (typeof document !== "undefined" && document.visibilityState === "visible") {
+            fetchMeta();
+          }
+        };
+        if (typeof document !== "undefined") {
+          document.addEventListener("visibilitychange", onVis);
+        }
+        return () => {
+          alive = false;
+          clearInterval(timer);
+          if (typeof document !== "undefined") {
+            document.removeEventListener("visibilitychange", onVis);
+          }
+        };
+      }, [baseUrl]);
+
+      useEffect(() => {
+        if (!moreOpen || typeof document === "undefined") return undefined;
+        const onDocMouseDown = (ev) => {
+          if (moreWrapRef.current && !moreWrapRef.current.contains(ev.target)) {
+            setMoreOpen(false);
+          }
+        };
+        const onKeyDown = (ev) => {
+          if (ev.key === "Escape") setMoreOpen(false);
+        };
+        document.addEventListener("mousedown", onDocMouseDown);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+          document.removeEventListener("mousedown", onDocMouseDown);
+          document.removeEventListener("keydown", onKeyDown);
+        };
+      }, [moreOpen]);
+
+      const inputDisabled = Boolean(input && input.disabled === true);
+      const noModelYet = Boolean(
+        meta !== null && !meta.model_id && !(Number(meta.object_type_count || 0) > 0)
+      );
+      const activeSimJobs = Array.isArray(meta?.active_simtest_jobs)
+        ? meta.active_simtest_jobs
+        : [];
+      const activeSimCount = Number(meta?.active_simtest_count || activeSimJobs.length || 0);
+      const runningJob = activeSimJobs.length > 0 ? activeSimJobs[0] : null;
+      const modelTitle = meta
+        ? String(meta.title_zh || meta.model_id || "未创建模型")
+        : "OpenOntology 工作台";
+      const isScratch = meta?.active_instance_id === "scratch";
+
+      const primaryCmds = useMemo(
+        () => OO_BUILDER_COMMANDS.filter((c) => c.dockPrimary),
+        []
+      );
+      const secondaryCmds = useMemo(
+        () => OO_BUILDER_COMMANDS.filter((c) => !c.dockPrimary),
+        []
+      );
+
+      const handleTrigger = useCallback(
+        async (cmd) => {
+          const modelBlocked = noModelYet && cmd.requiresModel;
+          if (inputDisabled || modelBlocked || sendingCmd !== null) return;
+          if (cmd.opensCustomSimPanel) {
+            setCustomSimOpen((prev) => !prev);
+            setMoreOpen(false);
+            setCustomSimErr("");
+            return;
+          }
+          const isRunningSim = cmd.name === "sim-full" && activeSimCount > 0;
+          const promptText =
+            isRunningSim && cmd.runningPrompt ? cmd.runningPrompt : cmd.prompt;
+          setSendingCmd(cmd.name);
+          setSendError("");
+          setMoreOpen(false);
+          try {
+            await sendPrompt(promptText);
+          } catch (_err) {
+            setSendError("指令发送失败，请稍后重试");
+          } finally {
+            setSendingCmd(null);
+          }
+        },
+        [noModelYet, inputDisabled, sendingCmd, activeSimCount, sendPrompt]
+      );
+
+      const handleSubmitCustomSim = useCallback(async () => {
+        if (inputDisabled || noModelYet || sendingCmd !== null) return;
+        setCustomSimErr("");
+        const titleClean = String(simTitle || "").trim() || "自定义业务验证剧本";
+        const stimulus = {
+          scenario_id: `custom_ui_${Date.now()}`,
+          title_zh: titleClean,
+        };
+
+        if (simKind === "external") {
+          const cleanTurns = extTurns.map((t) => String(t || "").trim()).filter(Boolean).slice(0, 6);
+          if (cleanTurns.length === 0) {
+            setCustomSimErr("请至少填写 1 轮外部来件消息内容");
+            return;
+          }
+          if (String(extRole || "").trim()) stimulus.external_role = String(extRole).trim();
+          if (String(tgtRole || "").trim()) stimulus.target_role = String(tgtRole).trim();
+          stimulus.messages = cleanTurns;
+        } else {
+          const parsedSteps = [];
+          for (let idx = 0; idx < intSteps.length; idx += 1) {
+            const st = intSteps[idx];
+            const sRole = String(st?.actor_role || "").trim();
+            const sAct = String(st?.action || "").trim();
+            if (!sRole || !sAct) {
+              setCustomSimErr(`第 ${idx + 1} 步请填写执行岗位（actor_role）与动作名（action）`);
+              return;
+            }
+            let parsedParams = {};
+            const rawParams = String(st?.params || "").trim();
+            if (rawParams) {
+              try {
+                const candidate = JSON.parse(rawParams);
+                if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+                  setCustomSimErr(`第 ${idx + 1} 步参数必须是 JSON 对象`);
+                  return;
+                }
+                parsedParams = candidate;
+              } catch (_err) {
+                setCustomSimErr(`第 ${idx + 1} 步参数 JSON 格式错误`);
+                return;
+              }
+            }
+            const stepOut = { actor_role: sRole, action: sAct, params: parsedParams };
+            const errCode = String(st?.expect_error_code || "").trim();
+            if (errCode) {
+              stepOut.expect_rejected = true;
+              stepOut.expect_error_code = errCode;
+            }
+            parsedSteps.push(stepOut);
+          }
+          if (parsedSteps.length === 0) {
+            setCustomSimErr("请至少添加 1 步内部动作");
+            return;
+          }
+          stimulus.internal_steps = parsedSteps;
+        }
+
+        const rawSeed = String(seedJson || "").trim();
+        if (rawSeed) {
+          try {
+            const parsedSeed = JSON.parse(rawSeed);
+            if (!Array.isArray(parsedSeed)) {
+              setCustomSimErr("前置隔离数据（seed_overrides）必须是 JSON 数组");
+              return;
+            }
+            stimulus.seed_overrides = parsedSeed;
+          } catch (_err) {
+            setCustomSimErr("前置隔离数据 JSON 格式错误");
+            return;
+          }
+        }
+
+        const expObj = {};
+        const actList = String(expActions || "")
+          .split(/[,，\s]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        if (actList.length > 0) expObj.expected_actions = actList;
+        const rejList = String(expRejCode || "")
+          .split(/[,，\s]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        if (rejList.length > 0) expObj.expected_rejection_codes = rejList;
+        if (forbidMut) expObj.forbid_domain_mutations = true;
+        if (Object.keys(expObj).length > 0) {
+          stimulus.expectation = expObj;
+        }
+
+        const promptPayload =
+          "请直接调用 builder_simtest_run 运行以下自定义仿真剧本，并展示验收报告：\n```json\n" +
+          JSON.stringify({ custom_stimuli: [stimulus] }, null, 2) +
+          "\n```";
+
+        setSendingCmd("sim-custom");
+        setSendError("");
+        try {
+          await sendPrompt(promptPayload);
+          setCustomSimOpen(false);
+        } catch (_err) {
+          setCustomSimErr("提交自定义仿真剧本失败，请稍后重试");
+        } finally {
+          setSendingCmd(null);
+        }
+      }, [
+        inputDisabled,
+        noModelYet,
+        sendingCmd,
+        simTitle,
+        simKind,
+        extRole,
+        tgtRole,
+        extTurns,
+        intSteps,
+        seedJson,
+        expActions,
+        expRejCode,
+        forbidMut,
+        sendPrompt,
+      ]);
+
+      const resolveDisabledTitle = (cmd) => {
+        if (inputDisabled) return "请先选择工作目录";
+        if (noModelYet && cmd.requiresModel) return "请先创建或切换一个业务模型";
+        return `${cmd.descriptionZh}（/${cmd.name}）`;
+      };
+
+      return jsxs("div", {
+        className: "oo-cmd-dock",
+        "data-oo-command-dock": "true",
+        children: [
+          jsxs("div", {
+            className: "oo-cmd-dock-head",
+            children: [
+              jsxs("div", {
+                className: "oo-cmd-dock-meta",
+                children: [
+                  jsx("span", {
+                    className: "oo-cmd-dock-model",
+                    "data-oo-dock-model": "true",
+                    children: modelTitle,
+                  }),
+                  isScratch
+                    ? jsx("span", {
+                        className: "oo-cmd-dock-status",
+                        "data-oo-dock-scratch": "true",
+                        children: "演练账本",
+                      })
+                    : null,
+                  activeSimCount > 0
+                    ? jsx("span", {
+                        className: "oo-cmd-dock-status",
+                        children: "后台全量仿真运行中",
+                      })
+                    : null,
+                  sendError
+                    ? jsx("span", { className: "oo-cmd-dock-err", children: sendError })
+                    : null,
+                ],
+              }),
+              jsx("button", {
+                type: "button",
+                className: "oo-cmd-dock-toggle",
+                "data-oo-command-dock-toggle": "true",
+                onClick: () => setCollapsed((prev) => !prev),
+                children: collapsed ? "展开快捷栏 ▾" : "收起快捷栏 ▴",
+              }),
+            ],
+          }),
+          !collapsed
+            ? jsxs("div", {
+                className: "oo-cmd-dock-pills",
+                children: [
+                  ...primaryCmds.map((cmd) => {
+                    const isRunningSim = cmd.name === "sim-full" && activeSimCount > 0;
+                    const disabled =
+                      inputDisabled ||
+                      (noModelYet && cmd.requiresModel) ||
+                      sendingCmd !== null;
+                    let label = cmd.labelZh;
+                    if (isRunningSim) {
+                      const tot = Number(runningJob?.total_scenarios || 0);
+                      const done = Number(runningJob?.completed_scenarios || 0);
+                      label = tot > 0 ? `仿真中 (${done}/${tot})` : "仿真进行中";
+                    }
+                    return jsxs(
+                      "button",
+                      {
+                        type: "button",
+                        className: isRunningSim
+                          ? "oo-cmd-pill oo-cmd-pill-running"
+                          : "oo-cmd-pill",
+                        "data-oo-cmd-btn": cmd.name,
+                        ...(isRunningSim ? { "data-oo-cmd-running": "true" } : {}),
+                        disabled,
+                        title: resolveDisabledTitle(cmd),
+                        onClick: () => handleTrigger(cmd),
+                        children: [
+                          jsx("span", { "aria-hidden": "true", children: cmd.icon }),
+                          jsx("span", { children: label }),
+                        ],
+                      },
+                      cmd.name
+                    );
+                  }),
+                  jsxs("div", {
+                    className: "oo-cmd-more-wrap",
+                    ref: moreWrapRef,
+                    children: [
+                      jsx("button", {
+                        type: "button",
+                        className: "oo-cmd-pill",
+                        "data-oo-cmd-more-btn": "true",
+                        "aria-expanded": moreOpen,
+                        disabled: inputDisabled || sendingCmd !== null,
+                        title: "更多 Builder 指令（或输入 / 查看全部命令）",
+                        onClick: () => setMoreOpen((prev) => !prev),
+                        children: "⋯ 更多 ▾",
+                      }),
+                      moreOpen
+                        ? jsx("div", {
+                            className: "oo-cmd-more-menu",
+                            "data-oo-cmd-more-menu": "true",
+                            children: secondaryCmds.map((cmd) => {
+                              const disabled =
+                                inputDisabled ||
+                                (noModelYet && cmd.requiresModel) ||
+                                sendingCmd !== null;
+                              return jsxs(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "oo-cmd-more-item",
+                                  "data-oo-cmd-btn": cmd.name,
+                                  disabled,
+                                  title: resolveDisabledTitle(cmd),
+                                  onClick: () => handleTrigger(cmd),
+                                  children: [
+                                    jsxs("span", {
+                                      className: "oo-cmd-more-main",
+                                      children: [
+                                        jsx("span", {
+                                          className: "oo-cmd-more-title",
+                                          children: `${cmd.icon} ${cmd.labelZh}`,
+                                        }),
+                                        jsx("span", {
+                                          className: "oo-cmd-more-desc",
+                                          children: cmd.descriptionZh,
+                                        }),
+                                      ],
+                                    }),
+                                    jsx("span", {
+                                      className: "oo-cmd-slash-hint",
+                                      children: `/${cmd.name}`,
+                                    }),
+                                  ],
+                                },
+                                cmd.name
+                              );
+                            }),
+                          })
+                        : null,
+                    ],
+                  }),
+                ],
+              })
+            : null,
+          !collapsed && customSimOpen
+            ? jsxs("div", {
+                "data-oo-custom-sim-panel": "true",
+                style: {
+                  marginTop: "8px",
+                  padding: "10px 12px",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: "10px",
+                  background: "#f8fafc",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                  fontSize: "12px",
+                },
+                children: [
+                  jsxs("div", {
+                    style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" },
+                    children: [
+                      jsx("strong", { children: "🎭 自定义仿真剧本" }),
+                      jsx("input", {
+                        type: "text",
+                        value: simTitle,
+                        placeholder: "剧本标题",
+                        "data-oo-custom-sim-title": "true",
+                        onChange: (e) => setSimTitle(e.target.value),
+                        style: {
+                          flex: "1 1 160px",
+                          padding: "4px 8px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          fontSize: "12px",
+                        },
+                      }),
+                      jsxs("div", {
+                        style: { display: "inline-flex", gap: "4px" },
+                        children: [
+                          jsx("button", {
+                            type: "button",
+                            "data-oo-custom-sim-kind": "external",
+                            onClick: () => setSimKind("external"),
+                            style: {
+                              padding: "4px 8px",
+                              borderRadius: "6px",
+                              border: "1px solid #cbd5e1",
+                              background: simKind === "external" ? "#0f172a" : "#ffffff",
+                              color: simKind === "external" ? "#ffffff" : "#334155",
+                              cursor: "pointer",
+                            },
+                            children: "外部来件对话",
+                          }),
+                          jsx("button", {
+                            type: "button",
+                            "data-oo-custom-sim-kind": "internal",
+                            onClick: () => setSimKind("internal"),
+                            style: {
+                              padding: "4px 8px",
+                              borderRadius: "6px",
+                              border: "1px solid #cbd5e1",
+                              background: simKind === "internal" ? "#0f172a" : "#ffffff",
+                              color: simKind === "internal" ? "#ffffff" : "#334155",
+                              cursor: "pointer",
+                            },
+                            children: "内部动作链",
+                          }),
+                        ],
+                      }),
+                    ],
+                  }),
+                  simKind === "external"
+                    ? jsxs("div", {
+                        style: { display: "flex", flexDirection: "column", gap: "6px" },
+                        children: [
+                          jsxs("div", {
+                            style: { display: "flex", gap: "6px" },
+                            children: [
+                              jsx("input", {
+                                type: "text",
+                                value: extRole,
+                                placeholder: "可选外部角色 external_role",
+                                "data-oo-custom-sim-ext-role": "true",
+                                onChange: (e) => setExtRole(e.target.value),
+                                style: {
+                                  flex: 1,
+                                  padding: "4px 8px",
+                                  borderRadius: "6px",
+                                  border: "1px solid #cbd5e1",
+                                  fontSize: "12px",
+                                },
+                              }),
+                              jsx("input", {
+                                type: "text",
+                                value: tgtRole,
+                                placeholder: "可选窗口岗 target_role",
+                                "data-oo-custom-sim-tgt-role": "true",
+                                onChange: (e) => setTgtRole(e.target.value),
+                                style: {
+                                  flex: 1,
+                                  padding: "4px 8px",
+                                  borderRadius: "6px",
+                                  border: "1px solid #cbd5e1",
+                                  fontSize: "12px",
+                                },
+                              }),
+                            ],
+                          }),
+                          ...extTurns.map((turnVal, tIdx) =>
+                            jsxs(
+                              "div",
+                              {
+                                style: { display: "flex", gap: "6px", alignItems: "center" },
+                                children: [
+                                  jsx("input", {
+                                    type: "text",
+                                    value: turnVal,
+                                    placeholder: `第 ${tIdx + 1} 轮来件内容`,
+                                    "data-oo-custom-sim-turn-input": String(tIdx),
+                                    onChange: (e) =>
+                                      setExtTurns((prev) =>
+                                        prev.map((v, i) => (i === tIdx ? e.target.value : v))
+                                      ),
+                                    style: {
+                                      flex: 1,
+                                      padding: "4px 8px",
+                                      borderRadius: "6px",
+                                      border: "1px solid #cbd5e1",
+                                      fontSize: "12px",
+                                    },
+                                  }),
+                                  extTurns.length > 1
+                                    ? jsx("button", {
+                                        type: "button",
+                                        onClick: () =>
+                                          setExtTurns((prev) => prev.filter((_, i) => i !== tIdx)),
+                                        style: {
+                                          padding: "3px 7px",
+                                          borderRadius: "6px",
+                                          border: "1px solid #e2e8f0",
+                                          background: "#ffffff",
+                                          cursor: "pointer",
+                                        },
+                                        children: "删",
+                                      })
+                                    : null,
+                                ],
+                              },
+                              `turn_${tIdx}`
+                            )
+                          ),
+                          extTurns.length < 6
+                            ? jsx("button", {
+                                type: "button",
+                                "data-oo-custom-sim-add-turn": "true",
+                                onClick: () => setExtTurns((prev) => [...prev, ""]),
+                                style: {
+                                  alignSelf: "flex-start",
+                                  padding: "3px 8px",
+                                  borderRadius: "6px",
+                                  border: "1px dashed #94a3b8",
+                                  background: "#ffffff",
+                                  cursor: "pointer",
+                                  fontSize: "11.5px",
+                                },
+                                children: "+ 添加一轮",
+                              })
+                            : null,
+                        ],
+                      })
+                    : jsxs("div", {
+                        style: { display: "flex", flexDirection: "column", gap: "6px" },
+                        children: [
+                          ...intSteps.map((st, sIdx) =>
+                            jsxs(
+                              "div",
+                              {
+                                style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" },
+                                children: [
+                                  jsx("input", {
+                                    type: "text",
+                                    value: st.actor_role,
+                                    placeholder: "岗位 actor_role",
+                                    "data-oo-custom-sim-step-role": String(sIdx),
+                                    onChange: (e) =>
+                                      setIntSteps((prev) =>
+                                        prev.map((x, i) =>
+                                          i === sIdx ? { ...x, actor_role: e.target.value } : x
+                                        )
+                                      ),
+                                    style: {
+                                      width: "110px",
+                                      padding: "4px 6px",
+                                      borderRadius: "6px",
+                                      border: "1px solid #cbd5e1",
+                                      fontSize: "12px",
+                                    },
+                                  }),
+                                  jsx("input", {
+                                    type: "text",
+                                    value: st.action,
+                                    placeholder: "动作 action",
+                                    "data-oo-custom-sim-step-action": String(sIdx),
+                                    onChange: (e) =>
+                                      setIntSteps((prev) =>
+                                        prev.map((x, i) =>
+                                          i === sIdx ? { ...x, action: e.target.value } : x
+                                        )
+                                      ),
+                                    style: {
+                                      width: "130px",
+                                      padding: "4px 6px",
+                                      borderRadius: "6px",
+                                      border: "1px solid #cbd5e1",
+                                      fontSize: "12px",
+                                    },
+                                  }),
+                                  jsx("input", {
+                                    type: "text",
+                                    value: st.params,
+                                    placeholder: '参数 JSON（可含 "$last_created_id"）',
+                                    "data-oo-custom-sim-step-params": String(sIdx),
+                                    onChange: (e) =>
+                                      setIntSteps((prev) =>
+                                        prev.map((x, i) =>
+                                          i === sIdx ? { ...x, params: e.target.value } : x
+                                        )
+                                      ),
+                                    style: {
+                                      flex: "1 1 180px",
+                                      padding: "4px 6px",
+                                      borderRadius: "6px",
+                                      border: "1px solid #cbd5e1",
+                                      fontSize: "12px",
+                                    },
+                                  }),
+                                  jsx("input", {
+                                    type: "text",
+                                    value: st.expect_error_code,
+                                    placeholder: "期望拦截码(可选)",
+                                    "data-oo-custom-sim-step-errcode": String(sIdx),
+                                    onChange: (e) =>
+                                      setIntSteps((prev) =>
+                                        prev.map((x, i) =>
+                                          i === sIdx ? { ...x, expect_error_code: e.target.value } : x
+                                        )
+                                      ),
+                                    style: {
+                                      width: "120px",
+                                      padding: "4px 6px",
+                                      borderRadius: "6px",
+                                      border: "1px solid #cbd5e1",
+                                      fontSize: "12px",
+                                    },
+                                  }),
+                                  intSteps.length > 1
+                                    ? jsx("button", {
+                                        type: "button",
+                                        onClick: () =>
+                                          setIntSteps((prev) => prev.filter((_, i) => i !== sIdx)),
+                                        style: {
+                                          padding: "3px 7px",
+                                          borderRadius: "6px",
+                                          border: "1px solid #e2e8f0",
+                                          background: "#ffffff",
+                                          cursor: "pointer",
+                                        },
+                                        children: "删",
+                                      })
+                                    : null,
+                                ],
+                              },
+                              `step_${sIdx}`
+                            )
+                          ),
+                          jsx("button", {
+                            type: "button",
+                            "data-oo-custom-sim-add-step": "true",
+                            onClick: () =>
+                              setIntSteps((prev) => [
+                                ...prev,
+                                { actor_role: "", action: "", params: "{}", expect_error_code: "" },
+                              ]),
+                            style: {
+                              alignSelf: "flex-start",
+                              padding: "3px 8px",
+                              borderRadius: "6px",
+                              border: "1px dashed #94a3b8",
+                              background: "#ffffff",
+                              cursor: "pointer",
+                              fontSize: "11.5px",
+                            },
+                            children: "+ 添加一步",
+                          }),
+                        ],
+                      }),
+                  jsxs("div", {
+                    style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" },
+                    children: [
+                      jsx("input", {
+                        type: "text",
+                        value: expActions,
+                        placeholder: "期望落库动作(逗号分隔，可选)",
+                        "data-oo-custom-sim-exp-actions": "true",
+                        onChange: (e) => setExpActions(e.target.value),
+                        style: {
+                          flex: "1 1 150px",
+                          padding: "4px 8px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          fontSize: "12px",
+                        },
+                      }),
+                      jsx("input", {
+                        type: "text",
+                        value: expRejCode,
+                        placeholder: "期望规则拦截码(可选)",
+                        "data-oo-custom-sim-exp-rej": "true",
+                        onChange: (e) => setExpRejCode(e.target.value),
+                        style: {
+                          flex: "1 1 140px",
+                          padding: "4px 8px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          fontSize: "12px",
+                        },
+                      }),
+                      jsxs("label", {
+                        style: { display: "inline-flex", alignItems: "center", gap: "4px", cursor: "pointer" },
+                        children: [
+                          jsx("input", {
+                            type: "checkbox",
+                            checked: forbidMut,
+                            "data-oo-custom-sim-forbid-mut": "true",
+                            onChange: (e) => setForbidMut(Boolean(e.target.checked)),
+                          }),
+                          "禁止领域写库",
+                        ],
+                      }),
+                      jsx("button", {
+                        type: "button",
+                        "data-oo-custom-sim-seed-toggle": "true",
+                        onClick: () => setShowSeedBox((prev) => !prev),
+                        style: {
+                          padding: "3px 8px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                          cursor: "pointer",
+                          fontSize: "11.5px",
+                        },
+                        children: showSeedBox ? "收起预置数据" : "隔离预置数据(可选)",
+                      }),
+                    ],
+                  }),
+                  showSeedBox
+                    ? jsx("textarea", {
+                        value: seedJson,
+                        rows: 3,
+                        placeholder: '[{"object_type": "Obj", "records": [{"id": "X-1"}]}]',
+                        "data-oo-custom-sim-seed": "true",
+                        onChange: (e) => setSeedJson(e.target.value),
+                        style: {
+                          width: "100%",
+                          padding: "6px 8px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          fontFamily: "monospace",
+                          fontSize: "11.5px",
+                        },
+                      })
+                    : null,
+                  customSimErr
+                    ? jsx("div", {
+                        "data-oo-custom-sim-err": "true",
+                        style: { color: "#b91c1c", fontWeight: 600 },
+                        children: customSimErr,
+                      })
+                    : null,
+                  jsxs("div", {
+                    style: { display: "flex", gap: "8px", justifyContent: "flex-end" },
+                    children: [
+                      jsx("button", {
+                        type: "button",
+                        "data-oo-custom-sim-cancel": "true",
+                        onClick: () => setCustomSimOpen(false),
+                        style: {
+                          padding: "5px 10px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                          cursor: "pointer",
+                        },
+                        children: "取消",
+                      }),
+                      jsx("button", {
+                        type: "button",
+                        "data-oo-custom-sim-submit": "true",
+                        onClick: handleSubmitCustomSim,
+                        style: {
+                          padding: "5px 12px",
+                          borderRadius: "6px",
+                          border: "none",
+                          background: "#0f172a",
+                          color: "#ffffff",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        },
+                        children: "▶ 运行自定义仿真",
+                      }),
+                    ],
+                  }),
+                ],
+              })
+            : null,
         ],
       });
     }
@@ -15088,6 +20870,13 @@ window.__ModuleLoader__.load({
           const parsed = extractToolResultJson(msg.content);
           if (!parsed || parsed.ok !== true) return prev;
           if (prev.toolName === `${MCP_PREFIX}builder_roleplay` && parsed.mode !== "open_form") {
+            return prev;
+          }
+          if (
+            prev.toolName === `${MCP_PREFIX}builder_simtest_run` &&
+            ((parsed.status && parsed.status !== "completed") ||
+              (!parsed.verdict && !parsed.overall_verdict && !parsed.coverage))
+          ) {
             return prev;
           }
           return {
@@ -15159,6 +20948,74 @@ window.__ModuleLoader__.load({
           }),
         "dsh-openontology-builder:toolviews"
       );
+
+      const mountInputDock = (scopeCtx) => {
+        const slots = scopeCtx?.slots || ctx.slots;
+        if (!slots || typeof slots.inject !== "function") return () => {};
+        return slots.inject("conversation.input.dock", () =>
+          slots.register(
+            {
+              name: "conversation.input.dock",
+              id: "oo-builder-commands",
+              order: 30,
+              inject: (sessionId) => ({
+                sessionId,
+                sendPrompt: (text) => sendSessionPrompt(scopeCtx, sessionId, text),
+              }),
+            },
+            OoBuilderCommandDock
+          )
+        );
+      };
+
+      const mountSlashCommands = (scopeCtx) => {
+        const commands = scopeCtx?.commandUi || scopeCtx?.get?.("commandUi");
+        if (!commands || typeof commands.register !== "function") return () => {};
+        const disposers = OO_BUILDER_COMMANDS.map((cmd) => {
+          const IconComp = createCommandGlyphIcon(cmd.icon);
+          return commands.register({
+            name: cmd.name,
+            label: () => `${cmd.icon} ${cmd.labelZh}`,
+            description: () => cmd.descriptionZh,
+            icon: IconComp,
+            available: (session) => Boolean(session && session.sessionId),
+            ui: {
+              kind: "action",
+              run: (session) => {
+                sendSessionPrompt(scopeCtx, session.sessionId, cmd.prompt).catch(() => {});
+              },
+            },
+          });
+        });
+        return () => {
+          for (const dispose of disposers) {
+            try {
+              dispose();
+            } catch (_err) {
+              // Ignore cleanup failures during teardown
+            }
+          }
+        };
+      };
+
+      if (typeof ctx.inject === "function") {
+        ctx.inject(["sessions"], (scope) => {
+          scope.effect(() => mountInputDock(scope), "dsh-openontology-builder:input-dock");
+        });
+        ctx.inject(["commandUi", "sessions"], (scope) => {
+          scope.effect(
+            () => mountSlashCommands(scope),
+            "dsh-openontology-builder:slash-commands"
+          );
+        });
+      } else {
+        if (ctx.sessions && ctx.slots && typeof ctx.slots.inject === "function") {
+          ctx.effect(() => mountInputDock(ctx), "dsh-openontology-builder:input-dock");
+        }
+        if (ctx.commandUi) {
+          ctx.effect(() => mountSlashCommands(ctx), "dsh-openontology-builder:slash-commands");
+        }
+      }
     }
 
     exports.inject = inject;

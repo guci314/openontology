@@ -25,10 +25,15 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import copy
+from decimal import Decimal
 import hashlib
 import json
+import math
+import re
 from types import UnionType
-from typing import Any, Callable, Union, get_args, get_origin
+from typing import Annotated, Any, Callable, Iterable, Mapping, Sequence, Union, get_args, get_origin
+
+from pydantic import BaseModel
 
 from .sandbox import EditBatch, ObjectDiff
 from .spec import (
@@ -40,11 +45,15 @@ from .spec import (
     ObjectNotFoundError,
     ObjectType,
     PermissionDeniedError,
+    ValueObject,
+    extract_object_property_meta,
 )
 
 __all__ = [
     "MASKED_STRING",
     "mask_value",
+    "collect_masked_secret_patterns",
+    "scrub_masked_secrets_in_text",
     "ColumnMaskingAspect",
     "SecurityAndAuthorityAspect",
     "IdempotencyAndOCCAspect",
@@ -87,8 +96,33 @@ def mask_value(
 
     annotation = cls.model_fields[field_name].annotation
     origin = get_origin(annotation)
+    while origin is Annotated:
+        args = get_args(annotation)
+        if not args:
+            break
+        annotation = args[0]
+        origin = get_origin(annotation)
     if origin in (Union, UnionType) and type(None) in get_args(annotation):
         return None
+    if origin in (list, Sequence) or (isinstance(annotation, type) and issubclass(annotation, list)):
+        return []
+    if origin is tuple or annotation is tuple:
+        return ()
+    if origin is set or annotation is set:
+        return set()
+    if origin is frozenset or annotation is frozenset:
+        return frozenset()
+    if isinstance(annotation, type) and issubclass(annotation, ValueObject):
+        masked_subs = {
+            sub_name: mask_value(
+                annotation,
+                sub_name,
+                getattr(current, sub_name, None) if isinstance(current, BaseModel) else None,
+                mask_defaults={},
+            )
+            for sub_name in annotation.model_fields
+        }
+        return annotation.model_construct(**masked_subs)
     if annotation is bool:
         return False
     if annotation is int:
@@ -107,7 +141,158 @@ def mask_value(
         return 0.0
     if isinstance(current, str):
         return MASKED_STRING
+    if isinstance(current, list):
+        return []
+    if isinstance(current, tuple):
+        return ()
     return None
+
+
+_GENERIC_SHORT_CJK_TOKENS: frozenset[str] = frozenset({
+    "暂无", "未知", "默认", "普通", "一般", "正常", "其他", "其它",
+    "内部", "保密", "已填", "未填", "无记录",
+})
+
+
+def collect_masked_secret_patterns(raw_val: Any) -> tuple[set[str], list[re.Pattern[str]]]:
+    """Collect literal and normalized regex matchers for a masked secret value.
+
+    Handles both formatted numeric amounts (e.g. ``1860.0`` matching ``1860``,
+    ``1,860``, ``1860.00``) and separator-variant strings (e.g. ``137-2222-8899``
+    matching ``13722228899`` or ``137 2222 8899``).
+    """
+    literals: set[str] = set()
+    patterns: list[re.Pattern[str]] = []
+    if raw_val is None or isinstance(raw_val, bool):
+        return literals, patterns
+    if isinstance(raw_val, BaseModel):
+        for sub_val in raw_val.model_dump(mode="python").values():
+            sub_lits, sub_pats = collect_masked_secret_patterns(sub_val)
+            literals.update(sub_lits)
+            patterns.extend(sub_pats)
+        return literals, patterns
+    if isinstance(raw_val, Mapping):
+        for sub_val in raw_val.values():
+            sub_lits, sub_pats = collect_masked_secret_patterns(sub_val)
+            literals.update(sub_lits)
+            patterns.extend(sub_pats)
+        return literals, patterns
+    if isinstance(raw_val, (list, tuple, set, frozenset)):
+        for item in raw_val:
+            sub_lits, sub_pats = collect_masked_secret_patterns(item)
+            literals.update(sub_lits)
+            patterns.extend(sub_pats)
+        return literals, patterns
+    if isinstance(raw_val, str):
+        sv = raw_val.strip()
+        if sv and sv not in (MASKED_STRING, "***", "True", "False"):
+            cjk_count = sum(1 for ch in sv if "\u4e00" <= ch <= "\u9fff")
+            is_short_cjk_secret = cjk_count >= 2 and len(sv) >= 2 and sv not in _GENERIC_SHORT_CJK_TOKENS
+            if len(sv) >= 5 or is_short_cjk_secret:
+                literals.add(sv)
+                compact = re.sub(r"[\s\-]+", "", sv)
+                if len(compact) >= 7:
+                    if compact != sv:
+                        literals.add(compact)
+                    if compact.isdigit():
+                        patterns.append(
+                            re.compile(r"(?<!\d)" + r"[\s\-]?".join(re.escape(ch) for ch in compact) + r"(?!\d)")
+                        )
+        return literals, patterns
+    if isinstance(raw_val, (int, float, Decimal)):
+        try:
+            num = float(raw_val)
+        except Exception:
+            return literals, patterns
+        if not math.isfinite(num) or abs(num) < 10.0:
+            return literals, patterns
+        forms: set[str] = {str(raw_val)}
+        if float(num).is_integer():
+            ival = int(round(num))
+            forms.add(str(ival))
+            forms.add(f"{ival:,}")
+            forms.add(f"{num:.2f}")
+        else:
+            forms.add(f"{num:.2f}")
+            int_part, _, dec_part = f"{num:.2f}".partition(".")
+            try:
+                forms.add(f"{int(int_part):,}.{dec_part}")
+            except Exception:
+                pass
+        ordered = sorted((f for f in forms if f), key=len, reverse=True)
+        if ordered:
+            patterns.append(
+                re.compile(
+                    r"(?<![\d,./-])(?:"
+                    + "|".join(re.escape(f) for f in ordered)
+                    + r")(?!\d)(?!\.\d)(?!,\d)(?![-/]\d{1,2})"
+                )
+            )
+    return literals, patterns
+
+
+def scrub_masked_secrets_in_text(
+    text: str,
+    literals: Iterable[str],
+    patterns: Iterable[re.Pattern[str]],
+    *,
+    replacement: str = MASKED_STRING,
+) -> str:
+    """Scrub plaintext masked secrets (literals + normalized regexes) inside free text."""
+    scrubbed = str(text or "")
+    if not scrubbed:
+        return scrubbed
+    for sec in sorted((str(x) for x in literals if str(x)), key=len, reverse=True):
+        if sec in scrubbed:
+            scrubbed = scrubbed.replace(sec, replacement)
+    for pat in patterns:
+        scrubbed = pat.sub(replacement, scrubbed)
+    if replacement and replacement in scrubbed:
+        esc = re.escape(replacement)
+        scrubbed = re.sub(rf"{esc}(?:[\s,，、;；/|·\-]*{esc})+", replacement, scrubbed)
+    return scrubbed
+
+
+def _scrub_nested_value(
+    val: Any,
+    hidden_literals: set[str],
+    hidden_patterns: list[re.Pattern[str]],
+) -> tuple[Any, bool]:
+    """Scrub hidden secrets from strings or nested ``ValueObject`` / sequence containers."""
+    if isinstance(val, str):
+        if not val:
+            return val, False
+        scrubbed = scrub_masked_secrets_in_text(
+            val,
+            hidden_literals,
+            hidden_patterns,
+            replacement=MASKED_STRING,
+        )
+        return scrubbed, scrubbed != val
+    if isinstance(val, ValueObject):
+        sub_updates: dict[str, Any] = {}
+        for sf in type(val).model_fields:
+            new_sv, changed = _scrub_nested_value(getattr(val, sf, None), hidden_literals, hidden_patterns)
+            if changed:
+                sub_updates[sf] = new_sv
+        if sub_updates:
+            return val.model_copy(update=sub_updates), True
+        return val, False
+    if isinstance(val, (list, tuple)):
+        changed_any = False
+        new_items: list[Any] = []
+        for item in val:
+            if isinstance(item, ValueObject) or isinstance(item, (list, tuple)):
+                new_item, changed = _scrub_nested_value(item, hidden_literals, hidden_patterns)
+            else:
+                new_item, changed = item, False
+            if changed:
+                changed_any = True
+            new_items.append(new_item)
+        if not changed_any:
+            return val, False
+        return (tuple(new_items) if isinstance(val, tuple) else new_items), True
+    return val, False
 
 
 class ColumnMaskingAspect:
@@ -130,17 +315,35 @@ class ColumnMaskingAspect:
         if not masked or actor.role == "system":
             return obj
         updates: dict[str, Any] = {}
+        hidden_literals: set[str] = set()
+        hidden_patterns: list[re.Pattern[str]] = []
         for field_name, allowed_roles in masked.items():
             if field_name not in type(obj).model_fields:
                 continue
             if actor.role in allowed_roles:
                 continue
+            raw_val = getattr(obj, field_name, None)
+            lits, pats = collect_masked_secret_patterns(raw_val)
+            hidden_literals.update(lits)
+            hidden_patterns.extend(pats)
             updates[field_name] = mask_value(
                 type(obj),
                 field_name,
-                getattr(obj, field_name, None),
+                raw_val,
                 mask_defaults=mask_defaults,
             )
+        if hidden_literals or hidden_patterns:
+            pk_field = getattr(tdef, "primary_key", None) or getattr(type(obj), "__primary_key__", "")
+            status_field = getattr(tdef, "status_field", None) or ""
+            for fname, finfo in type(obj).model_fields.items():
+                if fname in updates or (pk_field and fname == pk_field) or (status_field and fname == status_field):
+                    continue
+                if extract_object_property_meta(finfo) is not None:
+                    continue
+                fval = getattr(obj, fname, None)
+                new_fval, changed = _scrub_nested_value(fval, hidden_literals, hidden_patterns)
+                if changed:
+                    updates[fname] = new_fval
         if not updates:
             return obj
         return obj.model_copy(update=updates)

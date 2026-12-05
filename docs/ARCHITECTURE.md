@@ -92,6 +92,7 @@ World <world_id / workspace_id>（M0 隔离业务世界）
 |---|---|---|---|
 | **模型容器** | **`OntologySpec`** | `spec = OntologySpec(extends=(...))` | 模型定义注册表（目标别名 `model_id`），持有按类型隔离的不可变 `object_type_defs` / `abstract_type_defs`，支持通过 `extends` 导入继承抽象父本体的原型、接口、角色、不变量、跃迁不变量及 `spec.display` 展示词条。 |
 | **TBox 结构** | **`OntologyObject` & `ObjectTypeDef`** | 业务域继承 M1 原型（独立/元模型直接继承 `OntologyObject`），并用 `@spec.object_type(...)` 登记 | `OntologyObject`（历史兼容直指别名 `ObjectType`）是 Pydantic 强类型 M0/M1 实例载体基类（`extra="forbid"`）；`@spec.object_type(...)` 将类字段（含 `AutoID` 系统生成主键）与类型级元数据冻结为归属当前 `OntologySpec` 的不可变 M2 描述符 `ObjectTypeDef`（含 `abstract` 抽象标记与 `append_only` 不可变追加门禁），严禁原地改写共享 Python 类 `__dict__`；具体类型实例化后作为带版本号的节点存入工作空间 ABox。 |
+| **TBox 结构** | **`ValueObject` & `ValueTypeDef`** | 继承 `ValueObject`，作为 `OntologyObject` 字段（单值或列表）或显式 `@spec.value_type` 登记 | 无独立主键/身份、不可变（`frozen=True, extra="forbid"`）、随宿主对象整体替换与落库的值对象；禁止声明 `__primary_key__` / 状态机 / `ObjectProperty` / `AutoID` / 嵌入 `OntologyObject` 或循环引用，亦不可充当宿主主键、索引或安全标签字段；区别于带独立行 ID 的 `ObjectProperty(composition=True)` 组合子实体。 |
 | **TBox 结构** | **`InterfaceType`** | `spec.interface(name, required_fields=...)` | 跨对象类型的多态接口契约；实现该接口的 `OntologyObject`（及其登记后的 `ObjectTypeDef`）必须在 `__interfaces__` / `interfaces` 中显式声明，并在注册时强校验 `required_fields` 齐全。 |
 | **TBox 结构** | **`ObjectProperty`** | 字段注解 `ObjectProperty[Target]` / `ObjectProperty[tuple[Target, ...]]` 或 `spec.object_property(...)` | OWL 对象属性：声明有向强类型关系 `domain` → `range`、基数 `cardinality`（`one-to-one` / `one-to-many` / `many-to-one` / `many-to-many`）及 `owned` 连边主权标记；动作提交时自动同步关系三元组并强制引用完整性（`TARGET_NOT_FOUND`）。 |
 | **Behavior 行为** | **`FunctionDef`** | `@spec.function(name, params=...)` | 严格只读计算（`read_only=True`）：接收强类型 Pydantic `params`，在注入列级脱敏的沙箱内执行查询/聚合，任何暂存写变更一律丢弃。 |
@@ -114,10 +115,12 @@ flowchart LR
         direction TB
         subgraph TBOX_BOX["TBox 结构原语"]
             OT["ObjectTypeDef / OntologyObject｜M2 不可变描述符与 Pydantic 实例载体 · 主键 · 聚合根 · 安全标签 · 脱敏 · __owned__"]
+            VO["ValueTypeDef / ValueObject｜无 ID 不可变复合值对象 · 随宿主整体替换"]
             IT["InterfaceType｜required_fields 多态接口契约"]
             LT["ObjectProperty｜OWL 对象属性 · domain/range · cardinality · owned 主权"]
             OT -.->|"__interfaces__ 强校验"| IT
             OT <-->|"domain / range 关联"| LT
+            OT -.->|"字段嵌套组合"| VO
         end
         subgraph BEHAV_BOX["Behavior 动力学三分法原语"]
             FN["FunctionDef｜@spec.function 只读计算 · 脱敏投影"]
@@ -359,7 +362,7 @@ sequenceDiagram
 | 层次 | 载体 / 模块 | 回答的 M2 核心问题 |
 | :--- | :--- | :--- |
 | **1. 业务世界的事实与历史** | `ontology_objects`、`ontology_links`、`ontology_overlay`、`ontology_action_runs` | 当前业务世界内哪些对象与关系事实成立？哪一次受控动作在何时由谁改变了它们？事实与审计逻辑分离，不复制两套业务库。 |
-| **2. 外部设备总线与上游调用边界** | • **多外设总线**：`DeviceDriverRegistry` + `SourceBridge` / `SnapshotIngestionDriver`<br>• **上游 Agent 接入**：`Actor -> OSDK (AIPAgentExecutor) -> ActionDef` | 哪些外设权威接管各自 `owned_object_types` 与 `handled_actions`？上游智能体以什么 `Actor` 身份经作用域视图调用世界模型工具？ |
+| **2. 外部设备总线与上游调用边界** | • **多外设总线**：`DeviceDriverRegistry` + `SourceBridge` / `SnapshotIngestionDriver`<br>• **上游 Agent 接入**：`Actor -> OSDK (AIPAgentExecutor) -> ActionDef`<br>• **角色三分法与接待边界**：`外部角色` (`kind="external"`) → `对外接待岗` (`kind="internal", accepts_external=True`) → `内部后台岗` (`accepts_external=False`)，前二者经 `接待柜台` (`CounterNegotiationProtocol`) 两阶段协商 | 哪些外设权威接管各自 `owned_object_types` 与 `handled_actions`？上游智能体以什么 `Actor` 身份经作用域视图调用世界模型工具？外部角色严禁直连后台或跳过两阶段协商直写业务账本。 |
 | **3. M1 领域动作验收门禁** | 各 M1 Model 在 `ActionDef` 与单调 Overlay 中声明的强类型契约与 `InvariantError` 不变量 | 外部输入（尤其是概率性 Agent 传入的参数）是否满足该业务模型要求的确定性准入条件？（未通过门禁一律拒绝写入事实表并记入被拒审计；复杂跨人协同以 M1 协同对象状态机显式承载。） |
 
 ---
