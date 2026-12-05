@@ -254,11 +254,9 @@ def all_orders_decided(ctx: Any, params: OutcomeQueryParams) -> dict[str, Any]:
     return {"goal_reached": len(orders) > 0 and len(pending) == 0, "pending": pending}
 
 
-@spec.action(
+@spec.edit_function(
     "dispatch_truck",
     DispatchTruckParams,
-    allowed_roles=("dispatcher", "ai_planner"),
-    affects_source=True,
     description="将可用冷链车指派给急单；违反温控等级、时效或车辆独占时当场抛 InvariantError。",
 )
 def dispatch_truck(ctx: Any, params: DispatchTruckParams) -> None:
@@ -292,11 +290,18 @@ def dispatch_truck(ctx: Any, params: DispatchTruckParams) -> None:
     ctx.modify(truck, status="dispatched")
 
 
-@spec.action(
-    "defer_order",
-    DeferOrderParams,
+spec.declare_action(
+    "dispatch_truck",
+    edit_function="dispatch_truck",
     allowed_roles=("dispatcher", "ai_planner"),
     affects_source=True,
+    description="将可用冷链车指派给急单；违反温控等级、时效或车辆独占时当场抛 InvariantError。",
+)
+
+
+@spec.edit_function(
+    "defer_order",
+    DeferOrderParams,
     description="战略性暂缓当前急单（承担纸面违约金，把稀缺冷链车留给后续更高价值急单）。",
 )
 def defer_order(ctx: Any, params: DeferOrderParams) -> None:
@@ -307,6 +312,15 @@ def defer_order(ctx: Any, params: DeferOrderParams) -> None:
             code="ORDER_ALREADY_DECIDED",
         )
     ctx.modify(order, status="deferred", assigned_truck=None)
+
+
+spec.declare_action(
+    "defer_order",
+    edit_function="defer_order",
+    allowed_roles=("dispatcher", "ai_planner"),
+    affects_source=True,
+    description="战略性暂缓当前急单（承担纸面违约金，把稀缺冷链车留给后续更高价值急单）。",
+)
 
 
 # ---------------------------------------------------------------------------

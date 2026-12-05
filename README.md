@@ -9,6 +9,8 @@
 
 **架构入口：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（M2 平台宪法）。** 看板领域与自举规程见 [docs/TASK_BOARD.md](docs/TASK_BOARD.md)，跨文档词汇见 **[GLOSSARY.md](GLOSSARY.md)**，核心概念与 Palantir 对照见 [docs/PALANTIR_AND_OPEN_ONTOLOGY.md](docs/PALANTIR_AND_OPEN_ONTOLOGY.md)，实施指南见 [docs/USE_CASES_IMPLEMENTATION.md](docs/USE_CASES_IMPLEMENTATION.md)。历史设计档案保存于 [docs/plans/](docs/plans/)。
 
+**DSH 插件快速上手：[给 DSH 的一键安装文档](docs/INSTALL_DSH_AGENT.md) ｜ [面向业务专家的使用指南](docs/BUILDER_USER_GUIDE.md) ｜ [GitHub Release 插件包下载](https://github.com/guci314/openontology/releases/tag/v0.1.0-dsh-plugin)**
+
 ![OpenOntology 系统总体架构](docs/assets/openontology-architecture.png)
 
 > 交互式架构图（浏览器可交互查看视图、图例与源码行号定位）：[docs/assets/openontology-architecture.html](docs/assets/openontology-architecture.html) ｜ 源 JSON：[docs/assets/openontology-architecture.json](docs/assets/openontology-architecture.json)
